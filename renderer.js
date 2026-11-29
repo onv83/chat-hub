@@ -27,6 +27,7 @@ const state = {
   mmUserIds: {},       // username Mattermost -> user id (для мэтчинга DM-каналов по API)
   mmChannelsAt: 0,     // когда последний раз читали last_post_at через API MM
   tgPeerOf: {},        // TG pinId -> числовой peer-id (однозначное сопоставление строк)
+  maxRemoteTitle: {},  // MAX pinId -> реальное имя чата из шапки (session-only, в конфиг не пишется)
   unreadTotalsAt: {},   // pinId -> Date.now() последнего достоверного замера непрочитанных
   maxSession: { state: 'unknown', streak: 0, since: 0, lastOkAt: 0, noticeSent: false },
   serviceSessionLog: { mm: [], max: [], tg: [], ydx: [] }, // serviceId -> журнал сеансов (переживает перезапуск)
@@ -2275,6 +2276,10 @@ function ensurePinView(p) {
   wv.addEventListener('dom-ready', () => {
     applyColumnTweaks(wv, p)
     captureSvcIcon(svc.id, wv)
+    // MAX: реальное имя чата из шапки — локальная подпись пина может быть
+    // переименована («Саша Любимый сын» против «Саша»), и строка списка
+    // иначе не находится. Карта живёт в памяти сессии (state.maxRemoteTitle).
+    if (svc.id === 'max' && typeof readMaxRemoteTitle === 'function') readMaxRemoteTitle(p.id).catch(() => {})
     // MAX: web-версия обновилась и снова показывает навигационный рейл (77px),
     // columnCss его не крыл. Прячем стили-листом и на >=950px закрываем пустую
     // grid-колонку сдвигом ленты (медиа); ниже 950 рейла нет — сдвига нет.
@@ -2287,7 +2292,11 @@ function ensurePinView(p) {
       } catch (e) {}
     }, 2500)
   })
-  wv.addEventListener('did-navigate-in-page', () => setTimeout(() => applyColumnTweaks(wv, p), 400))
+  wv.addEventListener('did-navigate-in-page', () => setTimeout(() => {
+    applyColumnTweaks(wv, p)
+    // Пользователь переключил чат внутри вьюхи — имя в шапке сменилось.
+    if (svc.id === 'max' && typeof readMaxRemoteTitle === 'function') readMaxRemoteTitle(p.id).catch(() => {})
+  }, 400))
   // страховка: если CSS потерялся (медленный старт SPA, самообновление страницы) — вернуть
   // Keep the physical slot until settlement: a timeout cannot cancel guest JS.
   let cssProbePending = false
@@ -2405,7 +2414,7 @@ async function removePin(pinId) {
     state.cfg.selectedPinId = ''
   }
   // гигиена: не оставляем записи удалённых чатов в картах состояния
-  for (const k of ['liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'lastMsgAt', 'lastMsgDayOnly', 'lastMsgSource', 'lastMsgText', 'tgPeerOf', 'tgIdentityKeys', 'pinAvatars', 'lastMsgPreview', 'msgAuth', 'unreadBaseC', 'unreadBaseM', 'unreadTotals', 'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt']) {
+  for (const k of ['liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'lastMsgAt', 'lastMsgDayOnly', 'lastMsgSource', 'lastMsgText', 'tgPeerOf', 'tgIdentityKeys', 'pinAvatars', 'lastMsgPreview', 'msgAuth', 'unreadBaseC', 'unreadBaseM', 'unreadTotals', 'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle']) {
     try { delete state[k][pinId] } catch (e) {}
   }
   // ...и в сохранённой активности конфига (п.13)
@@ -2911,6 +2920,7 @@ async function refreshSelectedUnread(pinId) {
             const formatMaxPreview = ${formatMaxPreview.toString()};
             return (${ext.toString()})(${JSON.stringify([{ id: pin.id, url: pin.url, title: pin.title,
               pid: (state.tgPeerOf || {})[pin.id] || null, identityKey: state.tgIdentityKeys?.[pin.id] || '',
+              remoteTitle: (state.maxRemoteTitle || {})[pin.id] || '',
               needDialogMetadata: pin.serviceId === 'tg' && view === state.svcViews.tg,
               needAvatar: false, needUnread: false }])}, false);
           })()`
@@ -3004,6 +3014,104 @@ function mergeActivePinViewMetadata(serviceId, observation) {
   }
 }
 
+// Реальное имя MAX-чата из шапки открытой пин-вьюхи. Локальная подпись пина
+// («Саша Любимый сын») часто не совпадает с именем в MAX («Саша»), поэтому
+// карта state.maxRemoteTitle живёт в памяти сессии (в конфиг не пишется) и
+// переживает перерисовку списка. Пустая/битая шапка карту не трогает: SPA
+// успевает отрисоваться позже, и терять знание из-за этого нельзя.
+async function readMaxRemoteTitle(pinId) {
+  const pin = state.cfg.pinned.find(p => p.id === pinId && p.serviceId === 'max')
+  const view = pin && state.pinViews[pin.id]
+  if (!pin || !view || view.isConnected === false) return ''
+  try {
+    const raw = await unreadGuestCall(view, 'pin-title', () => view.executeJavaScript(
+      `(${__chatHubMaxChatIdentity.toString()})()`
+    ))
+    const info = JSON.parse(raw)
+    const title = info && info.code == null && typeof info.title === 'string' ? info.title.trim() : ''
+    if (!title) return ''
+    state.maxRemoteTitle = state.maxRemoteTitle || {}
+    state.maxRemoteTitle[pinId] = title
+    return title
+  } catch (e) { return '' }
+}
+
+// Хвост активной пин-вьюхи MAX: последнее сообщение открытой переписки.
+// В пин-вьюхе нет списка чатов (aside div.item), поэтому единственный источник
+// времени и превью здесь — лента. Заодно обновляем карту реального имени.
+async function probeMaxChatTail(pinId) {
+  const pin = state.cfg.pinned.find(p => p.id === pinId && p.serviceId === 'max')
+  const view = pin && state.pinViews[pin.id]
+  if (!pin || !view) return null
+  try { await readMaxRemoteTitle(pinId) } catch (e) {}
+  try {
+    const raw = await unreadGuestCall(view, 'pin-tail', () => view.executeJavaScript(
+      `(${__chatHubMaxChatTail.toString()})()`
+    ))
+    return JSON.parse(raw)
+  } catch (e) { return null }
+}
+
+// Время хвоста открытой переписки: подпись разделителя задаёт день, .meta —
+// часы. Без разделителя час считается сегодняшним (MAX рисует часы только у
+// текущего дня), а «часы из будущего» относятся ко вчера — как в parseChatTime.
+function maxTailStamp(tail, nowMs) {
+  if (!tail || tail.ok !== true) return null
+  const now = new Date(Number.isFinite(nowMs) ? nowMs : Date.now())
+  const label = String(tail.date == null ? '' : tail.date).replace(/\s+/g, ' ').trim()
+  const relative = { 'сегодня': 0, 'today': 0, 'вчера': -1, 'yesterday': -1, 'позавчера': -2 }[label.toLowerCase()]
+  let base = null
+  if (relative !== undefined) base = new Date(now.getFullYear(), now.getMonth(), now.getDate() + relative, 12, 0, 0, 0)
+  else if (label) {
+    const parsed = typeof parseChatTime === 'function' ? parseChatTime(label) : { at: 0 }
+    if (parsed && parsed.at > 0) base = new Date(parsed.at)
+  }
+  const clock = /^(\d{1,2}):(\d{2})$/.exec(String(tail.time || '').trim())
+  const hours = clock ? Number(clock[1]) : -1
+  const minutes = clock ? Number(clock[2]) : -1
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
+    // Дата без часа: точность до дня, полдень не выдумываем.
+    return base ? { at: base.getTime(), dayOnly: true } : null
+  }
+  let at
+  if (base) {
+    at = new Date(base.getFullYear(), base.getMonth(), base.getDate(), hours, minutes, 0, 0)
+  } else {
+    at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, minutes, 0, 0)
+    // Сообщения из будущего не бывает: поздние часы — вчерашние.
+    if (at.getTime() > now.getTime() + 60000) at.setDate(at.getDate() - 1)
+  }
+  return { at: at.getTime(), dayOnly: false }
+}
+
+// Хвост открытой переписки — независимый источник «последнего сообщения».
+// Обновляем строку и порядок только если его время НОВЕЕ известного: отставшая
+// лента или прокрутка не должны откатывать время назад. Счётчики непрочитанного
+// не трогаем: их источник — сервисная вкладка.
+function mergeMaxChatTail(pinId, tail) {
+  if (!tail || tail.ok !== true) return false
+  const pin = state.cfg.pinned.find(p => p.id === pinId && p.serviceId === 'max')
+  if (!pin || state.activePinId !== pinId) return false
+  const stamp = maxTailStamp(tail, Date.now())
+  if (!stamp || !Number.isFinite(stamp.at) || stamp.at <= 0) return false
+  const previous = (state.lastMsgAt || {})[pinId] || 0
+  if (stamp.at <= previous) return false
+  mergeLastMessageTime(pinId, { at: stamp.at, dayOnly: stamp.dayOnly === true,
+    source: 'max-chat-tail', serviceId: 'max', canonicalUrl: pin.url })
+  // Слияние могло отказать (день без часа при уже известном часе) — тогда и
+  // превью не подменяем, иначе строка станет несогласованной.
+  if ((state.lastMsgAt || {})[pinId] !== stamp.at) return false
+  const text = tail.hasText === false ? '' : String(tail.text || '').trim()
+  if (text) {
+    state.lastMsgPreview = state.lastMsgPreview || {}
+    state.lastMsgPreview[pinId] = formatMaxPreview(text, tail.author || '').slice(0, 110)
+  }
+  // Строка и порядок — существующими функциями: refreshUnreadPresentation
+  // переписывает время/превью и вызывает sortFavoritesByActivity.
+  if (typeof refreshUnreadPresentation === 'function') refreshUnreadPresentation()
+  return true
+}
+
 async function pollUnreadService(svc, job) {
     const favs = favoritesOf(svc.id)
     const ext = UNREAD_EXTRACTORS[svc.id]
@@ -3062,7 +3170,7 @@ async function pollUnreadService(svc, job) {
             const formatMaxPreview = ${formatMaxPreview.toString()};
             const parseChatTime = ${typeof parseChatTime === 'function' ? parseChatTime.toString() : 'null'};
             const __chatHubMaxSession = ${typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession.toString() : 'null'};
-            return (${ext.toString()})(${JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && ((state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))},${JSON.stringify(allowScroll)});
+            return (${ext.toString()})(${JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, remoteTitle: (state.maxRemoteTitle || {})[f.id] || '', pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && ((state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))},${JSON.stringify(allowScroll)});
           })()`
         )))
         const r = JSON.parse(out)
@@ -3110,13 +3218,29 @@ async function pollUnreadService(svc, job) {
     let pinObservation = null
     try { pinObservation = await probeActivePinView(svc.id) } catch {}
     job.check()
-    if (!res) { mergeActivePinViewMetadata(svc.id, pinObservation); return }
+    // MAX: открытая переписка активного пина — отдельный источник последнего
+    // сообщения. Списка чатов в пин-вьюхе нет, поэтому экстрактор строк там
+    // молчит: время и превью читаются из самой ленты (плюс карта имени из шапки).
+    let maxTail = null
+    if (svc.id === 'max' && state.activePinId && typeof probeMaxChatTail === 'function') {
+      try { maxTail = await probeMaxChatTail(state.activePinId) } catch {}
+      job.check()
+    }
+    if (!res) {
+      mergeActivePinViewMetadata(svc.id, pinObservation)
+      if (maxTail && typeof mergeMaxChatTail === 'function') mergeMaxChatTail(state.activePinId, maxTail)
+      return
+    }
     let mentions = res.dmMentions || 0     // mm: упоминания во ВСЕХ личных сообщениях
     let unreadChats = res.dmUnread ? 1 : 0
     let countSum = 0
     for (const r of (res.favs || [])) {
       const pin = state.cfg.pinned.find(p => p.id === r.id && p.serviceId === svc.id)
       if (!pin) continue
+      // Карта реального имени не нашла строку (чат в MAX переименовали) —
+      // сбрасываем её: следующий опрос пойдёт по точному/частичному правилу,
+      // а шапка открытого чата обновит карту заново.
+      if (svc.id === 'max' && r.remoteTitleStale && state.maxRemoteTitle) delete state.maxRemoteTitle[r.id]
       if (svc.id === 'tg' && (r.identityScoped || r.messageIdentity || r.dialogIdentity)) applyTgIdentityObservation(pin, r)
       // «ТОЛЬКО НОВЫЕ»: показываем ПРИРОСТ непрочитанных, не backlog.
       // ВАЖНО: у каждого сервиса ОДИН источник чисел — иначе смена источника
@@ -3318,6 +3442,7 @@ async function pollUnreadService(svc, job) {
     // Свежее время/превью открытого чата — ПОСЛЕ строк сервисной вкладки,
     // чтобы отставшая вкладка не затирала наблюдение пин-вьюхи.
     mergeActivePinViewMetadata(svc.id, pinObservation)
+    if (maxTail && typeof mergeMaxChatTail === 'function') mergeMaxChatTail(state.activePinId, maxTail)
 }
 
 function refreshUnreadPresentation() {
@@ -4726,6 +4851,78 @@ function __chatHubMaxSession() {
   return out
 }
 
+// Хвост ОТКРЫТОЙ переписки MAX: последнее сообщение ленты, а не строка списка.
+// В пин-вьюхе нет списка чатов (aside div.item), поэтому экстрактор строк там
+// молчит; лента читается теми же классами, что и выгрузка истории:
+// .messageWrapper[role], span.text[data-message-markup], .meta, .author .name и
+// разделители дня .capsuleSeparator/.systemCapsule.
+// Возвращает JSON-строку (транспорт всех гостевых скриптов renderer.js):
+//   {ok:true, pathname, text, author|null, time:'HH:MM', date:<текст разделителя>|null, hasText}
+// либо {ok:false, code:'NO_MESSAGES'}.
+function __chatHubMaxChatTail() {
+  const SEPARATORS = '.capsuleSeparator, .systemCapsule, span.capsule'
+  const WRAPPERS = '.messageWrapper[role]'
+  // Подпись разделителя дня. Служебные капсулы («Непрочитанные», «Чат готов»)
+  // дату не меняют: иначе у следующих сообщений день теряется.
+  const DATE_LABEL = /^(сегодня|вчера|позавчера|today|yesterday|\d{1,2}\s+[а-яё]+(?:\s+\d{4})?(?:\s*г\.?)?|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?|\d{4}-\d{2}-\d{2})$/i
+  let pathname = ''
+  try { pathname = String((location && location.pathname) || '') } catch (e) {}
+  // Невидимые символы MAX (маркеры направления, BOM) не должны мешать часу.
+  const clean = value => String(value == null ? '' : value)
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const isSeparator = node => {
+    try {
+      return node.matches('.capsuleSeparator') || node.matches('.systemCapsule') || node.matches('span.capsule')
+    } catch (e) { return false }
+  }
+  try {
+    let root = null
+    for (const selector of ['.history.history--withBottomMargin[data-scale]', '.history']) {
+      try { root = document.querySelector(selector); if (root) break } catch (e) {}
+    }
+    if (!root) root = document.body || document.documentElement
+    if (!root) return JSON.stringify({ ok: false, code: 'NO_MESSAGES' })
+    let nodes = Array.from(root.querySelectorAll(SEPARATORS + ', ' + WRAPPERS))
+    // Другие сборки MAX держат пузырь без обёртки — тогда читаем .message.
+    if (!nodes.some(node => !isSeparator(node))) nodes = Array.from(root.querySelectorAll(SEPARATORS + ', .message'))
+    let date = null
+    let last = null
+    for (const node of nodes) {
+      if (isSeparator(node)) {
+        const label = clean(node.textContent)
+        if (label && DATE_LABEL.test(label)) date = label
+        continue
+      }
+      // Текст — только разметка сообщения: .meta того же пузыря в превью не идёт.
+      const textEl = node.querySelector('span.text[data-message-markup]') ||
+        node.querySelector('[data-message-markup]') || node.querySelector('.bubbleContent .text')
+      const text = textEl ? clean(textEl.textContent) : ''
+      const authorEl = node.querySelector('.author .name') || node.querySelector('.author')
+      const author = authorEl ? clean(authorEl.textContent).replace(/:$/, '') : ''
+      let time = ''
+      for (const meta of Array.from(node.querySelectorAll('span.meta, div.meta, span.time, .meta .text'))) {
+        const clock = /(?:^|[^\d])(\d{1,2}):(\d{2})(?!\d)/.exec(clean(meta.textContent))
+        if (!clock) continue
+        const hours = Number(clock[1]), minutes = Number(clock[2])
+        if (hours > 23 || minutes > 59) continue
+        time = (hours < 10 ? '0' : '') + hours + ':' + clock[2]
+        break
+      }
+      // Дата — последний разделитель выше по ленте; дальше её наследуют все.
+      last = { text: text, author: author || null, time: time, date: date }
+    }
+    if (!last) return JSON.stringify({ ok: false, code: 'NO_MESSAGES' })
+    return JSON.stringify({
+      ok: true, pathname: pathname, text: last.text, author: last.author,
+      time: last.time, date: last.date, hasText: last.text !== ''
+    })
+  } catch (e) {
+    return JSON.stringify({ ok: false, code: 'NO_MESSAGES' })
+  }
+}
+
 // --- MAX: выгрузка истории из той же вкладки, где пользователь залогинен ---
 // Окно 9333 больше не нужно: строка списка кликается внутри webview MAX,
 // отрисованное окно истории читается там же, в конце возвращается прежний чат.
@@ -5655,6 +5852,10 @@ async function __chatHubMaxUnread(favs, allowScroll) {
       if (meta.querySelectorAll) for (const part of Array.from(meta.querySelectorAll('.text'))) list.push(cleanTime(part && part.textContent))
       list.push(cleanTime(meta.textContent))
     }
+    // Живой замер: время строки может лежать в span.time (svelte-класс) вне
+    // обёртки .meta — читаем элемент напрямую, иначе время не разберётся.
+    const clockEl = row.querySelector('span.time')
+    if (clockEl) list.push(cleanTime(clockEl.textContent))
     const dated = row.querySelector('[datetime]')
     if (dated) { list.push(attrOf(dated, 'datetime')); list.push(attrOf(dated, 'title')) }
     const titled = row.querySelector('[title*=":"]')
@@ -5699,6 +5900,47 @@ async function __chatHubMaxUnread(favs, allowScroll) {
     const el = item.querySelector('span.name') || item.querySelector('h3.title')
     return el ? el.textContent.trim() : ''
   }
+  // Сопоставление строки списка с пином. Локальная подпись может быть
+  // переименована («Саша Любимый сын»), а в MAX чат называется «Саша»:
+  // строгий поиск по title даёт 0 совпадений и строка не обновляется.
+  // Порядок: карта реального имени из шапки → точное имя → единственное
+  // частичное (строка — префикс локального имени по границе слова). Две и
+  // более похожих строки («Саша», «Саша 2») — не угадываем.
+  const pickRow = (titles, localTitle, remoteTitle, allowLoose) => {
+    const local = String(localTitle == null ? '' : localTitle).trim()
+    const remote = String(remoteTitle == null ? '' : remoteTitle).trim()
+    const rows = (titles || []).map(title => String(title == null ? '' : title).trim())
+    const unique = test => {
+      const hits = []
+      for (let i = 0; i < rows.length; i++) if (test(rows[i])) hits.push(i)
+      return hits.length === 1 ? hits[0] : -1
+    }
+    let remoteStale = false
+    if (remote) {
+      const byRemote = unique(title => title === remote)
+      if (byRemote >= 0) return { index: byRemote, remoteStale: false }
+      remoteStale = true
+    }
+    if (!local || allowLoose === false) return { index: -1, remoteStale }
+    const exact = unique(title => title === local)
+    if (exact >= 0) return { index: exact, remoteStale }
+    // Кандидаты считаются по первому слову локального имени: «Саша 2» рядом
+    // с «Саша» делает выбор неоднозначным, а не «единственным похожим».
+    const first = local.split(/\s+/)[0]
+    if (!first) return { index: -1, remoteStale }
+    const near = []
+    for (let i = 0; i < rows.length; i++) {
+      const title = rows[i]
+      if (!title || title.length < 2) continue
+      if (title === first || title.indexOf(first + ' ') === 0) near.push(i)
+    }
+    if (near.length !== 1) return { index: -1, remoteStale }
+    const row = rows[near[0]]
+    if (row.length >= local.length || local.indexOf(row) !== 0) return { index: -1, remoteStale }
+    if (!/^[\s.,:;·•|/\\-—–]/.test(local.slice(row.length))) return { index: -1, remoteStale }
+    return { index: near[0], remoteStale }
+  }
+
   // Only a plain safe integer proves an exact unread count. A rounded or
   // otherwise malformed indicator is an unknown observation, never read=0.
   const countOf = item => {
@@ -5729,9 +5971,13 @@ async function __chatHubMaxUnread(favs, allowScroll) {
     let rank = 9999
     let time = null
     let avatar = null
-    const candidates = items.map((item, index) => ({ item, index })).filter(r => nameOf(r.item) === String(f.title).trim())
     const duplicatePin = favs.some(other => other.id !== f.id && String(other.title).trim() === String(f.title).trim())
-    const idx = !duplicatePin && candidates.length === 1 ? candidates[0].index : -1
+    // Локальная подпись пина может быть переименована: «Саша Любимый сын» в
+    // «Избранном» против «Саша» в MAX. Сначала карта реального имени из шапки,
+    // затем точное имя, затем единственное частичное совпадение.
+    const picked = pickRow(items.map(item => nameOf(item)), f.title,
+      f.remoteTitle || '', !duplicatePin)
+    const idx = picked.index
     const observedCount = idx >= 0 ? countOf(items[idx]) : null
     if (idx >= 0 && observedCount !== null) {
       rank = idx
@@ -5749,7 +5995,7 @@ async function __chatHubMaxUnread(favs, allowScroll) {
     // автор вшит в начало текста. Формируем единое «Автор: текст».
     const authorEl = idx >= 0 ? items[idx].querySelector('span.author') : null
     preview = formatMaxPreview(preview, authorEl ? authorEl.textContent : '')
-    out.push({ id: f.id, found: idx >= 0 && observedCount !== null, unread: unread, count: count, mentions: 0, rank: rank, time: time, avatar: avatar, preview: preview.slice(0, 110) })
+    out.push({ id: f.id, found: idx >= 0 && observedCount !== null, unread: unread, count: count, mentions: 0, rank: rank, time: time, avatar: avatar, preview: preview.slice(0, 110), remoteTitleStale: picked.remoteStale })
   }
   // п.20: общая сумма непрочитанных по ВСЕМУ списку MAX — на вкладку.
   // Маркеров упоминаний список MAX не показывает — только общее число.

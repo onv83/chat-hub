@@ -6120,3 +6120,384 @@ test('TG-READ-BADGE: открытие чата не трогает счётчи�
   assert.equal(rowOf('pin-a').classes.selected, true)
   assert.equal(rowOf('pin-mm').classes.selected, false)
 })
+
+/* ---------- MAX-ACTIVE-TAIL: последнее сообщение ОТКРЫТОЙ переписки ---------- */
+// Синтетическая лента открытого чата MAX. Классы — те же, что читает сборщик
+// истории: .messageWrapper[role], span.text[data-message-markup], .meta,
+// .author .name, разделители дня .capsuleSeparator/.systemCapsule.
+// Движок селекторов минимальный: tag, .class, [attr] и потомок через пробел.
+function chatNode(tag, classes, text, children = [], attrs = []) {
+  const node = {
+    tag, classes: classes ? classes.split(/\s+/).filter(Boolean) : [], text, children, attrs, parent: null,
+    get textContent() { return text + children.map(c => c.textContent).join('') },
+    cloneNode() { return node },
+    matches(selector) { return chatMatches(node, selector) },
+    querySelectorAll(selector) { return chatSelect(node, selector) },
+    querySelector(selector) { return chatSelect(node, selector)[0] || null }
+  }
+  for (const child of children) child.parent = node
+  return node
+}
+function chatMatchesOne(node, compound) {
+  if (!node || !node.tag) return false
+  let rest = String(compound).trim()
+  const tag = (/^[a-z0-9]+/i.exec(rest) || [''])[0]
+  if (tag) {
+    if (tag.toLowerCase() !== String(node.tag).toLowerCase()) return false
+    rest = rest.slice(tag.length)
+  }
+  const attrs = Array.from(rest.matchAll(/\[([^\]=]+)\]/g)).map(m => m[1].trim())
+  if (!attrs.every(name => node.attrs.includes(name))) return false
+  rest = rest.replace(/\[[^\]]*\]/g, '')
+  return rest.split('.').filter(Boolean).every(name => node.classes.includes(name))
+}
+function chatMatches(node, selector) {
+  return String(selector).split(',').map(s => s.trim()).filter(Boolean).some(compound => {
+    const parts = compound.split(/\s+/)
+    if (!chatMatchesOne(node, parts[parts.length - 1])) return false
+    let ancestor = node.parent
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (ancestor && !chatMatchesOne(ancestor, parts[i])) ancestor = ancestor.parent
+      if (!ancestor) return false
+      ancestor = ancestor.parent
+    }
+    return true
+  })
+}
+function chatSelect(root, selector) {
+  const all = []
+  const visit = el => { for (const child of el.children) { all.push(child); visit(child) } }
+  visit(root)
+  return all.filter(el => chatMatches(el, selector))
+}
+function maxChatMessage({ text = '', author = '', time = '', out = false } = {}) {
+  const children = [chatNode('span', 'text', text, [], ['data-message-markup'])]
+  if (author) children.push(chatNode('div', 'author', '', [chatNode('span', 'name', author)]))
+  if (time) children.push(chatNode('span', 'meta', time))
+  if (out) children.push(chatNode('span', 'message message--isOut', ''))
+  return chatNode('div', 'messageWrapper', '', children, ['role'])
+}
+function maxChatSeparator(text) { return chatNode('div', 'capsuleSeparator', text) }
+function maxChatDoc(children, { pathname = '/-123' } = {}) {
+  const root = chatNode('div', 'history history--withBottomMargin', '', children, ['data-scale'])
+  return {
+    root, readyState: 'complete', location: { pathname },
+    body: chatNode('div', 'body', ''),
+    querySelectorAll(selector) {
+      if (String(selector) === 'aside div.item') return []
+      return chatSelect(root, selector)
+    },
+    querySelector(selector) {
+      const sel = String(selector)
+      if (sel === '.history.history--withBottomMargin[data-scale]' || sel === '.history') return root
+      return chatSelect(root, sel)[0] || null
+    }
+  }
+}
+// Строка «Избранного» для проверки перерисовки: время и превью.
+function tailRowStub(pinId) {
+  const time = { textContent: '', title: '' }
+  const preview = { dataset: {}, textContent: '', innerHTML: '' }
+  const row = {
+    dataset: { pin: pinId },
+    querySelector(selector) {
+      if (selector === '.row-time') return time
+      if (selector === '.chat-row-preview') return preview
+      return null
+    }
+  }
+  return { row, time, preview }
+}
+const TAIL_NOW = new Date(2026, 10, 23, 12, 0, 0, 0).getTime()
+class TailClock extends Date {
+  constructor(...args) { super(...(args.length ? args : [TAIL_NOW])) }
+  static now() { return TAIL_NOW }
+}
+const TAIL_FUNCS = ['__chatHubMaxChatTail', 'maxTailStamp', 'mergeMaxChatTail', 'mergeLastMessageTime',
+  'fmtChatWhen', 'parseChatTime', 'formatMaxPreview', 'refreshUnreadPresentation',
+  'sortFavoritesByActivity', 'setRowPreview', 'fmtRowTime']
+function tailSandbox(doc, state) {
+  return sandbox(TAIL_FUNCS, {
+    Date: TailClock, document: doc, location: { pathname: '/-123' }, updateBadge2() {},
+    // escapeHtml — константа-стрелка рендерера (не function), для этой проверки
+    // достаточно неэкранирующей заглушки: проверяем текст, а не разметку.
+    escapeHtml: value => String(value == null ? '' : value),
+    renderChatList() {}, scheduleActSave() {}, state
+  })
+}
+function tailState(overrides = {}) {
+  return {
+    activePinId: 'synthetic',
+    cfg: { services: [{ id: 'max', name: 'MAX' }], pinned: [
+      { id: 'older', serviceId: 'max', title: 'Older room' },
+      { id: 'synthetic', serviceId: 'max', title: 'Synthetic room' }
+    ] },
+    lastMsgAt: { older: clockAt(11, 30), synthetic: clockAt(10, 0) },
+    lastMsgDayOnly: { older: false, synthetic: false },
+    lastMsgText: { older: '23.11 11:30', synthetic: '23.11 10:00' },
+    lastMsgPreview: { older: 'старое', synthetic: 'старое' },
+    msgAuth: {}, unreadTotals: {}, unreadDots: {}, ...overrides
+  }
+}
+
+test('MAX-ACTIVE-TAIL: хвост открытой переписки обновляет время, превью и порядок', () => {
+  const doc = maxChatDoc([
+    maxChatSeparator('Сегодня'),
+    maxChatMessage({ text: 'Новое сообщение', author: 'Илья М:', time: '11:36' })
+  ])
+  const stub = tailRowStub('synthetic')
+  const plainQuery = doc.querySelector.bind(doc)
+  doc.querySelector = selector => selector === '.chat-row[data-pin="synthetic"]' ? stub.row : plainQuery(selector)
+  const state = tailState()
+  const ctx = tailSandbox(doc, state)
+
+  const tail = JSON.parse(ctx.__chatHubMaxChatTail())
+  assert.equal(tail.ok, true)
+  assert.equal(tail.pathname, '/-123')
+  assert.equal(tail.text, 'Новое сообщение')
+  assert.equal(tail.author, 'Илья М')
+  assert.equal(tail.time, '11:36')
+  assert.equal(tail.date, 'Сегодня')
+  assert.equal(tail.hasText, true)
+
+  assert.equal(ctx.mergeMaxChatTail('synthetic', tail), true)
+  assert.equal(state.lastMsgAt.synthetic, clockAt(11, 36), 'время — из .meta открытого чата')
+  assert.equal(state.lastMsgDayOnly.synthetic, false)
+  assert.equal(state.lastMsgText.synthetic, '23.11 11:36')
+  assert.equal(state.lastMsgPreview.synthetic, 'Илья М: Новое сообщение')
+  assert.deepEqual(state.cfg.pinned.map(p => p.id), ['synthetic', 'older'], 'чат поднялся в сортировке')
+  assert.equal(stub.preview.dataset.txt, 'Илья М: Новое сообщение', 'строка перерисована')
+  assert.equal(stub.time.textContent, '11:36')
+})
+
+test('MAX-ACTIVE-TAIL: хвост старее известного времени ничего не меняет', () => {
+  const doc = maxChatDoc([maxChatMessage({ text: 'прошлое', author: 'Илья М:', time: '10:24' })])
+  const state = tailState()
+  state.lastMsgAt.synthetic = clockAt(11, 36)
+  state.lastMsgText.synthetic = '23.11 11:36'
+  state.lastMsgPreview.synthetic = 'актуальное'
+  const ctx = tailSandbox(doc, state)
+
+  const tail = JSON.parse(ctx.__chatHubMaxChatTail())
+  assert.equal(tail.time, '10:24')
+  assert.equal(ctx.mergeMaxChatTail('synthetic', tail), false)
+  assert.equal(state.lastMsgAt.synthetic, clockAt(11, 36))
+  assert.equal(state.lastMsgPreview.synthetic, 'актуальное')
+  assert.deepEqual(state.cfg.pinned.map(p => p.id), ['older', 'synthetic'], 'порядок не изменился')
+})
+
+test('MAX-ACTIVE-TAIL: сообщение без автора даёт превью без служебного префикса', () => {
+  const doc = maxChatDoc([maxChatMessage({ text: 'Привет, как дела?', time: '11:36' })])
+  const state = tailState()
+  state.lastMsgAt.synthetic = 0
+  const ctx = tailSandbox(doc, state)
+
+  const tail = JSON.parse(ctx.__chatHubMaxChatTail())
+  assert.equal(tail.author, null)
+  assert.equal(ctx.mergeMaxChatTail('synthetic', tail), true)
+  assert.equal(state.lastMsgPreview.synthetic, 'Привет, как дела?')
+  assert.equal(/^—:/.test(state.lastMsgPreview.synthetic), false)
+  assert.equal(/^null:/.test(state.lastMsgPreview.synthetic), false)
+})
+
+test('MAX-ACTIVE-TAIL: пустой чат (NO_MESSAGES) не меняет состояние и не падает', () => {
+  const doc = maxChatDoc([maxChatSeparator('Сегодня')])
+  const state = tailState()
+  const before = JSON.stringify({ at: state.lastMsgAt, preview: state.lastMsgPreview })
+  const ctx = tailSandbox(doc, state)
+
+  const tail = JSON.parse(ctx.__chatHubMaxChatTail())
+  assert.deepEqual(tail, { ok: false, code: 'NO_MESSAGES' })
+  assert.equal(ctx.mergeMaxChatTail('synthetic', tail), false)
+  assert.equal(JSON.stringify({ at: state.lastMsgAt, preview: state.lastMsgPreview }), before)
+})
+
+test('MAX-ACTIVE-TAIL: разделитель «Вчера» и время дают вчерашний timestamp', () => {
+  const doc = maxChatDoc([
+    maxChatSeparator('Вчера'),
+    maxChatMessage({ text: 'вчерашнее', author: 'Илья М:', time: '18:28' })
+  ])
+  const state = tailState()
+  // Уже известное время — вчера утром: вчерашние 18:28 новее и должны применяться.
+  state.lastMsgAt.synthetic = new Date(2026, 10, 22, 9, 0, 0, 0).getTime()
+  const ctx = tailSandbox(doc, state)
+
+  const tail = JSON.parse(ctx.__chatHubMaxChatTail())
+  assert.equal(tail.date, 'Вчера')
+  assert.equal(ctx.mergeMaxChatTail('synthetic', tail), true)
+  const at = new Date(state.lastMsgAt.synthetic)
+  assert.equal(at.getDate(), 22, 'это 22-е, а не сегодняшнее 23-е')
+  assert.equal(at.getHours(), 18)
+  assert.equal(at.getMinutes(), 28)
+  assert.equal(state.lastMsgDayOnly.synthetic, false)
+  assert.equal(state.lastMsgText.synthetic, '22.11 18:28')
+})
+
+test('MAX-ACTIVE-TAIL: цикл опроса активного MAX-пина читает открытую переписку', async () => {
+  const h = activePinHost('max', {
+    serviceDoc: maxList({ preview: 'старое сообщение', badge: 3, time: '10:24' }),
+    pinDoc: maxList({ preview: '', badge: null, time: '' })
+  })
+  const chatDoc = maxChatDoc([
+    maxChatSeparator('Сегодня'),
+    maxChatMessage({ text: 'Новое сообщение', author: 'Илья М:', time: '11:36' })
+  ])
+  h.state.pinViews.synthetic = {
+    isConnected: true,
+    async executeJavaScript(source) {
+      const guest = vm.createContext({ document: chatDoc, location: { pathname: '/-123' }, window: {}, URL, setTimeout, clearTimeout })
+      return await new vm.Script(source).runInContext(guest)
+    }
+  }
+  // Новые функции живут в renderer.js и в старом харнессе отсутствуют:
+  // до реализации тест падает на наблюдаемом поведении, а не на фикстуре.
+  for (const name of ['__chatHubMaxChatTail', 'maxTailStamp', 'probeMaxChatTail', 'mergeMaxChatTail']) {
+    try { vm.runInContext(extractFunction(name), h.ctx) } catch (e) {}
+  }
+  await h.ctx.pollUnread()
+  assert.equal(h.state.lastMsgAt.synthetic, clockAt(11, 36), 'время взято из открытой переписки')
+  assert.equal(h.state.lastMsgPreview.synthetic, 'Илья М: Новое сообщение')
+  assert.deepEqual(JSON.parse(JSON.stringify(h.state.unreadTotals.synthetic)), { c: 3, m: 0 }, 'счётчики непрочитанного не тронуты')
+})
+
+/* ---------- MAX-RENAME: локальная подпись пина ≠ имя чата в MAX ---------- */
+// Живой замер: пин «Саша Любимый сын», строка списка MAX — «Саша»,
+// время span.time.svelte-q2jdqb «13:18», превью span.text.svelte-q2jdqb.
+function maxListDoc(rows) {
+  const items = rows.map(row => chatNode('div', 'item', '', [
+    chatNode('span', 'name', row.title || ''),
+    chatNode('span', 'text svelte-q2jdqb', row.preview || ''),
+    ...(row.author ? [chatNode('span', 'author', row.author + ':')] : []),
+    ...(row.time ? [chatNode('span', 'meta', '', [chatNode('span', 'text', row.time)])] : []),
+    ...(row.badge ? [chatNode('div', 'indicator', '', [chatNode('span', 'text--20', '', [chatNode('span', '', String(row.badge))])])] : [])
+  ]))
+  return {
+    querySelectorAll(selector) { return String(selector) === 'aside div.item' ? items : [] },
+    querySelector() { return null }
+  }
+}
+async function maxUnreadOut(doc, favs) {
+  const ctx = sandbox(['__chatHubMaxUnread', 'formatMaxPreview', 'parseChatTime'], {
+    document: doc, __chatHubScanRows: async collect => collect(), __chatHubBoundedAvatar: async () => null
+  })
+  return JSON.parse(await ctx.__chatHubMaxUnread(favs, false))
+}
+
+test('MAX-RENAME: переименованный пин находит строку «Саша» и обновляет превью и время', async () => {
+  const out = await maxUnreadOut(maxListDoc([{ title: 'Саша', preview: 'привет', author: 'Илья М', time: '13:18' }]),
+    [{ id: 'sasha', title: 'Саша Любимый сын' }])
+  assert.equal(out.favs[0].found, true)
+  assert.equal(out.favs[0].preview, 'Илья М: привет')
+  assert.equal(out.favs[0].time, '13:18')
+  assert.equal(out.favs[0].rank, 0)
+  assert.equal(out.favs[0].remoteTitleStale, false, 'без карты сбрасывать нечего')
+})
+
+test('MAX-RENAME: две похожие строки («Саша», «Саша 2») — не найдено, не угадываем', async () => {
+  const out = await maxUnreadOut(maxListDoc([
+    { title: 'Саша', preview: 'первая', time: '13:18' },
+    { title: 'Саша 2', preview: 'вторая', time: '13:10' }
+  ]), [{ id: 'sasha', title: 'Саша Любимый сын' }])
+  assert.equal(out.favs[0].found, false)
+  assert.equal(out.favs[0].rank, 9999)
+  assert.equal(out.favs[0].preview, '')
+})
+
+test('MAX-RENAME: точное совпадение приоритетнее частичного', async () => {
+  const out = await maxUnreadOut(maxListDoc([
+    { title: 'Саша', preview: 'чужое', time: '13:18' },
+    { title: 'Саша 2', preview: 'моё', time: '13:10' }
+  ]), [{ id: 'sasha2', title: 'Саша 2' }])
+  assert.equal(out.favs[0].found, true)
+  assert.equal(out.favs[0].rank, 1)
+  assert.equal(out.favs[0].preview, 'моё')
+})
+
+test('MAX-RENAME: карта из шапки используется раньше точного имени; промах карты — сброс', async () => {
+  const out = await maxUnreadOut(maxListDoc([
+    { title: 'Саша', preview: 'из карты', time: '13:18' },
+    { title: 'Саша Любимый сын', preview: 'локальное', time: '12:00' }
+  ]), [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }])
+  assert.equal(out.favs[0].found, true)
+  assert.equal(out.favs[0].rank, 0, 'карта важнее точного локального имени')
+  assert.equal(out.favs[0].preview, 'из карты')
+
+  const missed = await maxUnreadOut(maxListDoc([{ title: 'Петя', preview: 'чужое', time: '13:18' }]),
+    [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }])
+  assert.equal(missed.favs[0].found, false)
+  assert.equal(missed.favs[0].remoteTitleStale, true, 'карта устарела — хост её сбросит')
+})
+
+test('MAX-RENAME: карта из шапки читается при открытии пина и не уходит в конфиг', async () => {
+  const guestDoc = {
+    querySelectorAll(selector) {
+      return String(selector) === 'button.main[aria-label]'
+        ? [{ getAttribute: () => 'Открыть профиль Саша' }] : []
+    }
+  }
+  const view = {
+    isConnected: true,
+    async executeJavaScript(source) {
+      const guest = vm.createContext({ document: guestDoc, location: { pathname: '/1' } })
+      return await new vm.Script(source).runInContext(guest)
+    }
+  }
+  const state = {
+    cfg: { pinned: [{ id: 'sasha', serviceId: 'max', title: 'Саша Любимый сын' }], services: [], activity: {} },
+    pinViews: { sasha: view }, lastMsgAt: {}, lastMsgDayOnly: {}, lastMsgText: {}, lastMsgPreview: {},
+    msgAuth: {}, liveAct: {}, tgPeerOf: {}, prevUnread: {}, unreadBaseC: {}, unreadBaseM: {},
+    unreadTotals: {}, unreadTotalsAt: {}, unreadDots: {}, svcTabTotals: {}
+  }
+  const ctx = sandbox(['readMaxRemoteTitle', 'unreadViewState', 'unreadGuestCall', '__chatHubMaxChatIdentity'], { state })
+  assert.equal(await ctx.readMaxRemoteTitle('sasha'), 'Саша')
+  assert.equal(state.maxRemoteTitle.sasha, 'Саша')
+
+  const present = sandbox(['refreshUnreadPresentation', 'sortFavoritesByActivity', 'fmtRowTime', 'setRowPreview', 'activitySnapshot'], {
+    state, document: { querySelector: () => null }, updateBadge2() {}, renderChatList() {}, scheduleActSave() {}
+  })
+  present.refreshUnreadPresentation()
+  assert.equal(state.maxRemoteTitle.sasha, 'Саша', 'карта переживает перерисовку строк')
+  assert.equal(JSON.stringify(present.activitySnapshot()).includes('maxRemoteTitle'), false,
+    'карта — состояние сессии, а не конфиг')
+})
+
+test('MAX-RENAME: опрос поднимает переименованный чат и обновляет строку', async () => {
+  const pins = [
+    { id: 'older', serviceId: 'max', title: 'Старый чат' },
+    { id: 'sasha', serviceId: 'max', title: 'Саша Любимый сын' }
+  ]
+  let now = new Date(2026, 10, 23, 14, 0, 0, 0).getTime()
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])) }
+    static now() { return now }
+  }
+  const doc = maxListDoc([{ title: 'Саша', preview: 'привет', author: 'Илья М', time: '13:18' }])
+  const view = {
+    isConnected: true,
+    async executeJavaScript(source) {
+      const guest = vm.createContext({ document: doc, window: {} })
+      return await new vm.Script(source).runInContext(guest)
+    }
+  }
+  const state = {
+    cfg: { services: [{ id: 'max' }], pinned: pins }, svcViews: { max: view }, pinViews: {}, activePinId: '',
+    pinAvatars: { older: 'cached', sasha: 'cached' }, unreadTotals: {}, unreadTotalsAt: {}, unreadBaseC: {}, unreadBaseM: {}, prevUnread: {},
+    rankAct: {}, lastMsgAt: { older: clockAt(11, 30) }, lastMsgDayOnly: {}, lastMsgText: {},
+    lastMsgPreview: {}, liveAct: {}, unreadDots: {}, unreadTotals: {}, maxRemoteTitle: {}
+  }
+  const ctx = sandbox(['pollUnread', '__chatHubMaxUnread', '__chatHubGrabAvatar', '__chatHubScanRows',
+    '__chatHubBoundedAvatar', 'formatMaxPreview', 'tabBadgeTotal', 'unreadDeltaFor', 'shouldBumpLiveAct',
+    'shouldMergeDomTime', 'runUnreadJob', 'unreadViewState', 'unreadGuestCall', 'restorePreviewAuthor',
+    'pollUnreadService', 'refreshUnreadPresentation', 'refreshSelectedUnread', 'parseChatTime',
+    'mergeLastMessageTime', 'fmtChatWhen', 'mergeMaxLastMessageTime', 'sortFavoritesByActivity',
+    'fmtRowTime', 'setRowPreview'], {
+    Date: Clock, setTimeout, clearTimeout, state, favoritesOf: () => pins, svcViewFor: () => view,
+    document: { querySelector: () => null }, updateBadge2() {}, updateBadge() {},
+    renderChatList() {}, scheduleActSave() {}, __chatHubGrabAvatar: function () {}
+  })
+  ctx.UNREAD_EXTRACTORS = { max: ctx.__chatHubMaxUnread }
+  await ctx.pollUnread()
+  assert.equal(state.lastMsgAt.sasha, clockAt(13, 18), 'время из строки «Саша»')
+  assert.equal(state.lastMsgPreview.sasha, 'Илья М: привет')
+  assert.deepEqual(state.cfg.pinned.map(p => p.id), ['sasha', 'older'], 'чат поднялся выше старого')
+})
