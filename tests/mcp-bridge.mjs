@@ -14,6 +14,10 @@ const fixture = path.join(root, 'tests', 'fixtures', 'fake-connector.mjs')
 const mainPath = path.join(root, 'mcp-export', 'bridge', 'main.js')
 
 const DAY_MS = 24 * 60 * 60 * 1000
+// Момент съёмки фикстур. Без явного `now` глубина считается от реальных часов:
+// через неделю после exportedAt сообщения фикстур выпадают из окна, и тест
+// падает, хотя код не менялся. То же значение зафиксировано в manifest().
+const FIXTURE_NOW = new Date('2026-11-23T12:00:00+07:00')
 
 function bridge(name) {
   return require(path.join(root, 'mcp-export', 'bridge', name + '.js'))
@@ -328,7 +332,7 @@ test('CLI: stdout содержит ровно один JSON-объект', async
   const report = await main([
     '--manifest', path.join(dir, 'manifest.json'),
     '--out', out
-  ], { registry, adapters, log: () => {}, stdout: output })
+  ], { registry, adapters, now: FIXTURE_NOW, log: () => {}, stdout: output })
 
   const text = output.chunks.join('')
   assert.equal(text.endsWith('\n'), true)
@@ -352,7 +356,7 @@ test('runExport: два проекта дают два файла и осозн�
       ]
     })
   }
-  const report = await runExport(manifest(dir, chats), { adapters })
+  const report = await runExport(manifest(dir, chats), { adapters, now: FIXTURE_NOW })
   assert.equal(report.ok, true)
   assert.equal(report.files.length, 2)
   assert.deepEqual(report.files.map(item => item.project), ['14544', '15955'])
@@ -398,7 +402,7 @@ test('runExport: ошибка одного адаптера не мешает о
     },
     max: async () => ({ messages: [message({ service: 'max', chatId: '99', messageId: 'max-1', text: 'живой чат' })] })
   }
-  const report = await runExport(manifest(dir, chats), { adapters })
+  const report = await runExport(manifest(dir, chats), { adapters, now: FIXTURE_NOW })
   const bad = report.chats.find(item => item.pinId === 'bad')
   const good = report.chats.find(item => item.pinId === 'good')
   assert.equal(bad.status, 'error')
@@ -1250,7 +1254,8 @@ test('prefetched: чат из окна ChatHub не зовёт адаптер и
         max: { command: process.execPath, args: [fixture], env: {}, tools: ['max_read_history'] }
       }
     },
-    createClient: () => { clientCalls += 1; throw new Error('клиент не должен создаваться') }
+    createClient: () => { clientCalls += 1; throw new Error('клиент не должен создаваться') },
+    now: FIXTURE_NOW
   })
   assert.equal(adapterCalls, 0)
   assert.equal(clientCalls, 0)
@@ -1272,7 +1277,7 @@ test('prefetched: ошибка сборки MAX не мешает остальн
   const adapters = {
     mm: async () => ({ messages: [message({ text: 'живой MM' })] })
   }
-  const report = await runExport(manifest(dir, chats), { adapters })
+  const report = await runExport(manifest(dir, chats), { adapters, now: FIXTURE_NOW })
   const failed = report.chats.find(item => item.pinId === 'pmax')
   const ok = report.chats.find(item => item.pinId === 'pmm')
   assert.equal(failed.status, 'error')
@@ -1322,7 +1327,7 @@ test('prefetched: DOM-диагностика MAX доезжает до отчё�
   const base = prefetchedChat()
   const report = await runExport(manifest(dir, [prefetchedChat({
     prefetched: { ...base.prefetched, diag, 'лишнее': 'не должно попасть' }
-  })]), { adapters: {} })
+  })]), { adapters: {}, now: FIXTURE_NOW })
   assert.equal(report.chats[0].status, 'ok')
   assert.deepEqual(report.chats[0].diag, diag)
 })
@@ -1350,7 +1355,7 @@ test('prefetched: второй замер DOM-диагностики MAX сох�
   const base = prefetchedChat()
   const report = await runExport(manifest(dir, [prefetchedChat({
     prefetched: { ...base.prefetched, diag }
-  })]), { adapters: {} })
+  })]), { adapters: {}, now: FIXTURE_NOW })
   const saved = report.chats[0].diag
   assert.equal(saved.docCapsules.total, 2)
   assert.deepEqual(saved.docCapsules.texts, ['Сегодня', 'Вчера'])
@@ -1431,7 +1436,8 @@ test('prefetched: CLI не поднимает коннектор для серв
     adapters: { max: async () => { throw new Error('адаптер не должен вызываться') } },
     createClient: () => { clientCalls += 1; throw new Error('клиент не должен создаваться') },
     stdout: { write: text => lines.push(text) },
-    log: () => {}
+    log: () => {},
+    now: FIXTURE_NOW
   })
   assert.equal(clientCalls, 0)
   assert.equal(report.chats[0].status, 'ok')
@@ -1451,7 +1457,8 @@ test('prefetched: строки сборщика MAX из manifest.maxNotes по�
   ]
   const report = await runExport(manifest(dir, [prefetchedChat()], { maxNotes: notes }), {
     registry: { version: 1, connectors: {} },
-    adapters: {}
+    adapters: {},
+    now: FIXTURE_NOW
   })
   assert.equal(report.chats[0].status, 'ok')
   // Строки идут отдельным полем отчёта: чат их не дублирует.
