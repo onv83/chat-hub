@@ -51,8 +51,13 @@ function deriveChatId(service, url) {
 function buildManifest(pins, options) {
   const chats = []
   const skipped = []
+  const exportAll = options && options.exportAll === true
   for (const pin of Array.isArray(pins) ? pins : []) {
-    if (!pin || pin.mcpProject === null || pin.mcpProject === undefined || String(pin.mcpProject).trim() === '') continue
+    const rawProject = pin && pin.mcpProject
+    const hasProject = rawProject !== null && rawProject !== undefined && String(rawProject).trim() !== ''
+    if (!pin) continue
+    // Без режима «все чаты» выгружаются только пины с заполненным проектом.
+    if (!hasProject && !exportAll) continue
     const chatId = deriveChatId(pin.serviceId, pin.url)
     const base = {
       pinId: pin.id,
@@ -61,7 +66,7 @@ function buildManifest(pins, options) {
       title: pin.title || '',
       url: pin.url
     }
-    const { projects } = parseProjects(pin.mcpProject)
+    const { projects } = parseProjects(hasProject ? rawProject : '')
     if (!EXPORT_SERVICES.has(pin.serviceId)) {
       skipped.push({ ...base, code: 'unsupported_service' })
       continue
@@ -71,11 +76,11 @@ function buildManifest(pins, options) {
       skipped.push({ ...base, code: 'bad_url' })
       continue
     }
-    if (!projects.length) {
+    if (hasProject && !projects.length) {
       skipped.push({ ...base, code: 'bad_project' })
       continue
     }
-    chats.push({ ...base, projects })
+    chats.push(hasProject ? { ...base, projects } : { ...base, projects, projectless: true })
   }
   return {
     exportedAt: formatExportedAt(options.now),

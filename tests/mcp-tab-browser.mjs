@@ -153,7 +153,7 @@ after(async () => {
   if (profile) { try { rmSync(profile, { recursive: true, force: true }) } catch {} }
 })
 
-test('MCP: вкладка открывается, видны три карточки, ползунок и кнопка выгрузки', async () => {
+test('MCP: вкладка открывается, видны четыре карточки, ползунок и кнопка выгрузки', async () => {
   const result = await evaluate(`(() => {
     const sec = document.createElement('section');
     document.body.appendChild(sec);
@@ -190,6 +190,8 @@ test('MCP: вкладка открывается, видны три карточ
       runSelector: !!document.querySelector('#mcp-export-run'),
       runDisabled: document.querySelector('#mcp-export-run').disabled,
       ydxButtonsDisabled: [...pane.querySelectorAll('[data-mcp-card="ydx"] button')].every(button => button.disabled),
+      tgButtonsDisabled: [...pane.querySelectorAll('[data-mcp-card="tg"] button')].every(button => button.disabled),
+      tgStatus: pane.querySelector('#mcp-status-tg').textContent,
       telegram: /Telegram|mcp-status-tg/.test(pane.textContent),
       activePinId: state.activePinId,
       pinViewCount: Object.keys(state.pinViews).length,
@@ -198,8 +200,8 @@ test('MCP: вкладка открывается, видны три карточ
   })()`)
   assert.deepEqual(result.tabs, ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'mcp', 'diagnostics'])
   assert.deepEqual(result.visible, ['mcp'])
-  assert.deepEqual(result.cards, ['mm', 'max', 'ydx'])
-  assert.deepEqual(result.headings, ['Mattermost', 'MAX', 'Яндекс Телемост'])
+  assert.deepEqual(result.cards, ['mm', 'max', 'tg', 'ydx'])
+  assert.deepEqual(result.headings, ['Mattermost', 'MAX', 'Telegram', 'Яндекс Телемост'])
   assert.equal(result.hasRange, true)
   assert.equal(result.rangeMin, '1')
   assert.equal(result.rangeMax, '30')
@@ -207,7 +209,9 @@ test('MCP: вкладка открывается, видны три карточ
   assert.equal(result.runSelector, true)
   assert.equal(result.runDisabled, false)
   assert.equal(result.ydxButtonsDisabled, false, 'кнопки Яндекса активны, как у mm/max')
-  assert.equal(result.telegram, false)
+  assert.equal(result.telegram, true)
+  assert.equal(result.tgStatus, 'встроенное чтение')
+  assert.equal(result.tgButtonsDisabled, true, 'у Telegram коннектора нет — кнопки выключены')
 
   await sleep(80)
   const statuses = await evaluate(`(() => ({

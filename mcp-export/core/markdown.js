@@ -92,7 +92,7 @@ function incompleteServices(sections, chatResults) {
   return services
 }
 
-function renderProjectFile({ project, exportedAt, depthDays, chatSections, chatResults }) {
+function renderProjectFile({ project, exportedAt, depthDays, chatSections, chatResults, sourceKind }) {
   const sections = Array.isArray(chatSections) ? chatSections : []
   const lines = [
     '---',
@@ -100,6 +100,8 @@ function renderProjectFile({ project, exportedAt, depthDays, chatSections, chatR
     `exported_at: ${yamlQuote(exportedAt)}`,
     `depth_days: ${depthDays}`
   ]
+  // Файл чата без проекта помечается в шапке: это не проект, а один чат.
+  if (sourceKind === 'chat') lines.push('source_kind: chat')
   // Неполный состав файла честно помечается в шапке: partial и список сервисов,
   // у которых чат усечён или завершился ошибкой. При полном успехе полей нет.
   const incomplete = incompleteServices(sections, chatResults)

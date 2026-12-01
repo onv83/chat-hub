@@ -101,6 +101,28 @@ for (const [label, bad] of [['0', 0], ['31', 31], ['1.5', 1.5], ["'7'", '7'], ['
   })
 }
 
+test('mcpExportAll: true и false принимаются и сохраняются', t => {
+  for (const value of [true, false]) {
+    const f = fixture(t, good)
+    assert.equal(f.save({ ...f.get(), mcpExportAll: value }), true)
+    assert.equal(JSON.parse(fs.readFileSync(f.target, 'utf8')).mcpExportAll, value)
+    assert.equal(f.get().mcpExportAll, value)
+  }
+})
+
+test('mcpExportAll: отсутствие ключа даёт false после loadConfig', t => {
+  const f = fixture(t, good)
+  assert.equal(f.get().mcpExportAll, false)
+})
+
+for (const bad of ['true', 1, null]) {
+  test('mcpExportAll: значение ' + JSON.stringify(bad) + ' отклоняется без изменения файла', t => {
+    const f = fixture(t, good)
+    assert.throws(() => f.save({ ...f.get(), mcpExportAll: bad }))
+    assert.equal(fs.readFileSync(f.target, 'utf8'), good)
+  })
+}
+
 test('mcpExportDepthDays: отсутствие ключа даёт дефолт 7 после loadConfig', t => {
   const f = fixture(t, good)
   assert.equal(f.get().mcpExportDepthDays, 7)

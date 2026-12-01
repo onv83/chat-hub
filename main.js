@@ -72,6 +72,7 @@ const DEFAULT_CONFIG = {
   // Параметры MCP-экспорта: каталог не выбран, глубина — одна неделя.
   mcpExportDir: '',
   mcpExportDepthDays: 7,
+  mcpExportAll: false,
   favAvatarSize: 'large',
   favPreviewVisible: true,
   favPreviewLines: 2,
@@ -167,6 +168,7 @@ function validateConfig(value) {
   // Новые ключи не нормализуем: null и значения других типов отклоняем.
   if ('mcpExportDir' in value && (typeof value.mcpExportDir !== 'string' || value.mcpExportDir.length > 500 || /[\x00-\x1F]/.test(value.mcpExportDir))) invalid()
   if ('mcpExportDepthDays' in value && (!Number.isInteger(value.mcpExportDepthDays) || value.mcpExportDepthDays < 1 || value.mcpExportDepthDays > 30)) invalid()
+  if ('mcpExportAll' in value && typeof value.mcpExportAll !== 'boolean') invalid()
   if ('windowState' in value && value.windowState !== null) {
     if (!configObject(value.windowState)) invalid()
     for (const key of ['x', 'y', 'width', 'height']) {
@@ -547,6 +549,7 @@ function readYandexToken() {
       const child = execFile(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command',
+          'Import-Module Microsoft.PowerShell.SecretManagement -ErrorAction Stop; ' +
           'Get-Secret -Name ' + YANDEX_SECRET_NAME + ' -AsPlainText'],
         { windowsHide: true, timeout: YANDEX_TOKEN_TIMEOUT_MS, maxBuffer: 64 * 1024 },
         (error, stdout) => {
@@ -1034,7 +1037,7 @@ ipcMain.handle('mcp:export', async event => {
   if (mcpExportDirIsForbidden(exportDir)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
   let modules
   try { modules = mcpModules() } catch { return { ok: false, code: 'EXPORT_FAILED' } }
-  const manifest = modules.plan.buildManifest(config.pinned || [], { exportDir, depthDays: mcpDepthDays(), now: new Date() })
+  const manifest = modules.plan.buildManifest(config.pinned || [], { exportDir, depthDays: mcpDepthDays(), now: new Date(), exportAll: config.mcpExportAll === true })
   if (!manifest.chats.length) return { ok: false, code: 'NO_PROJECTS', skipped: manifest.skipped }
   if (!fs.existsSync(mcpBridgePath())) return { ok: false, code: 'BRIDGE_MISSING' }
   // MAX собирается в том же окне, где пользователь залогинен. Сбой сбора не
