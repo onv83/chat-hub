@@ -5819,6 +5819,169 @@ async function __chatHubCollectMaxHistory(requestJson) {
 // поэтому функция обязана быть на window (объявление само туда не попадает).
 if (typeof window !== 'undefined') window.__chatHubCollectMaxHistory = __chatHubCollectMaxHistory
 
+/* ---------- Telegram: сбор истории из вкладки ChatHub ----------
+   MTProto-коннектору нужны api_id/api_hash, поэтому историю читаем из того же
+   webview, где пользователь уже вошёл. Переключение — кликом по строке списка,
+   чтение — пузыри и служебные разделители дат. */
+function __chatHubTgIdentity() {
+  const peer = document.querySelector('.top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
+  const peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
+  const titleEl = peer || document.querySelector('.top .peer-title, .topbar .peer-title, .chat-info .peer-title')
+  return { hash: location.hash || '', peerId, title: titleEl ? String(titleEl.textContent || '').trim() : '' }
+}
+
+function __chatHubTgOpenChat(targetHash, targetTitle, timeoutMs) {
+  const wanted = String(targetHash || '').replace(/^#/, '').toLowerCase()
+  const rows = Array.from(document.querySelectorAll('a.row-clickable'))
+  const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase()
+  let row = rows.find(r => {
+    const href = String(r.getAttribute('href') || '').toLowerCase().replace(/^#/, '')
+    return href && href === wanted
+  })
+  if (!row && targetTitle) {
+    const matches = rows.filter(r => norm(r.textContent).includes(norm(targetTitle)))
+    if (matches.length > 1) return Promise.resolve({ ok: false, code: 'MULTIPLE_CHATS' })
+    if (matches.length === 1) row = matches[0]
+  }
+  if (!row) return Promise.resolve({ ok: false, code: 'CHAT_NOT_FOUND' })
+  row.click()
+  return new Promise(resolve => {
+    const started = Date.now()
+    const timer = setInterval(() => {
+      const peer = document.querySelector('.top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
+      const peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
+      const hash = String(location.hash || '').replace(/^#/, '').toLowerCase()
+      const hitHash = wanted && (hash === wanted || peerId === wanted || peerId === wanted.replace(/^@/, ''))
+      const hitTitle = targetTitle && peer && String(peer.textContent || '').trim() === String(targetTitle).trim()
+      if (hitHash || hitTitle) {
+        clearInterval(timer)
+        resolve({ ok: true, peerId, hash: location.hash || '' })
+      } else if (Date.now() - started > timeoutMs) {
+        clearInterval(timer)
+        resolve({ ok: false, code: 'SWITCH_TIMEOUT' })
+      }
+    }, 250)
+  })
+}
+
+function __chatHubTgReadWindow() {
+  const bubbles = Array.from(document.querySelectorAll('.bubbles .bubble'))
+  if (!bubbles.length) return { ok: false, code: 'NO_MESSAGES' }
+  const messages = []
+  let date = ''
+  for (const bubble of bubbles) {
+    const cls = String(bubble.className || '')
+    if (/\bservice\b/.test(cls)) {
+      const text = String(bubble.textContent || '').replace(/\s+/g, ' ').trim()
+      if (/^\d{1,2}\s+\S+/.test(text) || /^(сегодня|вчера|позавчера)$/i.test(text)) date = text
+      continue
+    }
+    const textEl = bubble.querySelector('.message, .translatable-message')
+    if (!textEl) continue
+    const clone = textEl.cloneNode(true)
+    clone.querySelectorAll('.time, .reactions, .reaction, .tail').forEach(node => node.remove())
+    const text = String(clone.textContent || '').replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    const timeEl = bubble.querySelector('.time, .message-time')
+    const nameEl = bubble.querySelector('.name')
+    messages.push({
+      mid: bubble.getAttribute('data-mid') || '',
+      text,
+      out: bubble.classList.contains('is-out'),
+      author: nameEl ? String(nameEl.textContent || '').trim() : '',
+      time: timeEl ? String(timeEl.textContent || '').trim() : '',
+      date
+    })
+  }
+  return messages.length ? { ok: true, messages } : { ok: false, code: 'NO_MESSAGES' }
+}
+
+async function __chatHubCollectTelegramHistory(requestJson) {
+  const report = { chats: [], restored: false, notes: [] }
+  let request = null
+  try {
+    const value = typeof requestJson === 'string' ? JSON.parse(requestJson) : requestJson
+    request = value && typeof value === 'object' ? value : null
+  } catch (e) { request = null }
+  const list = request && Array.isArray(request.chats) ? request.chats : []
+  const timeoutMs = Math.min(20000, Math.max(2000, Number(request && request.timeoutMs) || 12000))
+  const push = (chat, status, code, messages) => report.chats.push({
+    pinId: chat && chat.pinId !== undefined ? chat.pinId : null,
+    status,
+    code: code || null,
+    coverage: 'window',
+    messages: Array.isArray(messages) ? messages : []
+  })
+
+  const candidates = []
+  const activePin = (state.cfg.pinned || []).find(pin => pin.id === state.activePinId && pin.serviceId === 'tg')
+  if (activePin && state.pinViews[activePin.id]) candidates.push({ view: state.pinViews[activePin.id], source: 'pin' })
+  if (state.svcViews.tg) candidates.push({ view: state.svcViews.tg, source: 'service' })
+  let chosen = null
+  for (const candidate of candidates) {
+    const view = candidate.view
+    if (!view || view.isConnected === false || typeof view.executeJavaScript !== 'function') continue
+    if (!chosen) chosen = candidate
+    try {
+      const href = await view.executeJavaScript('location.href')
+      if (String(href || '').startsWith('https://web.telegram.org')) { chosen = candidate; break }
+    } catch (e) {}
+  }
+  if (!chosen) {
+    for (const chat of list) push(chat, 'error', 'TG_VIEW_MISSING')
+    return JSON.stringify(report)
+  }
+  const wv = chosen.view
+  report.notes.push('TG: рабочий webview — ' + chosen.source)
+  const call = (fn, ...args) => wv.executeJavaScript('(' + fn.toString() + ')(' + args.map(arg => JSON.stringify(arg)).join(', ') + ')')
+  const json = async promise => {
+    try {
+      const value = await promise
+      return typeof value === 'string' ? JSON.parse(value) : value
+    } catch (e) { return null }
+  }
+
+  const before = await json(call(__chatHubTgIdentity))
+  const original = before && before.hash ? { hash: before.hash, title: before.title } : null
+
+  for (const chat of list) {
+    const hash = (String(chat && chat.url || '').match(/#([-@A-Za-z0-9_]+)/) || [])[1] || ''
+    if (!hash) { push(chat, 'error', 'BAD_CHAT_ID'); continue }
+    const opened = await json(call(__chatHubTgOpenChat, hash, String(chat.title || ''), timeoutMs))
+    if (!opened || opened.ok !== true) { push(chat, 'error', opened && opened.code || 'CHAT_NOT_FOUND'); continue }
+    const read = await json(call(__chatHubTgReadWindow))
+    if (!read || read.ok !== true) { push(chat, 'error', read && read.code || 'MALFORMED_DOM'); continue }
+    const chatId = String(opened.peerId || hash)
+    const messages = []
+    for (let index = 0; index < read.messages.length; index += 1) {
+      const item = read.messages[index]
+      const stamp = __chatHubMaxStamp(item.date, item.time, false)
+      messages.push({
+        service: 'tg',
+        chatId,
+        messageId: item.mid || ('tg:' + chatId + ':' + index),
+        author: item.author || (item.out ? 'Я' : '—'),
+        timestamp: stamp,
+        text: item.text,
+        links: __chatHubMaxLinks(item.text)
+      })
+    }
+    push(chat, messages.length ? 'ok' : 'skipped', messages.length ? null : 'NO_MESSAGES', messages)
+  }
+
+  try {
+    if (original && original.hash) {
+      const back = await json(call(__chatHubTgOpenChat, original.hash.replace(/^#/, ''), original.title || '', Math.min(timeoutMs, 5000)))
+      report.restored = !!(back && back.ok === true)
+    }
+  } catch (e) { report.restored = false }
+
+  report.notes.push('TG: собрано ' + report.chats.reduce((sum, chat) => sum + (chat.messages || []).length, 0) + ' сообщений')
+  return JSON.stringify(report)
+}
+
+if (typeof window !== 'undefined') window.__chatHubCollectTelegramHistory = __chatHubCollectTelegramHistory
+
 async function __chatHubMaxUnread(favs, allowScroll) {
   const avatarBudget = { attempts: 0 }
   // MAX currently exposes only a virtual data-index, not immutable chat ID.

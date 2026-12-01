@@ -79,7 +79,14 @@ test('Неподдерживаемый URL или сервис не даёт и�
   assert.equal(deriveChatId('max', 'https://web.max.ru/'), null)
   assert.equal(deriveChatId('mm', 'https://mm.example.test/astra/channels/general/extra'), null)
   assert.equal(deriveChatId('mm', 'не URL'), null)
-  assert.equal(deriveChatId('tg', 'https://web.telegram.org/#123'), null)
+  assert.equal(deriveChatId('zoom', 'https://zoom.example.test/j/123'), null)
+})
+
+test('Telegram: якорь пина даёт идентификатор чата', () => {
+  const { deriveChatId } = core('plan')
+  assert.equal(deriveChatId('tg', 'https://web.telegram.org/k/#@ivan_petrov'), '@ivan_petrov')
+  assert.equal(deriveChatId('tg', 'https://web.telegram.org/k/#-1001234567890'), '-1001234567890')
+  assert.equal(deriveChatId('tg', 'https://web.telegram.org/k/'), null)
 })
 
 test('Манифест содержит только привязанные чаты и пропускает невалидный проект', () => {
@@ -551,19 +558,15 @@ function manifestOf(pins) {
   })
 }
 
-test('R1: пин Telegram с проектом отклоняется как неподдерживаемый сервис', () => {
+test('Telegram с проектом попадает в манифест (сбор идёт из вкладки ChatHub)', () => {
   const result = manifestOf([
-    { id: 'tg1', serviceId: 'tg', title: 'Канал', url: 'https://web.telegram.org/#123', mcpProject: '14544' }
+    { id: 'tg1', serviceId: 'tg', title: 'Канал', url: 'https://web.telegram.org/k/#-1001234567890', mcpProject: '14544' }
   ])
-  assert.deepEqual(result.chats, [])
-  assert.deepEqual(result.skipped, [{
-    pinId: 'tg1',
-    service: 'tg',
-    chatId: null,
-    title: 'Канал',
-    url: 'https://web.telegram.org/#123',
-    code: 'unsupported_service'
-  }])
+  assert.equal(result.chats.length, 1)
+  assert.equal(result.chats[0].service, 'tg')
+  assert.equal(result.chats[0].chatId, '-1001234567890')
+  assert.deepEqual(result.chats[0].projects, ['14544'])
+  assert.deepEqual(result.skipped, [])
 })
 
 test('R1: Mattermost без структуры канала попадает в bad_url', () => {

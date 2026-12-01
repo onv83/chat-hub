@@ -696,6 +696,44 @@ async function collectMaxPrefetched(sender, chats) {
   return done()
 }
 
+// Сбор Telegram через window.__chatHubCollectTelegramHistory: MTProto-коннектор
+// требует api_id/api_hash, поэтому читаем вкладку ChatHub, где сессия уже есть.
+// Сбой сбора не отменяет выгрузку: tg-чаты получают error, остальные идут.
+async function collectTelegramPrefetched(sender, chats) {
+  const result = new Map()
+  const notes = []
+  const failure = () => ({ messages: [], coverage: 'window', status: 'error', code: 'TG_COLLECT_FAILED' })
+  const done = () => ({ prefetched: result, notes: notes })
+  for (const chat of chats) result.set(chat.pinId, failure())
+  if (!sender || typeof sender.executeJavaScript !== 'function') return done()
+  let payload = null
+  try {
+    const request = {
+      chats: chats.map(chat => ({ pinId: chat.pinId, url: chat.url, title: chat.title })),
+      timeoutMs: MAX_COLLECT_TIMEOUT_MS,
+      windowStartMs: Date.now() - mcpDepthDays() * 24 * 60 * 60 * 1000
+    }
+    const raw = await sender.executeJavaScript('window.__chatHubCollectTelegramHistory(' + JSON.stringify(request) + ')')
+    payload = typeof raw === 'string' ? JSON.parse(raw) : raw
+  } catch { return done() }
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.chats)) return done()
+  notes.push(...maxCollectorNotes(payload.notes))
+  for (const item of payload.chats) {
+    if (!item || typeof item !== 'object' || !result.has(item.pinId)) continue
+    const status = item.status === 'ok' || item.status === 'skipped' || item.status === 'error' ? item.status : 'error'
+    const code = typeof item.code === 'string' && item.code
+      ? item.code
+      : (status === 'error' ? 'TG_COLLECT_FAILED' : null)
+    result.set(item.pinId, {
+      messages: Array.isArray(item.messages) ? item.messages : [],
+      coverage: item.coverage === 'full' || item.coverage === 'truncated' ? item.coverage : 'window',
+      status,
+      code
+    })
+  }
+  return done()
+}
+
 // последняя непустая строка stdout — отчёт моста; мусор в stdout разбор не ломает
 function parseMcpReport(stdout) {
   const lines = String(stdout || '').split('\n').map(line => line.trim()).filter(Boolean)
@@ -1009,6 +1047,16 @@ ipcMain.handle('mcp:export', async event => {
     }
     // Строки сборщика — отдельным полем manifest: мост кладёт их в report.notes.
     if (collected.notes.length) manifest.maxNotes = collected.notes
+  }
+  // Telegram собирается так же — из вкладки, где пользователь уже вошёл.
+  const tgChats = manifest.chats.filter(chat => chat && chat.service === 'tg')
+  if (tgChats.length) {
+    const collected = await collectTelegramPrefetched(event.sender, tgChats)
+    for (const chat of tgChats) {
+      chat.prefetched = collected.prefetched.get(chat.pinId)
+        || { messages: [], coverage: 'window', status: 'error', code: 'TG_COLLECT_FAILED' }
+    }
+    if (collected.notes.length) manifest.maxNotes = (manifest.maxNotes || []).concat(collected.notes)
   }
   // Токен Яндекса нужен только при наличии ydx-чатов. Ошибка чтения не
   // блокирует выгрузку: MM/MAX идут как обычно, ydx-чаты получат TOKEN_MISSING.
