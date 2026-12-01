@@ -6940,7 +6940,7 @@ function renderMcpSettings(host) {
     const status = mcpEl('span', {
       id: 'mcp-status-' + service,
       class: 'mcp-status',
-      text: service === 'tg' ? 'встроенное чтение' : 'проверяем…'
+      text: service === 'tg' || service === 'max' ? 'встроенное чтение' : 'проверяем…'
     })
     const actions = mcpEl('div', { class: 'mcp-actions' })
     for (const [action, label] of [['install', 'Установить/Обновить'], ['connect', 'Подключить существующий'], ['probe', 'Проверить']]) {
@@ -6950,7 +6950,9 @@ function renderMcpSettings(host) {
         type: 'button',
         text: label,
         disabled: true,
-        title: service === 'tg' ? 'встроенное чтение из вкладки ChatHub — коннектор не нужен' : 'появится в следующем пакете'
+        title: service === 'tg' || service === 'max'
+          ? 'встроенное чтение из вкладки ChatHub — коннектор не нужен'
+          : 'появится в следующем пакете'
       }))
     }
     cards.appendChild(mcpEl('article', { class: 'mcp-card', dataset: { mcpCard: service } }, [
@@ -7016,9 +7018,11 @@ function refreshMcpConnectorStatuses(root) {
   for (const service of ['mm', 'max', 'tg', 'ydx']) {
     const node = root.querySelector('#mcp-status-' + service)
     if (!node) continue
-    if (service === 'tg') {
+    if (service === 'tg' || service === 'max') {
+      // MAX и Telegram выгружаются из вкладки ChatHub, коннектор для экспорта не нужен.
       node.textContent = 'встроенное чтение'
-      node.title = 'История читается из вкладки Telegram в ChatHub; отдельный коннектор не нужен'
+      node.title = 'История читается из вкладки ' + (service === 'tg' ? 'Telegram' : 'MAX') +
+        ' в ChatHub; отдельный коннектор не нужен'
       continue
     }
     node.textContent = 'проверяем…'
