@@ -5,7 +5,7 @@ const { parseProjects } = require('./projects')
 
 // Сервисы, которые экспорт умеет выгружать. ydx адресуется точным названием из
 // пина (адаптер ищет чат в избранном коннектора), поэтому chatId из URL не нужен.
-const EXPORT_SERVICES = new Set(['mm', 'max', 'ydx'])
+const EXPORT_SERVICES = new Set(['mm', 'max', 'ydx', 'tg'])
 
 const localDateTime = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Novosibirsk',
@@ -23,6 +23,11 @@ function formatExportedAt(date) {
 }
 
 function deriveChatId(service, url) {
+  if (service === 'tg') {
+    // Telegram адресуется якорем: #@username или #-100… (peer id).
+    const hash = (String(url || '').match(/#([-@A-Za-z0-9_]+)/) || [])[1] || ''
+    return hash || null
+  }
   if (service !== 'max' && service !== 'mm') return null
   let parsed
   try {
