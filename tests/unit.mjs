@@ -2705,7 +2705,7 @@ test('MCP: четыре карточки, Telegram — встроенное чт
     }
   }
   assert.equal(panel.byId('mcp-install-mm').title, 'появится в следующем пакете')
-  assert.equal(panel.byId('mcp-probe-max').title, 'появится в следующем пакете')
+  assert.equal(panel.byId('mcp-probe-max').title, 'встроенное чтение из вкладки ChatHub — коннектор не нужен')
   assert.equal(panel.byId('mcp-install-ydx').title, 'появится в следующем пакете')
   assert.equal(panel.byId('mcp-status-ydx').textContent, 'проверяем…')
   assert.notEqual(panel.byId('mcp-status-ydx').textContent, 'ждёт коннектор')
@@ -2724,7 +2724,7 @@ test('MCP: статусы коннекторов берутся из ответ�
   })
   await settle()
   assert.equal(panel.byId('mcp-status-mm').textContent, 'готов')
-  assert.equal(panel.byId('mcp-status-max').textContent, 'не установлен')
+  assert.equal(panel.byId('mcp-status-max').textContent, 'встроенное чтение', 'MAX читается из вкладки, коннектор не нужен')
   assert.equal(panel.byId('mcp-status-ydx').textContent, 'не установлен', 'Яндекс проверяется как остальные')
   const broken = mcpPanel({}, { mcpConnectorStatus: async () => { throw Error('реестр недоступен') } })
   await settle()

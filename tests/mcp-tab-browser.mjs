@@ -217,13 +217,15 @@ test('MCP: вкладка открывается, видны четыре кар
   const statuses = await evaluate(`(() => ({
     mm: document.querySelector('#mcp-status-mm').textContent,
     max: document.querySelector('#mcp-status-max').textContent,
+    tg: document.querySelector('#mcp-status-tg').textContent,
     ydx: document.querySelector('#mcp-status-ydx').textContent,
     calls: [...new Set(window.__mcpStatusCalls)].sort()
   }))()`)
   assert.equal(statuses.mm, 'готов')
-  assert.equal(statuses.max, 'не установлен')
+  assert.equal(statuses.max, 'встроенное чтение')
+  assert.equal(statuses.tg, 'встроенное чтение')
   assert.equal(statuses.ydx, 'не установлен')
-  assert.deepEqual(statuses.calls, ['max', 'mm', 'ydx'])
+  assert.deepEqual(statuses.calls, ['mm', 'ydx'])
 })
 
 test('MCP: переключение вкладки не смещает геометрию списка избранного', async () => {
