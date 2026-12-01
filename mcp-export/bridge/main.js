@@ -3,6 +3,7 @@
 const fs = require('node:fs')
 const { writeFileAtomic } = require('../core/write')
 const { fileName, renderProjectFile } = require('../core/markdown')
+const { fileNameFromTitle } = require('../core/naming')
 const { classifyCoverage } = require('../core/coverage')
 const { dedupeMessages } = require('../core/dedupe')
 const { createClient, redact, unwrapToolResult } = require('./mcp-client')
@@ -256,7 +257,7 @@ async function runExport(manifest, options = {}) {
 
       log({ event: 'chat_started', service: chat.service, pinId: chat.pinId })
       const projects = projectList(chat)
-      if (!projects.length) {
+      if (!projects.length && chat.projectless !== true) {
         chats.push({ pinId: chat.pinId, service: chat.service, status: 'skipped', code: 'no_project', coverage: null, count: 0, undated: 0 })
         log({ event: 'chat_skipped', service: chat.service, pinId: chat.pinId, code: 'no_project' })
         continue
@@ -374,9 +375,16 @@ async function runExport(manifest, options = {}) {
           coverage,
           messages
         }
-        for (const project of projects) {
-          if (!groups.has(project)) groups.set(project, [])
-          groups.get(project).push(section)
+        if (Array.isArray(projects) && projects.length) {
+          for (const project of projects) {
+            if (!groups.has(project)) groups.set(project, [])
+            groups.get(project).push(section)
+          }
+        } else if (chat.projectless === true) {
+          // Чат без проекта — отдельный файл, имя по названию чата.
+          const key = 'chat:' + chat.pinId
+          if (!groups.has(key)) groups.set(key, [])
+          groups.get(key).push(section)
         }
         const okEntry = {
           pinId: chat.pinId,
@@ -406,10 +414,16 @@ async function runExport(manifest, options = {}) {
     }
 
     const files = []
+    const usedNames = new Set()
     for (const [project, sections] of groups) {
-      const name = fileName(project, now)
+      const perChat = project.startsWith('chat:')
+      const chatTitle = perChat && sections[0] ? String(sections[0].title || '') : ''
+      const name = perChat
+        ? fileNameFromTitle(chatTitle, now, { used: usedNames, pinId: project.slice(5) })
+        : fileName(project, now)
       const content = renderProjectFile({
-        project,
+        project: perChat ? chatTitle : project,
+        sourceKind: perChat ? 'chat' : null,
         exportedAt,
         depthDays,
         chatSections: sections,
@@ -418,8 +432,8 @@ async function runExport(manifest, options = {}) {
       try {
         const target = await writeFile(manifest.exportDir, name, content)
         const count = sections.reduce((sum, section) => sum + section.messages.length, 0)
-        files.push({ project, path: target, count })
-        log({ event: 'file_written', project, count })
+        files.push({ project: perChat ? chatTitle : project, path: target, count })
+        log({ event: 'file_written', project: perChat ? chatTitle : project, count })
       } catch (error) {
         const code = safeCode(codeOf(error, 'EXPORT_WRITE_FAILED'), 'EXPORT_WRITE_FAILED')
         errors.push({ code, message: safe(error && error.message ? error.message : String(error)) })

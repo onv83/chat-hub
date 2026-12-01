@@ -5831,7 +5831,8 @@ function __chatHubTgIdentity() {
 }
 
 function __chatHubTgOpenChat(targetHash, targetTitle, timeoutMs) {
-  const wanted = String(targetHash || '').replace(/^#/, '').toLowerCase()
+  const rawTarget = String(targetHash || '').replace(/^#/, '')
+  const wanted = rawTarget.toLowerCase()
   const rows = Array.from(document.querySelectorAll('a.row-clickable'))
   const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase()
   let row = rows.find(r => {
@@ -5843,8 +5844,14 @@ function __chatHubTgOpenChat(targetHash, targetTitle, timeoutMs) {
     if (matches.length > 1) return Promise.resolve({ ok: false, code: 'MULTIPLE_CHATS' })
     if (matches.length === 1) row = matches[0]
   }
-  if (!row) return Promise.resolve({ ok: false, code: 'CHAT_NOT_FOUND' })
-  row.click()
+  if (!row) {
+    // Строка не отрисована (виртуализация/свёрнутый список) — идём по якорю.
+    // WebK понимает #@username и #-100… как переход в чат.
+    if (rawTarget) location.hash = '#' + rawTarget
+    else return Promise.resolve({ ok: false, code: 'CHAT_NOT_FOUND' })
+  } else {
+    row.click()
+  }
   return new Promise(resolve => {
     const started = Date.now()
     const timer = setInterval(() => {
@@ -6476,6 +6483,10 @@ function mcpExportBlockedReason(cfg) {
   const dir = cfg && typeof cfg.mcpExportDir === 'string' ? cfg.mcpExportDir.trim() : ''
   if (!dir) return 'укажите папку'
   const pins = cfg && Array.isArray(cfg.pinned) ? cfg.pinned : []
+  // Режим «все чаты»: проект не обязателен, чаты без него пойдут отдельными файлами.
+  if (cfg && cfg.mcpExportAll === true) {
+    return pins.length ? '' : 'в избранном нет чатов'
+  }
   const hasProject = pins.some(pin => pin && typeof pin.mcpProject === 'string' && pin.mcpProject.trim() !== '')
   if (!hasProject) return 'нет чатов с проектом'
   return ''
@@ -6488,6 +6499,8 @@ function mcpRunHintText(cfg) {
   const reason = mcpExportBlockedReason(cfg)
   if (reason === 'укажите папку') return 'Укажите папку выгрузки'
   if (reason === 'нет чатов с проектом') return 'Заполните проект хотя бы у одного чата в Избранном'
+  if (reason === 'в избранном нет чатов') return 'В «Избранном» нет чатов'
+  if (!reason && cfg && cfg.mcpExportAll === true) return 'Готово: все чаты избранного'
   return reason ? 'Выгрузка недоступна: ' + reason : 'Готово к выгрузке'
 }
 
@@ -6923,11 +6936,11 @@ function renderMcpSettings(host) {
   const depthRow = mcpEl('div', { class: 'mcp-depth' }, [depthLabel, depthInput, depthValue])
 
   const cards = mcpEl('div', { class: 'mcp-cards' })
-  for (const [service, title] of [['mm', 'Mattermost'], ['max', 'MAX'], ['ydx', 'Яндекс Телемост']]) {
+  for (const [service, title] of [['mm', 'Mattermost'], ['max', 'MAX'], ['tg', 'Telegram'], ['ydx', 'Яндекс Телемост']]) {
     const status = mcpEl('span', {
       id: 'mcp-status-' + service,
       class: 'mcp-status',
-      text: 'проверяем…'
+      text: service === 'tg' ? 'встроенное чтение' : 'проверяем…'
     })
     const actions = mcpEl('div', { class: 'mcp-actions' })
     for (const [action, label] of [['install', 'Установить/Обновить'], ['connect', 'Подключить существующий'], ['probe', 'Проверить']]) {
@@ -6937,7 +6950,7 @@ function renderMcpSettings(host) {
         type: 'button',
         text: label,
         disabled: true,
-        title: 'появится в следующем пакете'
+        title: service === 'tg' ? 'встроенное чтение из вкладки ChatHub — коннектор не нужен' : 'появится в следующем пакете'
       }))
     }
     cards.appendChild(mcpEl('article', { class: 'mcp-card', dataset: { mcpCard: service } }, [
@@ -6945,6 +6958,15 @@ function renderMcpSettings(host) {
     ]))
   }
 
+  const exportAllInput = mcpEl('input', {
+    id: 'mcp-export-all',
+    type: 'checkbox',
+    attrs: { 'aria-label': 'Выгрузить все чаты из избранного' }
+  })
+  const exportAllRow = mcpEl('label', { class: 'mcp-export-all' }, [
+    exportAllInput,
+    mcpEl('span', { text: ' Выгрузить все чаты из избранного (без проекта — отдельным файлом)' })
+  ])
   const runBtn = mcpEl('button', { id: 'mcp-export-run', class: 'btn primary', type: 'button', text: 'Выгрузить проекты в MD' })
   // Подсказка всегда видна: пользователь понимает, почему кнопка неактивна,
   // не наводя на неё курсор.
@@ -6972,7 +6994,7 @@ function renderMcpSettings(host) {
 
   host.appendChild(mcpEl('fieldset', { class: 'setting-group mcp-settings', dataset: { settingGroup: 'mcp' } }, [
     mcpEl('legend', { text: 'Выгрузка в Markdown' }),
-    dirRow, depthRow, cards, runRow, progress, report
+    dirRow, depthRow, cards, exportAllRow, runRow, progress, report
   ]))
 }
 
@@ -6991,9 +7013,14 @@ function renderMcpReport(host, report) {
 function refreshMcpConnectorStatuses(root) {
   if (!root || typeof root.querySelector !== 'function') return
   const api = window.hub || {}
-  for (const service of ['mm', 'max', 'ydx']) {
+  for (const service of ['mm', 'max', 'tg', 'ydx']) {
     const node = root.querySelector('#mcp-status-' + service)
     if (!node) continue
+    if (service === 'tg') {
+      node.textContent = 'встроенное чтение'
+      node.title = 'История читается из вкладки Telegram в ChatHub; отдельный коннектор не нужен'
+      continue
+    }
     node.textContent = 'проверяем…'
     node.title = ''
     if (typeof api.mcpConnectorStatus !== 'function') {
@@ -7035,6 +7062,16 @@ function initMcpSettings(sec) {
   // Пересборка панели не трогает подписку запуска: она живёт в модульной
   // переменной и снимается только по завершении выгрузки.
   const updateRun = () => mcpApplyRunControls(runBtn, cancelBtn, runHint)
+  // Режим «все чаты»: хранится в конфиге, влияет на доступность кнопки и на manifest.
+  const exportAllInput = root.querySelector('#mcp-export-all')
+  if (exportAllInput) {
+    exportAllInput.checked = state.cfg.mcpExportAll === true
+    exportAllInput.onchange = () => {
+      state.cfg.mcpExportAll = exportAllInput.checked === true
+      saveConfig(state.cfg).catch(() => {})
+      updateRun()
+    }
+  }
 
   // Ползунок пишет только целое число дней; сохранение идёт через общий фасад.
   depthInput.oninput = () => {

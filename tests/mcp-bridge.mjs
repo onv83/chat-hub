@@ -370,6 +370,33 @@ test('runExport: два проекта дают два файла и осозн�
   assert.equal(report.chats[0].count, 2)
 })
 
+test('runExport: чаты без проекта пишутся отдельными файлами по названию', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t)
+  const chats = [
+    chat({ pinId: 'tg1', service: 'tg', chatId: '@sasha', title: 'Саша Любимый сын',
+      url: 'https://web.telegram.org/k/#@sasha', projects: [], projectless: true }),
+    chat({ pinId: 'max1', service: 'max', chatId: '-123', title: 'Рабочий/чат: тест',
+      url: 'https://web.max.ru/-123', projects: [], projectless: true })
+  ]
+  const adapters = {
+    tg: async () => ({ messages: [message({ service: 'tg', chatId: '@sasha', messageId: 't1', text: 'привет' })] }),
+    max: async () => ({ messages: [message({ service: 'max', chatId: '-123', messageId: 'x1', text: 'второй' })] })
+  }
+  const report = await runExport(manifest(dir, chats), { adapters, now: FIXTURE_NOW })
+  assert.equal(report.ok, true)
+  assert.equal(report.files.length, 2)
+  const entries = report.files.map(file => [path.basename(file.path), fs.readFileSync(file.path, 'utf8')])
+  const sasha = entries.find(([name]) => name.startsWith('Саша Любимый сын_'))
+  const work = entries.find(([name]) => name.startsWith('Рабочий-чат-'))
+  assert.ok(sasha, 'файл чата без проекта должен называться по названию чата')
+  assert.ok(work)
+  assert.match(sasha[1], /^source_kind: chat$/m)
+  assert.ok(sasha[1].includes('привет'))
+  assert.equal(work[0].includes('/'), false)
+  assert.equal(work[0].includes(':'), false)
+})
+
 test('runExport: второй прогон оставляет .prev.md с прежней версией файла', async t => {
   const { runExport } = bridge('main')
   const dir = tempDir(t)

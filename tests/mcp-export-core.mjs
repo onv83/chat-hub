@@ -82,6 +82,35 @@ test('Неподдерживаемый URL или сервис не даёт и�
   assert.equal(deriveChatId('zoom', 'https://zoom.example.test/j/123'), null)
 })
 
+test('Имя файла для чата без проекта: санитизация, обрезка и коллизии', () => {
+  const { fileNameFromTitle } = core('naming')
+  const date = new Date('2026-11-24T12:00:00+07:00')
+  const used = new Set()
+  assert.equal(fileNameFromTitle('Саша Любимый сын', date, { used }), 'Саша Любимый сын_24112026.md')
+  assert.equal(fileNameFromTitle('a/b:c*d?', date), 'a-b-c-d_24112026.md')
+  assert.equal(fileNameFromTitle('   ', date, { pinId: 'p9' }), 'chat-p9_24112026.md')
+  const first = fileNameFromTitle('Дубль', date, { used })
+  const second = fileNameFromTitle('Дубль', date, { used })
+  assert.equal(first, 'Дубль_24112026.md')
+  assert.equal(second, 'Дубль_24112026-2.md')
+})
+
+test('exportAll: манифест берёт чаты без проекта и помечает projectless', () => {
+  const { buildManifest } = core('plan')
+  const pins = [
+    { id: 'a', serviceId: 'max', title: 'С проектом', url: 'https://web.max.ru/1', mcpProject: '14544' },
+    { id: 'b', serviceId: 'max', title: 'Без проекта', url: 'https://web.max.ru/2' }
+  ]
+  const now = new Date('2026-11-24T12:00:00+07:00')
+  const off = buildManifest(pins, { exportDir: 'C:/x', depthDays: 7, now })
+  assert.equal(off.chats.length, 1)
+  const on = buildManifest(pins, { exportDir: 'C:/x', depthDays: 7, now, exportAll: true })
+  assert.equal(on.chats.length, 2)
+  const projectless = on.chats.find(chat => chat.pinId === 'b')
+  assert.equal(projectless.projectless, true)
+  assert.deepEqual(projectless.projects, [])
+})
+
 test('Telegram: якорь пина даёт идентификатор чата', () => {
   const { deriveChatId } = core('plan')
   assert.equal(deriveChatId('tg', 'https://web.telegram.org/k/#@ivan_petrov'), '@ivan_petrov')

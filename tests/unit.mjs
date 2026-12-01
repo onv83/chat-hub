@@ -2694,12 +2694,12 @@ test('MCP: кнопка выгрузки заблокирована без па�
   assert.equal(ready.byId('mcp-export-run').disabled, false)
 })
 
-test('MCP: три карточки коннекторов, включая Яндекс, статус не «ждёт коннектор»', () => {
+test('MCP: четыре карточки, Telegram — встроенное чтение, Яндекс не «ждёт коннектор»', () => {
   const panel = mcpPanel()
   const cards = panel.sec.querySelectorAll('[data-mcp-card]')
-  assert.deepEqual(cards.map(card => card.dataset.mcpCard), ['mm', 'max', 'ydx'])
-  assert.deepEqual(cards.map(card => card.querySelector('h4').textContent), ['Mattermost', 'MAX', 'Яндекс Телемост'])
-  for (const service of ['mm', 'max', 'ydx']) {
+  assert.deepEqual(cards.map(card => card.dataset.mcpCard), ['mm', 'max', 'tg', 'ydx'])
+  assert.deepEqual(cards.map(card => card.querySelector('h4').textContent), ['Mattermost', 'MAX', 'Telegram', 'Яндекс Телемост'])
+  for (const service of ['mm', 'max', 'tg', 'ydx']) {
     for (const action of ['install', 'connect', 'probe']) {
       assert.equal(panel.byId('mcp-' + action + '-' + service).disabled, true, action + '/' + service + ' выключена без каналов hub')
     }
@@ -2712,8 +2712,8 @@ test('MCP: три карточки коннекторов, включая Янд
   assert.equal(panel.byId('mcp-export-dir').placeholder, 'не выбрана')
   assert.equal(panel.byId('mcp-export-dir').getAttribute('readonly'), 'readonly')
   assert.equal(panel.byId('mcp-cancel').hidden, true)
-  assert.equal(panel.sec.textContent.includes('Telegram'), false)
-  assert.equal(panel.sec.querySelectorAll('[data-mcp-card="tg"]').length, 0)
+  assert.equal(panel.byId('mcp-status-tg').textContent, 'встроенное чтение')
+  assert.equal(panel.byId('mcp-install-tg').title, 'встроенное чтение из вкладки ChatHub — коннектор не нужен')
 })
 
 test('MCP: статусы коннекторов берутся из ответа, сбой вызова даёт «ошибка»', async () => {
@@ -3808,6 +3808,12 @@ test('MCP: подсказка у кнопки выгрузки показыва�
   // Кнопка остаётся заблокированной, но причина видна текстом, а не только в title.
   const ctx = sandbox(['mcpExportBlockedReason', 'mcpRunHintText'])
   assert.equal(ctx.mcpRunHintText({ mcpExportDir: '', pinned: [] }), 'Укажите папку выгрузки')
+  const allPins = [{ id: '1', serviceId: 'max', url: 'https://web.max.ru/1' }]
+  assert.equal(ctx.mcpExportBlockedReason({ mcpExportDir: 'C:/exports', pinned: allPins, mcpExportAll: true }), '')
+  assert.equal(ctx.mcpRunHintText({ mcpExportDir: 'C:/exports', pinned: allPins, mcpExportAll: true }), 'Готово: все чаты избранного')
+  assert.equal(ctx.mcpExportBlockedReason({ mcpExportDir: 'C:/exports', pinned: allPins }), 'нет чатов с проектом')
+  assert.equal(ctx.mcpExportBlockedReason({ mcpExportDir: 'C:/exports', pinned: [], mcpExportAll: true }), 'в избранном нет чатов')
+
   assert.equal(ctx.mcpRunHintText({ mcpExportDir: 'C:\\out', pinned: [] }), 'Заполните проект хотя бы у одного чата в Избранном')
   assert.equal(ctx.mcpRunHintText({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p', mcpProject: '14544' }] }), 'Готово к выгрузке')
 })
