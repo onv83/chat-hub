@@ -2450,7 +2450,7 @@ function settingsTabsFixture() {
   const settings = doc.createElement('div')
   settings.className = 'settings'
   sec.appendChild(settings)
-  const labels = ['Вид', 'Тема', 'Мессенджеры', 'Сборная вкладка', 'Масштаб', 'Память', 'Избранное', 'MCP', 'Диагностика']
+  const labels = ['Вид', 'Тема', 'Мессенджеры', 'Сборная вкладка', 'Масштаб', 'Память', 'Избранное', 'Выгрузка чатов', 'Диагностика']
   for (const label of labels) {
     const heading = doc.createElement('h3')
     heading.textContent = label
@@ -2542,17 +2542,16 @@ test('Настройки: вкладка MCP объявлена между «И�
   assert.deepEqual(fixture.tabs.map(tab => tab.dataset.settingsTab),
     ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'mcp', 'diagnostics'])
   assert.deepEqual(fixture.tabs.map(tab => tab.textContent),
-    ['Вид', 'Тема', 'Мессенджеры', 'Оформление чатов', 'Масштаб', 'Память', 'Избранное', 'MCP', 'Диагностика'])
+    ['Вид', 'Тема', 'Мессенджеры', 'Оформление чатов', 'Масштаб', 'Память', 'Избранное', 'Выгрузка чатов', 'Диагностика'])
   const panes = fixture.sec.querySelectorAll('[data-settings-pane]')
   assert.equal(panes.length, 9, 'каждая секция получила свою панель')
-  assert.equal(panes.find(pane => pane.dataset.settingsPane === 'mcp').querySelector('h3').textContent, 'MCP')
+  assert.equal(panes.find(pane => pane.dataset.settingsPane === 'mcp').querySelector('h3').textContent, 'Выгрузка чатов')
   assert.equal(panes.find(pane => pane.dataset.settingsPane === 'view').querySelector('h3').textContent, 'Вид')
   fixture.tabs.find(tab => tab.dataset.settingsTab === 'mcp').click()
   assert.equal(fixture.state.settingsTab, 'mcp')
   assert.equal(fixture.sec.querySelector('[data-settings-pane="mcp"]').classList.contains('hidden'), false)
   assert.equal(fixture.sec.querySelector('[data-settings-pane="view"]').classList.contains('hidden'), true)
   assert.match(SRC, /<div id="mcp-rows"><\/div>/)
-  assert.match(SRC, /mcpEl\('h3', \{ text: 'MCP' \}\)/)
   assert.match(SRC, /typeof renderMcpSettings === 'function'/)
   assert.match(SRC, /typeof initMcpSettings === 'function'/)
 })
