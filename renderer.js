@@ -215,7 +215,8 @@ function saveConfig(cfg = state.cfg) {
   return queueConfigSave(() => bridge(cloneConfigForSave(cfg)))
 }
 
-function showAnnotationDialog(initial, opener = document.activeElement) {
+function showAnnotationDialog(initial, opener = document.activeElement, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {}
   return new Promise(resolve => {
     const overlay = document.createElement('div')
     overlay.id = 'annotation-dialog'
@@ -228,19 +229,19 @@ function showAnnotationDialog(initial, opener = document.activeElement) {
     card.setAttribute('aria-describedby', 'annotation-dialog-hint')
     const title = document.createElement('h2')
     title.id = 'annotation-dialog-title'
-    title.textContent = 'Комментарий к чату'
+    title.textContent = opts.title || 'Комментарий к чату'
     const hint = document.createElement('p')
     hint.id = 'annotation-dialog-hint'
-    hint.textContent = 'Комментарий виден только в ChatHub и помогает искать чат.'
+    hint.textContent = opts.hint || 'Комментарий виден только в ChatHub и помогает искать чат.'
     const label = document.createElement('label')
     label.htmlFor = 'annotation-dialog-input'
-    label.textContent = 'Комментарий'
+    label.textContent = opts.label || 'Комментарий'
     const input = document.createElement('input')
     input.id = 'annotation-dialog-input'
     input.type = 'text'
     input.maxLength = 80
     input.value = initial || ''
-    input.placeholder = 'Например: Инженер'
+    input.placeholder = opts.placeholder || 'Например: Инженер'
     input.dataset.annotationInput = 'true'
     const actions = document.createElement('div')
     actions.className = 'annotation-dialog-actions'
@@ -1398,7 +1399,7 @@ function renderServiceSessionDiagnostics(root) {
     const entries = serviceSessionEntries(id).slice(-3)
     if (!entries.length) add('session-state-entry', '· записей нет')
     for (const entry of entries) {
-      add('session-state-entry', '· ' + formatSessionLogTime(entry.at) + ' — ' + serviceSessionStateLabel(entry.state))
+      add('session-state-entry', '· ' + formatSessionLogTime(entry.checkedAt || entry.at) + ' — ' + serviceSessionStateLabel(entry.state))
     }
   }
   add('session-state-row', 'Фолбэк времени')
@@ -1409,6 +1410,57 @@ function renderServiceSessionDiagnostics(root) {
       ' — «' + (entry.title || entry.pinId) + '» — ' + formatSessionLogTime(entry.at))
   }
   return host
+}
+
+// Живая проверка всех сервисов для «Диагностики»: состояние читается из DOM
+// служебной вкладки, время последней проверки — отдельно от смены состояния.
+async function probeServiceSessionStates() {
+  const withTimeout = (promise, ms) => Promise.race([
+    promise,
+    new Promise(resolve => setTimeout(() => resolve(null), ms))
+  ])
+  const probes = {
+    mm: () => ({
+      ok: !!document.querySelector('.SidebarChannelLinkLabel, .channel-header, #channelHeader'),
+      auth: !!document.querySelector('input[type="password"], input[name="password"]')
+    }),
+    tg: () => ({
+      ok: document.querySelectorAll('a.row-clickable').length > 0,
+      auth: !!document.querySelector('input[type="tel"], canvas')
+    }),
+    max: () => ({
+      ok: !!document.querySelector('button.main[aria-label^="Открыть профиль "], aside div.item, button.cell'),
+      auth: !!document.querySelector('input[type="tel"]')
+    }),
+    ydx: () => ({
+      ok: !!document.querySelector('.yamb-chat-list-item, .yamb-chat-bar, .yamb-header'),
+      auth: !!document.querySelector('input[type="tel"], input[type="password"]')
+    })
+  }
+  for (const id of ['mm', 'max', 'tg', 'ydx']) {
+    const svc = state.cfg.services.find(s => s.id === id)
+    const wv = state.svcViews[id]
+    let observation = { state: 'unknown' }
+    if (svc && wv && typeof wv.executeJavaScript === 'function' && probes[id]) {
+      try {
+        const result = await withTimeout(wv.executeJavaScript('(' + probes[id].toString() + ')()'), 4000)
+        if (result && result.ok === true) observation.state = 'ok'
+        else if (result && result.auth === true) observation.state = 'auth'
+      } catch (e) { observation.state = 'unknown' }
+    }
+    const before = serviceSessionState(id)
+    noteServiceSession(id, observation)
+    if (before === observation.state) {
+      // Состояние не изменилось, но проверка была только что — фиксируем её время.
+      const entries = serviceSessionEntries(id)
+      if (entries.length) {
+        entries[entries.length - 1].checkedAt = Date.now()
+        writeThroughServiceActivity()
+      }
+    }
+  }
+  const sec = document.querySelector('section[data-tab="settings"]') || document.querySelector('.settings')
+  if (sec && typeof renderServiceSessionDiagnostics === 'function') renderServiceSessionDiagnostics(sec)
 }
 
 /* ---------- MAX: разлогин — это не «нет сообщений» ----------
@@ -1862,6 +1914,7 @@ function makeChatRow(p) {
     <div class="row-menu hidden">
       <button data-act="pin">📌 <span>Закрепить</span></button>
       <button data-act="annotation">💬 <span>Добавить комментарий</span></button>
+      <button data-act="comment2">🧩 <span>Добавить комментарий 2</span></button>
       <button data-act="del">✕ Убрать из избранного</button>
     </div>`
   const cachedUnread = (state.unreadTotals || {})[p.id]
@@ -1964,6 +2017,61 @@ function makeChatRow(p) {
     }
     toast(next ? 'Комментарий сохранён' : 'Комментарий убран')
   }
+  const editMcpProject = async opener => {
+    const pending = state.annotationSavePending || (state.annotationSavePending = {})
+    const key = 'mcpProject:' + p.id
+    if (pending[key]) { toast('Комментарий 2 ещё сохраняется'); return }
+    pending[key] = true
+    const resolveOpener = () => {
+      const row = [...document.querySelectorAll('.chat-row')].find(item => item.dataset.pin === p.id)
+      return row?.querySelector('.row-more') || opener
+    }
+    const restoreOpener = () => {
+      const target = resolveOpener()
+      if (target?.isConnected) { try { target.focus?.() } catch (e) {} }
+    }
+    let entered
+    try {
+      entered = await showAnnotationDialog(typeof p.mcpProject === 'string' ? p.mcpProject : '', resolveOpener, {
+        title: 'Комментарий 2 (проект для MCP)',
+        hint: 'Не показывается в строке чата и не участвует в поиске. Используется для выгрузки проектов в MD.',
+        label: 'Проект',
+        placeholder: 'Например: 14544'
+      })
+    } catch (error) {
+      delete pending[key]
+      toast('Не удалось открыть комментарий 2')
+      return
+    }
+    if (entered === null) { delete pending[key]; return }
+    const next = String(entered).trim().replace(/\s+/g, ' ').slice(0, 80)
+    const pinId = p.id
+    try {
+      await queueConfigSave(async () => {
+        const live = state.cfg.pinned.find(item => item.id === pinId)
+        if (!live) throw new Error('Favourite no longer exists')
+        const had = Object.prototype.hasOwnProperty.call(live, 'mcpProject')
+        const previous = live.mcpProject
+        if (next) live.mcpProject = next
+        else delete live.mcpProject
+        try {
+          await window.hub.saveConfig(cloneConfigForSave(state.cfg))
+        } catch (error) {
+          if (had) live.mcpProject = previous
+          else delete live.mcpProject
+          throw error
+        }
+      })
+    } catch (error) {
+      delete pending[key]
+      try { renderChatList(); restoreOpener() } catch {}
+      toast('Не удалось сохранить комментарий 2')
+      return
+    }
+    delete pending[key]
+    try { renderChatList(); restoreOpener() } catch (error) { toast('Комментарий 2 сохранён, но список не обновился'); return }
+    toast(next ? 'Комментарий 2 сохранён' : 'Комментарий 2 убран')
+  }
   const showComment = annotation && state.cfg.favCommentVisible !== false
   ttl.textContent = dispTitle
   ttl.title = p.url
@@ -1987,6 +2095,7 @@ function makeChatRow(p) {
     if (!wasOpen) {
       menu.querySelector('[data-act="pin"] span').textContent = p.priority ? 'Открепить' : 'Закрепить'
       menu.querySelector('[data-act="annotation"] span').textContent = annotation ? 'Изменить комментарий' : 'Добавить комментарий'
+      menu.querySelector('[data-act="comment2"] span').textContent = (typeof p.mcpProject === 'string' && p.mcpProject.trim()) ? 'Изменить комментарий 2' : 'Добавить комментарий 2'
       menu.classList.remove('hidden')
       menu.classList.add('open')
       // меню раскрывается ВПРАВО, в сторону чата (поверх области чата)
@@ -2001,6 +2110,7 @@ function makeChatRow(p) {
   menu.addEventListener('click', (e) => e.stopPropagation())
   menu.querySelector('[data-act="pin"]').onclick = () => { closeAllRowMenus(); togglePin(p.id) }
   menu.querySelector('[data-act="annotation"]').onclick = async () => { const opener = more; closeAllRowMenus(); await editAnnotation(opener) }
+  menu.querySelector('[data-act="comment2"]').onclick = async () => { const opener = more; closeAllRowMenus(); await editMcpProject(opener) }
   menu.querySelector('[data-act="del"]').onclick = () => { closeAllRowMenus(); removePin(p.id) }
   return row
 }
@@ -7362,13 +7472,10 @@ function renderMcpSettings(host) {
   host = host || document.getElementById('mcp-rows')
   if (!host) return
   host.textContent = ''
-  // Заголовок секции ставим здесь же: так настройки остаются совместимыми со
-  // старыми vm-харнессами, которые вырезают только buildSettings и не знают
-  // этой функции — у них вкладки MCP просто не появляется.
+  // Заголовок секции — «Выгрузка чатов» (вкладка строится по H3).
   const previous = host.previousElementSibling
-  if (!previous || previous.tagName !== 'H3' || previous.textContent.trim() !== 'MCP') {
-    host.before(mcpEl('h3', { text: 'MCP' }))
-  }
+  if (previous && previous.tagName === 'H3') previous.textContent = 'Выгрузка чатов'
+  else host.before(mcpEl('h3', { text: 'Выгрузка чатов' }))
   const dir = state.cfg && typeof state.cfg.mcpExportDir === 'string' ? state.cfg.mcpExportDir : ''
   const depth = normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays)
 
@@ -7727,7 +7834,7 @@ function initSettingsTabs(sec) {
     ['Масштаб', 'zoom', 'Масштаб'],
     ['Память', 'memory', 'Память'],
     ['Избранное', 'favorites', 'Избранное'],
-    ['MCP', 'mcp', 'MCP'],
+    ['Выгрузка чатов', 'mcp', 'Выгрузка чатов'],
     ['Диагностика', 'diagnostics', 'Диагностика']
   ]
   const headings = Array.from(settings.children).filter(el => el.tagName === 'H3')
@@ -7909,6 +8016,9 @@ function buildSettings(sec) {
       </div>
       <div class="form-row"><strong>Состояние сеансов</strong></div>
       <div class="hint" id="session-state-rows"></div>
+      <div class="form-row">
+        <button class="btn" id="refresh-sessions">Обновить состояние сеансов</button>
+      </div>
       <div class="form-row"><strong>MCP и выгрузка</strong></div>
       <div class="hint" id="mcp-diag-rows"></div>
       <div class="form-row">
@@ -7934,6 +8044,9 @@ function buildSettings(sec) {
   // открытии настроек, а не только по наблюдению MAX.
   if (typeof renderServiceSessionDiagnostics === 'function') renderServiceSessionDiagnostics(sec)
   if (typeof renderMcpDiagnostics === 'function') renderMcpDiagnostics(sec)
+  if (typeof probeServiceSessionStates === 'function') probeServiceSessionStates()
+  const refreshSessionsBtn = sec.querySelector('#refresh-sessions')
+  if (refreshSessionsBtn) refreshSessionsBtn.onclick = () => probeServiceSessionStates()
 
   window.hub.configPath().then(p => {
       const el = sec.querySelector('#cfg-path')
