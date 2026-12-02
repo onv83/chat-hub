@@ -77,6 +77,8 @@ function fixture(t, options = {}) {
   }
 
   const dialogState = { result: { canceled: false, filePaths: [path.join(dir, 'chosen')] }, calls: [] }
+  // «Открыть папку»: запоминаем точный путь и возвращаем заданную ошибку.
+  const shellState = { calls: [], failure: '' }
   // «Избранное» → MD: путь сохранения выбирается диалогом; состояние отдельное,
   // чтобы не путать его с выбором каталога MCP-выгрузки.
   const saveState = { result: { canceled: true, filePath: '' }, calls: [] }
@@ -144,7 +146,7 @@ function fixture(t, options = {}) {
     dialog,
     nativeTheme,
     Menu: { setApplicationMenu() {} },
-    shell: { openExternal() {} },
+    shell: { openExternal() {}, openPath: async target => { shellState.calls.push(target); return shellState.failure } },
     session: {
       fromPartition(id) {
         if (!sessions.has(id)) sessions.set(id, { setProxy() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} })
@@ -187,7 +189,7 @@ function fixture(t, options = {}) {
 
   return {
     dir, appDir, profileDir, tmpDir, handlers, appHandlers, order, windows, progress, spawns, children, timers, nativeTheme,
-    dialogState, registryState, execState, shellEvent, foreignEvent, shellUrl, saveState,
+    dialogState, registryState, execState, shellEvent, foreignEvent, shellUrl, saveState, shellState,
     get config() { return handlers.get('config:get')(shellEvent) },
     invoke: (channel, ...args) => {
       const handler = handlers.get(channel)
@@ -234,7 +236,7 @@ const report = {
 
 test('mcp IPC: чужой sender получает отказ на всех четырёх каналах', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-foreign')) })
-  for (const channel of ['mcp:choose-dir', 'mcp:connector-status', 'mcp:export', 'mcp:cancel']) {
+  for (const channel of ['mcp:choose-dir', 'mcp:open-dir', 'mcp:connector-status', 'mcp:export', 'mcp:cancel']) {
     const { error, value } = await f.callAs(channel, f.foreignEvent, 'mm')
     assert.ok(error, channel + ' должен отказать чужому sender')
     assert.match(String(error.message), /Unauthorized IPC sender/)
@@ -381,6 +383,33 @@ test('mcpExport: отчёт моста возвращается как есть,
   assert.equal(f.progress.some(item => item.window === other), false)
 })
 
+test('mcpCancel: отмена во время сбора MAX завершает выгрузку EXPORT_CANCELLED без моста', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-cancel-prefetch')
+  fs.mkdirSync(exportDir, { recursive: true })
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, {
+    config: exportConfig(exportDir, {
+      pinned: [{ id: 'pmax', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: '14544' }]
+    })
+  })
+  // Живой случай: замороженная вкладка не отвечает на executeJavaScript, и
+  // ребёнка моста ещё нет — отмена обязана снять именно фазу сбора.
+  const sender = {
+    getType: () => 'window',
+    getURL: () => f.shellUrl,
+    mainFrame: f.shellEvent.senderFrame,
+    executeJavaScript: () => new Promise(() => {})
+  }
+  const event = { sender, senderFrame: f.shellEvent.senderFrame }
+  const pending = f.callAs('mcp:export', event)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(f.invoke('mcp:cancel'), true)
+  const { value } = await pending
+  assert.equal(value.ok, false)
+  assert.equal(value.code, 'EXPORT_CANCELLED')
+  assert.equal(f.spawns.length, 0)
+})
+
 test('mcpCancel: убивает дерево процесса и возвращает true, без процесса — false', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-cancel')) })
   assert.equal(await f.invoke('mcp:cancel'), false)
@@ -481,6 +510,60 @@ test('mcpChooseDir: путь берётся из диалога, аргумен�
   assert.deepEqual(plain(await f.invoke('mcp:choose-dir')), { canceled: true, path: '' })
 })
 
+test('mcpOpenDir: открывает только сохранённую папку и не принимает путь от renderer', async t => {
+  const exportDir = path.join(scratch, 'mcp-open-dir-ok')
+  fs.mkdirSync(exportDir, { recursive: true })
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const result = await f.invoke('mcp:open-dir', 'C:/evil', { path: 'C:/evil' })
+  assert.deepEqual(plain(result), { ok: true })
+  assert.deepEqual(f.shellState.calls, [exportDir])
+})
+
+test('mcpOpenDir: пустая, запрещённая и отсутствующая папка дают код без openPath', async t => {
+  const empty = fixture(t, { config: { mcpExportDir: '', pinned: basePinned } })
+  assert.deepEqual(plain(await empty.invoke('mcp:open-dir')), { ok: false, code: 'EXPORT_DIR_MISSING' })
+  assert.equal(empty.shellState.calls.length, 0)
+
+  const forbidden = fixture(t, { config: { mcpExportDir: '', pinned: basePinned } })
+  assert.equal(await forbidden.saveConfig({ ...forbidden.config, mcpExportDir: path.join(forbidden.profileDir, 'exports') }), true)
+  assert.deepEqual(plain(await forbidden.invoke('mcp:open-dir')), { ok: false, code: 'EXPORT_DIR_FORBIDDEN' })
+  assert.equal(forbidden.shellState.calls.length, 0)
+
+  const missing = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-open-dir-missing-' + Date.now())) })
+  assert.deepEqual(plain(await missing.invoke('mcp:open-dir')), { ok: false, code: 'EXPORT_DIR_NOT_FOUND' })
+  assert.equal(missing.shellState.calls.length, 0)
+
+  // Файл вместо каталога — тоже «папки нет», проводник не зовём.
+  const file = path.join(missing.dir, 'not-a-dir.txt')
+  fs.writeFileSync(file, 'x')
+  assert.equal(await missing.saveConfig({ ...missing.config, mcpExportDir: file }), true)
+  assert.deepEqual(plain(await missing.invoke('mcp:open-dir')), { ok: false, code: 'EXPORT_DIR_NOT_FOUND' })
+  assert.equal(missing.shellState.calls.length, 0)
+})
+
+test('mcpOpenDir: ошибка проводника даёт OPEN_DIR_FAILED', async t => {
+  const exportDir = path.join(scratch, 'mcp-open-dir-fail')
+  fs.mkdirSync(exportDir, { recursive: true })
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  f.shellState.failure = 'Access is denied.'
+  assert.deepEqual(plain(await f.invoke('mcp:open-dir')), { ok: false, code: 'OPEN_DIR_FAILED' })
+  assert.deepEqual(f.shellState.calls, [exportDir])
+})
+
+test('mcpOpenDir: чужой sender получает отказ', async t => {
+  const exportDir = path.join(scratch, 'mcp-open-dir-foreign')
+  fs.mkdirSync(exportDir, { recursive: true })
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const { error, value } = await f.callAs('mcp:open-dir', f.foreignEvent)
+  assert.ok(error)
+  assert.match(String(error.message), /Unauthorized IPC sender/)
+  assert.equal(value, undefined)
+  assert.equal(f.shellState.calls.length, 0)
+})
+
 test('preload: мост отдаёт четыре метода и прогресс с отпиской', () => {
   const listeners = new Map()
   const invoked = []
@@ -543,6 +626,7 @@ test('preload: каждый метод моста вызывает ровно с
     isWinFocused: ['win:focused', undefined],
     getServiceMemoryMetrics: ['service-memory:metrics', undefined],
     mcpChooseDir: ['mcp:choose-dir', undefined],
+    mcpOpenDir: ['mcp:open-dir', undefined],
     mcpConnectorStatus: ['mcp:connector-status', 'mm'],
     mcpConnectorInstall: ['mcp:connector-install', 'mm'],
     mcpConnectorConnect: ['mcp:connector-connect', 'max'],

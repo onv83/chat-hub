@@ -95,6 +95,18 @@ test('Имя файла для чата без проекта: санитиза�
   assert.equal(second, 'Дубль_24112026-2.md')
 })
 
+test('Имя файла включает мессенджер: Telegram/Mattermost/MAX/Yandex', () => {
+  const { fileNameFromTitle } = core('naming')
+  const { fileName } = core('markdown')
+  const date = new Date('2026-11-24T12:00:00+07:00')
+  assert.equal(fileNameFromTitle('Саша', date, { service: 'tg' }), 'Telegram_Саша_24112026.md')
+  assert.equal(fileNameFromTitle('Общий', date, { service: 'mm' }), 'Mattermost_Общий_24112026.md')
+  assert.equal(fileNameFromTitle('Яндекс', date, { service: 'ydx' }), 'Yandex_Яндекс_24112026.md')
+  assert.equal(fileNameFromTitle('Чат', date), 'Чат_24112026.md', 'без сервиса — прежнее имя')
+  assert.equal(fileName('14544', new Date('2026-12-31T16:59:59.999Z'), 'mm'), 'Mattermost_14544_31122026.md')
+  assert.equal(fileName('14544', new Date('2026-12-31T17:00:00Z'), 'tg'), 'Telegram_14544_01012027.md')
+})
+
 test('exportAll: манифест берёт чаты без проекта и помечает projectless', () => {
   const { buildManifest } = core('plan')
   const pins = [
@@ -330,7 +342,7 @@ test('Таблица экранирует разделители и перено
       attachment: 'secret-file', reaction: 'fire', sticker: 'secret-sticker', avatar: 'secret-avatar', html: '<b>secret</b>'
     }] })]
   })
-  const row = '| 2026-11-23 11:05 | Иван \\| Петров | Первая строка \\| значение<br>Вторая строка<br>Третья<br>Четвёртая https://example.test/a?x=1&y=2 https://example.test/b | m\\|1 |'
+  const row = '| 2026-11-23 11:05 | Иван \\| Петров | Первая строка \\| значение Вторая строка Третья Четвёртая https://example.test/a?x=1&y=2 https://example.test/b | m\\|1 |'
   assert.ok(output.includes(row))
   assert.ok(!output.includes('[https://'))
   assert.ok(!/attachment|reaction|sticker|avatar/i.test(output))

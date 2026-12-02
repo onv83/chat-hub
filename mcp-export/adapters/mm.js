@@ -13,6 +13,42 @@ const SEC_LIMIT = 1e9
 const URL_RE = /https?:\/\/[^\s<>"'`]+/gi
 // Хвостовая пунктуация и закрывающая скобка не входят в ссылку.
 const TRAILING_RE = /[.,;:)!?\]]+$/
+// Mattermost отдаёт текст поста как HTML (<br>, <p>, <a>). В Markdown-таблицу
+// он попадал тегами, и файл читался как HTML.
+const ENTITY_MAP = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  laquo: '«', raquo: '»', mdash: '—', ndash: '–', hellip: '…'
+}
+
+function decodeEntities(value) {
+  return String(value == null ? '' : value).replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, code) => {
+    if (code[0] === '#') {
+      const hex = code[1] === 'x' || code[1] === 'X'
+      const num = parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10)
+      return Number.isFinite(num) && num > 0 && num <= 0x10ffff ? String.fromCodePoint(num) : match
+    }
+    const key = code.toLowerCase()
+    return Object.prototype.hasOwnProperty.call(ENTITY_MAP, key) ? ENTITY_MAP[key] : match
+  })
+}
+
+function htmlToText(value) {
+  let text = String(value == null ? '' : value)
+  text = text.replace(/<br\s*\/?>/gi, '\n')
+  text = text.replace(/<a\b[^>]*href\s*=\s*"([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (match, href, label) => {
+    const visible = decodeEntities(String(label).replace(/<[^>]+>/g, '')).trim()
+    return visible && visible !== href ? visible + ' (' + href + ')' : href
+  })
+  text = text.replace(/<li[^>]*>/gi, '- ')
+  text = text.replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+  text = text.replace(/<[^>]+>/g, '')
+  text = decodeEntities(text)
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
 
 function fail(code, message) {
   const error = new Error(message)
@@ -85,14 +121,15 @@ function toMessage(source, post) {
     throw fail('MALFORMED_RESPONSE', 'В ответе Mattermost пост без text.')
   }
   const author = typeof post.author === 'string' && post.author.trim() !== '' ? post.author : '—'
+  const text = htmlToText(post.text)
   return {
     service: 'mm',
     chatId: source.chatId,
     messageId: String(post.post_id),
     author,
     timestamp: normalizeTimestamp(post.time),
-    text: post.text,
-    links: extractLinks(post.text)
+    text,
+    links: extractLinks(text)
   }
 }
 
