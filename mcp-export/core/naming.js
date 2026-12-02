@@ -22,11 +22,14 @@ function fileNameFromTitle(title, date, options) {
   const base = sanitizeTitle(title) || ('chat-' + String(settings.pinId || 'unknown'))
   const stamp = localDateStamp(date)
   const used = settings.used instanceof Set ? settings.used : null
-  let name = base + '_' + stamp + '.md'
+  // В имени видно, из какого мессенджера чат: Telegram_/Mattermost_/MAX_/Yandex_.
+  const services = { mm: 'Mattermost', tg: 'Telegram', max: 'MAX', ydx: 'Yandex' }
+  const prefix = settings.service && services[settings.service] ? services[settings.service] + '_' : ''
+  let name = prefix + base + '_' + stamp + '.md'
   if (used) {
     let index = 2
     while (used.has(name)) {
-      name = base + '_' + stamp + '-' + index + '.md'
+      name = prefix + base + '_' + stamp + '-' + index + '.md'
       index += 1
     }
     used.add(name)

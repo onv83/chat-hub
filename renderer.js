@@ -4956,16 +4956,28 @@ function __chatHubMaxChatIdentity() {
 // production-разметка — button.cell, заголовок — h3.title .name .text, точное
 // совпадение после trim. 0 совпадений — CHAT_NOT_FOUND, больше одного —
 // MULTIPLE_CHATS: неоднозначную строку не угадываем и не кликаем.
-function __chatHubMaxClickRow(name) {
+function __chatHubMaxClickRow(name, remoteName) {
   const wanted = String(name == null ? '' : name).trim()
-  let matches = []
-  try {
-    matches = Array.from(document.querySelectorAll('button.cell')).filter(row => {
-      const cell = row.querySelector('h3.title .name .text')
-      return !!cell && String(cell.textContent || '').trim() === wanted
+  const remote = String(remoteName == null ? '' : remoteName).trim()
+  const norm = value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim()
+  const titleOf = row => {
+    const cell = row.querySelector('h3.title .name .text') || row.querySelector('span.name')
+    return cell ? norm(cell.textContent) : ''
+  }
+  const rows = Array.from(document.querySelectorAll('button.cell'))
+  let matches = rows.filter(row => {
+    const title = titleOf(row)
+    return title && (title === wanted || (remote && title === remote))
+  })
+  if (!matches.length && wanted) {
+    // Локальная подпись длиннее удалённого имени: «Саша Любимый сын» → «Саша».
+    const first = wanted.split(/\s+/)[0]
+    matches = rows.filter(row => {
+      const title = titleOf(row)
+      return title && (title === first || wanted.startsWith(title + ' '))
     })
-  } catch (e) { matches = [] }
-  if (!wanted || matches.length === 0) return JSON.stringify({ ok: false, code: 'CHAT_NOT_FOUND' })
+  }
+  if (!matches.length) return JSON.stringify({ ok: false, code: 'CHAT_NOT_FOUND' })
   if (matches.length > 1) return JSON.stringify({ ok: false, code: 'MULTIPLE_CHATS' })
   try {
     matches[0].click()
@@ -5287,6 +5299,80 @@ function __chatHubMaxStamp(date, time, dayOnly) {
   return stamp + 'T' + (hours < 10 ? '0' : '') + hours + ':' + clock[2] + ':00+07:00'
 }
 
+// Эпоха из data-timestamp: секунды или миллисекунды, Новосибирск = UTC+7.
+// Это точнее разделителя даты: у сообщений в окне виртуализации дата может
+// быть выше видимой части, а атрибут времени есть у самого пузыря.
+function __chatHubTgEpochStamp(value) {
+  const raw = Number(value)
+  if (!Number.isFinite(raw) || raw <= 0) return null
+  const ms = raw >= 1e12 ? raw : raw * 1000
+  const date = new Date(ms + 7 * 60 * 60 * 1000)
+  if (!Number.isFinite(date.getTime())) return null
+  return date.toISOString().slice(0, 19) + '+07:00'
+}
+
+// Дата из разделителя webk («12 ноября», «12 ноября 2026 г.», «12.11.2026»,
+// «Сегодня», «Вчера», «Позавчера») → ISO Новосибирска. Раньше этот текст
+// передавался в MAX-парсер, который ждёт YYYY-MM-DD, и все TG-сообщения
+// оставались без даты. Год без явного значения — текущий; дата из будущего
+// больше чем на сутки относится к прошлому году (окно около Нового года).
+function __chatHubTgStamp(dateText, timeText, nowMs) {
+  const text = String(dateText == null ? '' : dateText).replace(/\s+/g, ' ').trim()
+  const time = String(timeText == null ? '' : timeText).replace(/\s+/g, ' ').trim()
+  const nowValue = Number(nowMs) || Date.now()
+  const shift = new Date(nowValue + 7 * 60 * 60 * 1000)
+  let year = shift.getUTCFullYear()
+  let month = shift.getUTCMonth() + 1
+  let day = shift.getUTCDate()
+  const pad = value => (value < 10 ? '0' : '') + value
+  const move = delta => {
+    const moved = new Date(Date.UTC(year, month - 1, day + delta))
+    year = moved.getUTCFullYear()
+    month = moved.getUTCMonth() + 1
+    day = moved.getUTCDate()
+  }
+  if (!text) return null
+  if (/^сегодня$/i.test(text)) {
+    // текущая дата Новосибирска уже в year/month/day
+  } else if (/^вчера$/i.test(text)) {
+    move(-1)
+  } else if (/^позавчера$/i.test(text)) {
+    move(-2)
+  } else {
+    const dotted = /^(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?$/.exec(text)
+    if (dotted) {
+      day = Number(dotted[1])
+      month = Number(dotted[2])
+      if (dotted[3]) year = Number(dotted[3].length === 2 ? '20' + dotted[3] : dotted[3])
+    } else {
+      const named = /^(\d{1,2})\s+([А-Яа-яЁёA-Za-z]+)(?:\s+(\d{4}))?/.exec(text)
+      const months = {
+        янв: 1, фев: 2, мар: 3, апр: 4, май: 5, мая: 5, июн: 6, июл: 7,
+        авг: 8, сен: 9, окт: 10, ноя: 11, дек: 12,
+        jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7,
+        aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
+      }
+      if (!named) return null
+      day = Number(named[1])
+      month = months[named[2].toLowerCase().slice(0, 3)] || 0
+      if (!month) return null
+      if (named[3]) year = Number(named[3])
+      else {
+        // Без года: дата из будущего дальше суток — это прошлый год.
+        const guess = Date.UTC(year, month - 1, day)
+        if (guess > nowValue + 24 * 60 * 60 * 1000) year -= 1
+      }
+    }
+  }
+  if (!(year && month >= 1 && month <= 12 && day >= 1 && day <= 31)) return null
+  const base = year + '-' + pad(month) + '-' + pad(day)
+  const clock = /^(\d{1,2}):(\d{2})$/.exec(time)
+  if (!clock) return { timestamp: base + 'T00:00:00+07:00', dayOnly: true }
+  const hours = Number(clock[1])
+  if (hours > 23) return { timestamp: base + 'T00:00:00+07:00', dayOnly: true }
+  return { timestamp: base + 'T' + pad(hours) + ':' + clock[2] + ':00+07:00', dayOnly: false }
+}
+
 // Ссылки из текста: только http(s), без хвостовой пунктуации; парные скобки
 // внутри URL (Foo_(bar)) сохраняются.
 function __chatHubMaxLinks(text) {
@@ -5590,7 +5676,7 @@ async function __chatHubCollectMaxHistory(requestJson) {
     if (!title) { push(chat, 'error', 'CHAT_NOT_FOUND'); continue }
     // Переключение — клик по button.cell, как в проверенном коннекторе MAX.
     // Неоднозначность и отсутствие строки — разные коды, клика нет.
-    const opened = await json(call(__chatHubMaxClickRow, title))
+    const opened = await json(call(__chatHubMaxClickRow, title, state.maxRemoteTitle && state.maxRemoteTitle[chat.pinId] || ''))
     if (!opened || opened.ok !== true) {
       const code = opened && opened.code === 'MULTIPLE_CHATS' ? 'MULTIPLE_CHATS' : 'CHAT_NOT_FOUND'
       push(chat, 'error', code)
@@ -5804,7 +5890,7 @@ async function __chatHubCollectMaxHistory(requestJson) {
       if (current && typeof current.title === 'string' && current.title.trim() === original.title) {
         report.restored = true
       } else {
-        const back = await json(call(__chatHubMaxClickRow, original.title))
+        const back = await json(call(__chatHubMaxClickRow, original.title, state.maxRemoteTitle && state.maxRemoteTitle[chat.pinId] || ''))
         if (back && back.ok === true) {
           const waited = await __chatHubMaxWaitSwitch(wv, original.title)
           report.restored = !!(waited && waited.ok === true)
@@ -5823,51 +5909,153 @@ if (typeof window !== 'undefined') window.__chatHubCollectMaxHistory = __chatHub
    MTProto-коннектору нужны api_id/api_hash, поэтому историю читаем из того же
    webview, где пользователь уже вошёл. Переключение — кликом по строке списка,
    чтение — пузыри и служебные разделители дат. */
-function __chatHubTgIdentity() {
-  const peer = document.querySelector('.top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
-  const peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
-  const titleEl = peer || document.querySelector('.top .peer-title, .topbar .peer-title, .chat-info .peer-title')
-  return { hash: location.hash || '', peerId, title: titleEl ? String(titleEl.textContent || '').trim() : '' }
+function __chatHubTgProbeView() {
+  return JSON.stringify({
+    href: location.href,
+    readyState: document.readyState,
+    rows: document.querySelectorAll('a.row-clickable').length,
+    listRoots: document.querySelectorAll('.chatlist, .chatlist-parts, #column-left .chatlist').length,
+    peer: document.querySelectorAll('.peer-title').length,
+    bubbles: document.querySelectorAll('.bubbles .bubble').length
+  })
 }
 
-function __chatHubTgOpenChat(targetHash, targetTitle, timeoutMs) {
-  const rawTarget = String(targetHash || '').replace(/^#/, '')
-  const wanted = rawTarget.toLowerCase()
-  const rows = Array.from(document.querySelectorAll('a.row-clickable'))
-  const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase()
-  let row = rows.find(r => {
-    const href = String(r.getAttribute('href') || '').toLowerCase().replace(/^#/, '')
-    return href && href === wanted
-  })
-  if (!row && targetTitle) {
-    const matches = rows.filter(r => norm(r.textContent).includes(norm(targetTitle)))
-    if (matches.length > 1) return Promise.resolve({ ok: false, code: 'MULTIPLE_CHATS' })
-    if (matches.length === 1) row = matches[0]
+function __chatHubTgIdentity() {
+  const peer = document.querySelector('.top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
+  const titleEl = peer || document.querySelector('.top .peer-title, .topbar .peer-title, .chat-info .peer-title')
+  let peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
+  // В части сборок webk id открытого чата лежит на контейнере правой колонки,
+  // а не на заголовке. Без этого фолбэка любой переход выглядел как таймаут.
+  if (!peerId) {
+    const holder = document.querySelector('#column-center [data-peer-id], .chat[data-peer-id], .chat-container[data-peer-id]')
+    if (holder) peerId = String(holder.getAttribute('data-peer-id') || '')
   }
-  if (!row) {
-    // Строка не отрисована (виртуализация/свёрнутый список) — идём по якорю.
-    // WebK понимает #@username и #-100… как переход в чат.
-    if (rawTarget) location.hash = '#' + rawTarget
-    else return Promise.resolve({ ok: false, code: 'CHAT_NOT_FOUND' })
-  } else {
-    row.click()
+  return {
+    hash: location.hash || '',
+    peerId,
+    title: titleEl ? String(titleEl.textContent || '').trim() : '',
+    docTitle: String(document.title || '').trim()
   }
-  return new Promise(resolve => {
-    const started = Date.now()
-    const timer = setInterval(() => {
-      const peer = document.querySelector('.top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
-      const peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
-      const hash = String(location.hash || '').replace(/^#/, '').toLowerCase()
-      const hitHash = wanted && (hash === wanted || peerId === wanted || peerId === wanted.replace(/^@/, ''))
-      const hitTitle = targetTitle && peer && String(peer.textContent || '').trim() === String(targetTitle).trim()
-      if (hitHash || hitTitle) {
-        clearInterval(timer)
-        resolve({ ok: true, peerId, hash: location.hash || '' })
-      } else if (Date.now() - started > timeoutMs) {
-        clearInterval(timer)
-        resolve({ ok: false, code: 'SWITCH_TIMEOUT' })
+}
+
+// Переключение как у MAX: webk открывает чат по mousedown/mouseup (+click), а не
+// по голому row.click() и не по смене location.hash после загрузки (проверено на
+// живом клиенте). Список виртуализирован: ищем строку прокруткой.
+async function __chatHubTgClickRow(targetHash, targetTitle, scrollSteps) {
+  const wanted = String(targetHash == null ? '' : targetHash).replace(/^#/, '').toLowerCase()
+  const wantTitle = String(targetTitle == null ? '' : targetTitle).replace(/\s+/g, ' ').trim().toLowerCase()
+  const rowTitle = row => {
+    const el = row.querySelector('.peer-title')
+    return el ? String(el.textContent || '').replace(/\s+/g, ' ').trim() : ''
+  }
+  const scan = () => {
+    const rows = Array.from(document.querySelectorAll('a.row-clickable'))
+    if (wanted) {
+      const byHref = rows.find(row => String(row.getAttribute('href') || '').toLowerCase().replace(/^#/, '') === wanted)
+      if (byHref) return { row: byHref }
+    }
+    if (wantTitle) {
+      const exact = rows.filter(row => rowTitle(row).toLowerCase() === wantTitle)
+      if (exact.length === 1) return { row: exact[0] }
+      if (exact.length > 1) return { multiple: true }
+      const partial = rows.filter(row => rowTitle(row).toLowerCase().includes(wantTitle))
+      if (partial.length === 1) return { row: partial[0] }
+      if (partial.length > 1) return { multiple: true }
+    }
+    return {}
+  }
+  let found = scan()
+  if (found.multiple) return JSON.stringify({ ok: false, code: 'MULTIPLE_CHATS' })
+  let row = found.row
+  const steps = Math.max(0, Number(scrollSteps) || 0)
+  if (!row && steps > 0) {
+    let node = document.querySelector('a.row-clickable')
+    let scroller = node ? node.parentElement : null
+    while (scroller && scroller !== document.body) {
+      if (scroller.scrollHeight > scroller.clientHeight + 4) break
+      scroller = scroller.parentElement
+    }
+    if (scroller && scroller !== document.body) {
+      scroller.scrollTop = 0
+      await new Promise(resolve => setTimeout(resolve, 120))
+      for (let step = 0; step <= steps && !row; step += 1) {
+        found = scan()
+        if (found.multiple) return JSON.stringify({ ok: false, code: 'MULTIPLE_CHATS' })
+        row = found.row
+        if (row) break
+        const before = scroller.scrollTop
+        scroller.scrollTop = Math.min(scroller.scrollHeight, before + Math.max(200, scroller.clientHeight * 0.8))
+        if (scroller.scrollTop === before) break
+        await new Promise(resolve => setTimeout(resolve, 140))
       }
-    }, 250)
+    }
+  }
+  if (!row) return JSON.stringify({ ok: false, code: 'CHAT_NOT_FOUND' })
+  try { row.scrollIntoView({ block: 'center' }) } catch (e) {}
+  await new Promise(resolve => setTimeout(resolve, 80))
+  const rect = row.getBoundingClientRect()
+  if (!rect || rect.width <= 0 || rect.height <= 0) return JSON.stringify({ ok: false, code: 'ROW_NOT_VISIBLE' })
+  // Живая проверка webk: чат открывается по mousedown/mouseup (+click), а не по
+  // голому row.click(). Это обычные DOM-события — доверенный ввод и перезагрузка
+  // вкладки не нужны, белого скелета нет.
+  const opts = { bubbles: true, cancelable: true, view: window, button: 0 }
+  row.dispatchEvent(new MouseEvent('mousedown', opts))
+  row.dispatchEvent(new MouseEvent('mouseup', opts))
+  row.dispatchEvent(new MouseEvent('click', opts))
+  return JSON.stringify({ ok: true, href: String(row.getAttribute('href') || ''), title: rowTitle(row).slice(0, 80) })
+}
+
+function __chatHubTgClickAllChats() {
+  const tabs = Array.from(document.querySelectorAll('div.menu-horizontal-div-item'))
+  const all = tabs.find(t => t.getAttribute('data-filter-id') === '0') ||
+    tabs.find(t => (t.textContent || '').trim().toLowerCase().startsWith('all') ||
+      (t.textContent || '').trim().toLowerCase().startsWith('все'))
+  if (!all) return JSON.stringify({ ok: false })
+  const opts = { bubbles: true, cancelable: true, view: window, button: 0 }
+  all.dispatchEvent(new MouseEvent('mousedown', opts))
+  all.dispatchEvent(new MouseEvent('mouseup', opts))
+  all.dispatchEvent(new MouseEvent('click', opts))
+  return JSON.stringify({ ok: true })
+}
+
+// Проверка открытия после доверенного клика. Заголовок чата в webk —
+// #column-center .top .peer-title[data-peer-id]; hash после клика ставит само
+// приложение (#@username), поэтому он тоже признак, но только здесь.
+async function __chatHubTgVerifyOpen(targetHash, targetTitle, timeoutMs) {
+  const wanted = String(targetHash == null ? '' : targetHash).replace(/^#/, '').toLowerCase()
+  const wantTitle = String(targetTitle == null ? '' : targetTitle).replace(/\s+/g, ' ').trim()
+  const read = () => {
+    const peer = document.querySelector('#column-center .top .peer-title[data-peer-id], .top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
+    const titleEl = peer || document.querySelector('#column-center .top .peer-title, .top .peer-title, .topbar .peer-title, .chat-info .peer-title')
+    let peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
+    if (!peerId) {
+      const holder = document.querySelector('#column-center [data-peer-id]')
+      if (holder) peerId = String(holder.getAttribute('data-peer-id') || '')
+    }
+    return {
+      peerId,
+      title: titleEl ? String(titleEl.textContent || '').trim() : '',
+      hash: String(location.hash || '').replace(/^#/, '')
+    }
+  }
+  const limit = Math.max(1000, Number(timeoutMs) || 8000)
+  const started = Date.now()
+  let now = read()
+  while (Date.now() - started <= limit) {
+    now = read()
+    const idHit = wanted && (now.peerId.toLowerCase() === wanted || now.peerId.toLowerCase() === wanted.replace(/^@/, ''))
+    const hashHit = wanted && now.hash.toLowerCase() === wanted
+    const titleHit = wantTitle && now.title === wantTitle
+    if (idHit || hashHit || titleHit) {
+      return JSON.stringify({ ok: true, peerId: now.peerId, title: now.title, hash: now.hash })
+    }
+    await new Promise(resolve => setTimeout(resolve, 150))
+  }
+  return JSON.stringify({
+    ok: false,
+    code: 'SWITCH_TIMEOUT',
+    expected: wantTitle || ('#' + wanted),
+    actual: now.title || (now.hash ? '#' + now.hash : '')
   })
 }
 
@@ -5875,12 +6063,28 @@ function __chatHubTgReadWindow() {
   const bubbles = Array.from(document.querySelectorAll('.bubbles .bubble'))
   if (!bubbles.length) return { ok: false, code: 'NO_MESSAGES' }
   const messages = []
+  const dateSamples = []
   let date = ''
+  let serviceCount = 0
+  // Разделитель даты в webk бывает и .service, и .is-date, а текст — «12 ноября»,
+  // «12 ноября 2026», «12.11.2026», «Сегодня». Раньше принимался только первый
+  // вид, поэтому сообщения уезжали «без даты».
+  const asDate = text => {
+    const value = String(text == null ? '' : text).replace(/\s+/g, ' ').trim()
+    if (!value) return ''
+    if (/^(сегодня|вчера|позавчера)$/i.test(value)) return value
+    if (/^\d{1,2}\s+[А-Яа-яЁёA-Za-z]+(\s+\d{4})?(\s*г\.)?$/.test(value)) return value
+    if (/^\d{1,2}[./]\d{1,2}([./]\d{2,4})?$/.test(value)) return value
+    return ''
+  }
   for (const bubble of bubbles) {
     const cls = String(bubble.className || '')
-    if (/\bservice\b/.test(cls)) {
+    if (/\bservice\b/.test(cls) || /\bis-date\b/.test(cls)) {
+      serviceCount += 1
       const text = String(bubble.textContent || '').replace(/\s+/g, ' ').trim()
-      if (/^\d{1,2}\s+\S+/.test(text) || /^(сегодня|вчера|позавчера)$/i.test(text)) date = text
+      if (dateSamples.length < 6 && text) dateSamples.push(text.slice(0, 30))
+      const found = asDate(text)
+      if (found) date = found
       continue
     }
     const textEl = bubble.querySelector('.message, .translatable-message')
@@ -5891,16 +6095,50 @@ function __chatHubTgReadWindow() {
     if (!text) continue
     const timeEl = bubble.querySelector('.time, .message-time')
     const nameEl = bubble.querySelector('.name')
+    // Точное время сообщения: data-timestamp на пузыре или внутри него.
+    let ts = 0
+    try {
+      const holder = bubble.querySelector('[data-timestamp]')
+      const raw = String(bubble.getAttribute('data-timestamp') ||
+        (holder && holder.getAttribute('data-timestamp')) || '')
+      const value = Number(raw)
+      if (Number.isFinite(value) && value > 0) ts = value
+    } catch (e) { ts = 0 }
     messages.push({
       mid: bubble.getAttribute('data-mid') || '',
       text,
       out: bubble.classList.contains('is-out'),
       author: nameEl ? String(nameEl.textContent || '').trim() : '',
       time: timeEl ? String(timeEl.textContent || '').trim() : '',
-      date
+      date,
+      ts
     })
   }
-  return messages.length ? { ok: true, messages } : { ok: false, code: 'NO_MESSAGES' }
+  if (!messages.length) return { ok: false, code: 'NO_MESSAGES', serviceCount, dateSamples }
+  return { ok: true, messages, serviceCount, dateSamples }
+}
+
+// Метрики ленты webk: сколько осталось прокрутить вверх (reserve = scrollTop).
+function __chatHubTgFeedMetrics() {
+  const node = document.querySelector('.bubbles')
+  if (!node) return JSON.stringify({ ok: false, code: 'NO_MESSAGES' })
+  return JSON.stringify({
+    ok: true,
+    scrollTop: Number(node.scrollTop) || 0,
+    scrollHeight: Number(node.scrollHeight) || 0,
+    clientHeight: Number(node.clientHeight) || 0,
+    reserve: Math.max(0, Number(node.scrollTop) || 0),
+    wrapperCount: node.querySelectorAll('.bubble').length
+  })
+}
+
+// Прокрутка ленты вверх к заданному scrollTop: webk подгружает историю.
+function __chatHubTgScrollFeedTo(top) {
+  const node = document.querySelector('.bubbles')
+  if (!node) return JSON.stringify({ ok: false, code: 'NO_MESSAGES' })
+  const max = Math.max(0, (Number(node.scrollHeight) || 0) - (Number(node.clientHeight) || 0))
+  node.scrollTop = Math.min(Math.max(0, Number(top) || 0), max)
+  return __chatHubTgFeedMetrics()
 }
 
 async function __chatHubCollectTelegramHistory(requestJson) {
@@ -5912,75 +6150,198 @@ async function __chatHubCollectTelegramHistory(requestJson) {
   } catch (e) { request = null }
   const list = request && Array.isArray(request.chats) ? request.chats : []
   const timeoutMs = Math.min(20000, Math.max(2000, Number(request && request.timeoutMs) || 12000))
-  const push = (chat, status, code, messages) => report.chats.push({
+  const push = (chat, status, code, messages, detail, coverage) => report.chats.push({
     pinId: chat && chat.pinId !== undefined ? chat.pinId : null,
     status,
     code: code || null,
-    coverage: 'window',
-    messages: Array.isArray(messages) ? messages : []
+    coverage: coverage || 'window',
+    messages: Array.isArray(messages) ? messages : [],
+    ...(detail && typeof detail === 'object' ? { detail } : {})
   })
 
+  // Префлайт: webk иногда остаётся пустым скелетом — строк списка нет, hash
+  // не открывает чат. Раньше в этом состоянии каждый пин получал
+  // SWITCH_TIMEOUT после полного таймаута; теперь сначала ищем живое окно и
+  // при пустоте отвечаем одним понятным кодом на всю выгрузку.
   const candidates = []
   const activePin = (state.cfg.pinned || []).find(pin => pin.id === state.activePinId && pin.serviceId === 'tg')
   if (activePin && state.pinViews[activePin.id]) candidates.push({ view: state.pinViews[activePin.id], source: 'pin' })
   if (state.svcViews.tg) candidates.push({ view: state.svcViews.tg, source: 'service' })
-  let chosen = null
+  // Любой вызов гостевой страницы ограничен по времени: замороженная вкладка
+  // иначе не отвечает никогда, и «Выгрузка идёт…» висит без конца.
+  const withTimeout = (promise, ms, code) => new Promise(resolve => {
+    let settled = false
+    const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value) }
+    const timer = setTimeout(() => finish({ ok: false, code: code || 'TG_VIEW_FROZEN' }), Math.max(1000, Number(ms) || 5000))
+    Promise.resolve(promise).then(value => finish(value), () => finish({ ok: false, code: code || 'TG_VIEW_FROZEN' }))
+  })
+  const probe = async view => {
+    try {
+      const raw = await withTimeout(view.executeJavaScript('(' + __chatHubTgProbeView.toString() + ')()'), 4000, 'TG_VIEW_FROZEN')
+      if (!raw || (raw.ok === false && raw.code === 'TG_VIEW_FROZEN')) return null
+      const value = typeof raw === 'string' ? JSON.parse(raw) : raw
+      return value && typeof value === 'object' ? value : null
+    } catch (e) { return null }
+  }
+  const checked = []
   for (const candidate of candidates) {
     const view = candidate.view
     if (!view || view.isConnected === false || typeof view.executeJavaScript !== 'function') continue
-    if (!chosen) chosen = candidate
-    try {
-      const href = await view.executeJavaScript('location.href')
-      if (String(href || '').startsWith('https://web.telegram.org')) { chosen = candidate; break }
-    } catch (e) {}
+    const info = await probe(view)
+    if (info) checked.push({ view, source: candidate.source, info })
   }
+  const onTelegram = checked.filter(item => String(item.info.href || '').startsWith('https://web.telegram.org'))
+  const chosen = onTelegram.find(item => Number(item.info.rows) > 0) ||
+    onTelegram.find(item => Number(item.info.bubbles) > 0) ||
+    null
   if (!chosen) {
-    for (const chat of list) push(chat, 'error', 'TG_VIEW_MISSING')
+    const detail = checked.length
+      ? checked.map(item => item.source + ': rows=' + (Number(item.info.rows) || 0) + ', ready=' + String(item.info.readyState || '?')).join('; ')
+      : 'нет доступных вьюх'
+    const code = onTelegram.length ? 'TG_VIEW_NOT_READY' : 'TG_VIEW_MISSING'
+    for (const chat of list) push(chat, 'error', code)
+    report.notes.push('TG: ' + code + ' — ' + detail)
     return JSON.stringify(report)
   }
   const wv = chosen.view
-  report.notes.push('TG: рабочий webview — ' + chosen.source)
+  const info = chosen.info
+  report.notes.push('TG: рабочий webview — ' + chosen.source + ', строк ' + (Number(info.rows) || 0) +
+    ', ready=' + String(info.readyState || '?') + ', bubbles=' + (Number(info.bubbles) || 0))
   const call = (fn, ...args) => wv.executeJavaScript('(' + fn.toString() + ')(' + args.map(arg => JSON.stringify(arg)).join(', ') + ')')
-  const json = async promise => {
+  const json = async (promise, ms) => {
     try {
-      const value = await promise
+      const value = await withTimeout(promise, ms || 8000, 'TG_VIEW_FROZEN')
+      if (value && value.ok === false && value.code === 'TG_VIEW_FROZEN') return value
       return typeof value === 'string' ? JSON.parse(value) : value
     } catch (e) { return null }
   }
 
-  const before = await json(call(__chatHubTgIdentity))
+  const before = await json(call(__chatHubTgIdentity), 5000)
   const original = before && before.hash ? { hash: before.hash, title: before.title } : null
 
+  let diagSent = false
   for (const chat of list) {
     const hash = (String(chat && chat.url || '').match(/#([-@A-Za-z0-9_]+)/) || [])[1] || ''
     if (!hash) { push(chat, 'error', 'BAD_CHAT_ID'); continue }
-    const opened = await json(call(__chatHubTgOpenChat, hash, String(chat.title || ''), timeoutMs))
-    if (!opened || opened.ok !== true) { push(chat, 'error', opened && opened.code || 'CHAT_NOT_FOUND'); continue }
-    const read = await json(call(__chatHubTgReadWindow))
-    if (!read || read.ok !== true) { push(chat, 'error', read && read.code || 'MALFORMED_DOM'); continue }
-    const chatId = String(opened.peerId || hash)
+    const pin = (state.cfg.pinned || []).find(item => String(item.id) === String(chat.pinId))
+    if (!pin) { push(chat, 'error', 'TG_PIN_MISSING'); continue }
+    const wv = typeof ensurePinView === 'function' ? ensurePinView(pin) : null
+    if (!wv) { push(chat, 'error', 'TG_VIEW_MISSING'); continue }
+    // executeJavaScript бросает синхронно до dom-ready: сначала ждём событие,
+    // а вызовы делаем через evalView, чтобы синхронный брос не ушёл в main.
+    const evalView = (view, script) => {
+      try { return view.executeJavaScript(script) } catch (e) { return Promise.reject(e) }
+    }
+    let ready = wv.__chatHubDomReady === true
+    if (!ready) {
+      ready = await new Promise(resolve => {
+        let done = false
+        const finish = value => { if (done) return; done = true; resolve(value) }
+        try {
+          wv.addEventListener('dom-ready', () => { wv.__chatHubDomReady = true; finish(true) }, { once: true })
+          setTimeout(() => finish(false), 8000)
+        } catch (e) { finish(false) }
+      })
+    }
+    if (!ready) { push(chat, 'error', 'TG_VIEW_NOT_READY'); continue }
+    let read = null
+    const started = Date.now()
+    while (Date.now() - started < 25000) {
+      read = await json(evalView(wv, '(' + __chatHubTgReadWindow.toString() + ')()'), 4000)
+      if (read && read.ok === true) break
+      await new Promise(resolve => setTimeout(resolve, 700))
+    }
+    // Пустое окно за период — не ошибка: чат просто пропускается, как у MM/MAX.
+    if (!read || read.ok !== true) {
+      if (read && read.code === 'NO_MESSAGES') { push(chat, 'skipped', 'no_messages'); continue }
+      push(chat, 'error', 'TG_VIEW_NOT_READY')
+      continue
+    }
+    const chatId = hash
+    // Листаем ленту вверх: webk рендерит только окно, поэтому читаем его шагами
+    // и склеиваем по data-mid, пока не дойдём до начала периода или до 60 шагов.
+    const collected = read.messages.slice()
+    const seen = new Set(collected.map(item => item.mid ||
+      (item.date + '|' + item.time + '|' + item.author + '|' + item.text.slice(0, 80))))
+    const windowStartMs = request && Number.isFinite(request.windowStartMs) ? request.windowStartMs : null
+    const oldestOf = items => {
+      let oldest = null
+      for (const item of items) {
+        const stamp = __chatHubTgEpochStamp(item.ts) || (__chatHubTgStamp(item.date, item.time, Date.now()) || {}).timestamp
+        if (!stamp) continue
+        const ms = Date.parse(stamp)
+        if (Number.isFinite(ms) && (oldest === null || ms < oldest)) oldest = ms
+      }
+      return oldest
+    }
+    let coverage = 'window'
+    let steps = 1
+    let metrics = await json(evalView(wv, '(' + __chatHubTgFeedMetrics.toString() + ')()'), 4000)
+    if (metrics && metrics.ok === true) {
+      let reserve = Number(metrics.reserve) || 0
+      const oldest = oldestOf(collected)
+      coverage = reserve <= 4 || (oldest !== null && windowStartMs !== null && oldest <= windowStartMs) ? 'full' : 'window'
+      while (coverage !== 'full' && steps < 60) {
+        const top = Math.max(0, (Number(metrics.scrollTop) || 0) - (Number(metrics.clientHeight) || 0) * 0.9)
+        await json(evalView(wv, '(' + __chatHubTgScrollFeedTo.toString() + ')(' + top + ')'), 4000)
+        await new Promise(resolve => setTimeout(resolve, 400))
+        const next = await json(evalView(wv, '(' + __chatHubTgReadWindow.toString() + ')()'), 4000)
+        if (!next || next.ok !== true) break
+        for (const item of next.messages) {
+          const key = item.mid || (item.date + '|' + item.time + '|' + item.author + '|' + item.text.slice(0, 80))
+          if (!seen.has(key)) { seen.add(key); collected.push(item) }
+        }
+        steps += 1
+        metrics = await json(evalView(wv, '(' + __chatHubTgFeedMetrics.toString() + ')()'), 4000)
+        if (!metrics || metrics.ok !== true) break
+        reserve = Number(metrics.reserve) || 0
+        const oldestNow = oldestOf(collected)
+        if (reserve <= 4 || (oldestNow !== null && windowStartMs !== null && oldestNow <= windowStartMs)) coverage = 'full'
+      }
+      if (steps >= 60 && coverage !== 'full') coverage = 'truncated'
+    }
+    if (coverage === 'full' || coverage === 'truncated') {
+      report.notes.push('TG: ' + String(chat && chat.title || hash) + ' — собрано ' + collected.length +
+        ' сообщений, шагов ' + steps + ', покрытие: ' + coverage)
+    }
     const messages = []
-    for (let index = 0; index < read.messages.length; index += 1) {
-      const item = read.messages[index]
-      const stamp = __chatHubMaxStamp(item.date, item.time, false)
+    let withTs = 0
+    for (let index = 0; index < collected.length; index += 1) {
+      const item = collected[index]
+      // data-timestamp точнее разделителя: при виртуализации дата может быть
+      // выше окна, а атрибут времени есть у самого пузыря.
+      const fromAttr = __chatHubTgEpochStamp(item.ts)
+      let stamp = fromAttr
+      let dayOnly = false
+      if (!stamp) {
+        const parsed = __chatHubTgStamp(item.date, item.time, Date.now())
+        stamp = parsed ? parsed.timestamp : null
+        dayOnly = parsed ? parsed.dayOnly === true : false
+      }
+      if (fromAttr) withTs += 1
       messages.push({
         service: 'tg',
         chatId,
         messageId: item.mid || ('tg:' + chatId + ':' + index),
         author: item.author || (item.out ? 'Я' : '—'),
         timestamp: stamp,
+        dayOnly: dayOnly,
         text: item.text,
         links: __chatHubMaxLinks(item.text)
       })
     }
-    push(chat, messages.length ? 'ok' : 'skipped', messages.length ? null : 'NO_MESSAGES', messages)
+    if (!diagSent) {
+      const dates = Array.isArray(read.dateSamples) ? read.dateSamples.slice(0, 4).join(' | ') : ''
+      report.notes.push('TG диагностика: service=' + (Number(read.serviceCount) || 0) +
+        ', ts=' + withTs + '/' + messages.length + ', даты: ' + (dates || '—'))
+      diagSent = true
+    }
+    push(chat, messages.length ? 'ok' : 'skipped', messages.length ? null : 'NO_MESSAGES', messages, null, coverage)
   }
 
   try {
-    if (original && original.hash) {
-      const back = await json(call(__chatHubTgOpenChat, original.hash.replace(/^#/, ''), original.title || '', Math.min(timeoutMs, 5000)))
-      report.restored = !!(back && back.ok === true)
-    }
+    // Сбор идёт в скрытых вьюхах пинов, вкладку пользователя не трогаем.
+    report.restored = false
   } catch (e) { report.restored = false }
 
   report.notes.push('TG: собрано ' + report.chats.reduce((sum, chat) => sum + (chat.messages || []).length, 0) + ' сообщений')
@@ -6411,6 +6772,7 @@ function mcpShortText(value) {
 function mcpServiceName(service) {
   if (service === 'mm') return 'Mattermost'
   if (service === 'max') return 'MAX'
+  if (service === 'tg') return 'Telegram'
   if (service === 'ydx') return 'Яндекс Телемост'
   return service ? 'Сервис ' + service : 'Сервис'
 }
@@ -6434,6 +6796,18 @@ function mcpErrorExplanation(code) {
     case 'BRIDGE_MISSING': return 'В этой сборке нет моста выгрузки. Нужна полная сборка ChatHub.'
     case 'EXPORT_FAILED': return 'Мост завершился с ошибкой. Подробности — в журнале приложения.'
     default: return 'Повторите выгрузку. Если ошибка повторится, проверьте папку и коннекторы.'
+  }
+}
+
+// Человеческое объяснение кодов кнопки «Открыть папку».
+function mcpOpenDirErrorText(result) {
+  const code = result && typeof result.code === 'string' ? result.code : ''
+  switch (code) {
+    case 'EXPORT_DIR_MISSING': return 'Папка выгрузки не выбрана. Нажмите «Выбрать папку…».'
+    case 'EXPORT_DIR_FORBIDDEN': return 'Эту папку открывать нельзя: она внутри профиля ChatHub. Выберите другую.'
+    case 'EXPORT_DIR_NOT_FOUND': return 'Папка выгрузки не найдена: выберите её заново.'
+    case 'OPEN_DIR_FAILED': return 'Не удалось открыть папку в проводнике. Проверьте путь и права доступа.'
+    default: return 'Не удалось открыть папку выгрузки.'
   }
 }
 
@@ -6573,6 +6947,12 @@ function mcpReportLines(report) {
       return 'чат не открылся за отведённое время'
     }
     if (code === 'CHAT_NOT_FOUND') return 'не найден среди избранных чатов'
+    if (code === 'TG_VIEW_NOT_READY') return 'вкладка Telegram не загрузилась — откройте её и повторите выгрузку'
+    if (code === 'TG_VIEW_MISSING') return 'нет вкладки Telegram — добавьте сервис в настройках'
+    if (code === 'TG_VIEW_FROZEN') return 'вкладка Telegram не отвечает — перезагрузите её и повторите выгрузку'
+    if (code === 'TG_CLICK_UNSUPPORTED') return 'эта сборка ChatHub не умеет нажимать строку Telegram — нужна полная сборка'
+    if (code === 'TG_CLICK_FAILED') return 'не удалось нажать строку Telegram — откройте вкладку и повторите'
+    if (code === 'ROW_NOT_VISIBLE') return 'строка чата есть, но не отрисована — прокрутите список Telegram'
     if (code === 'MULTIPLE_CHATS') return 'несколько избранных чатов с таким названием'
     if (code === 'TOKEN_MISSING') return 'нет токена Яндекса в Windows SecretStore'
     if (code === 'no_messages') return 'нет сообщений за период'
@@ -6642,6 +7022,36 @@ function mcpReportLines(report) {
       const project = String(file && file.project ? file.project : '').trim()
       const count = Number.isFinite(file && file.count) ? file.count : 0
       lines.push('• ' + name + (project ? ' — проект ' + project : '') + ', сообщений: ' + count)
+    }
+  }
+
+  // Проверка покрытия по сервисам: сколько чатов пошло в выгрузку и что вышло.
+  const stats = new Map()
+  for (const chat of chats) {
+    const service = chat && chat.service ? String(chat.service) : 'unknown'
+    if (!stats.has(service)) stats.set(service, { total: 0, ok: 0, error: 0, skipped: 0, messages: 0 })
+    const stat = stats.get(service)
+    stat.total += 1
+    if (chat && chat.status === 'ok') {
+      stat.ok += 1
+      if (Number.isFinite(chat.count)) stat.messages += chat.count
+    } else if (chat && chat.status === 'error') stat.error += 1
+    else if (chat && chat.status === 'skipped') stat.skipped += 1
+  }
+  if (stats.size) {
+    const favCounts = new Map()
+    const pins = typeof state !== 'undefined' && state && state.cfg && Array.isArray(state.cfg.pinned) ? state.cfg.pinned : []
+    for (const pin of pins) {
+      const service = pin && pin.serviceId ? String(pin.serviceId) : 'unknown'
+      favCounts.set(service, (favCounts.get(service) || 0) + 1)
+    }
+    lines.push('Проверка по сервисам:')
+    for (const [service, stat] of stats) {
+      const fav = favCounts.get(service) || 0
+      const favPart = fav ? ' из ' + fav + ' избранных' : ''
+      lines.push('• ' + mcpServiceName(service) + ': чатов ' + stat.total + favPart +
+        ' — ок ' + stat.ok + ', ошибок ' + stat.error + ', пропущено ' + stat.skipped +
+        ', сообщений ' + stat.messages)
     }
   }
   let undated = 0
@@ -6889,6 +7299,65 @@ function mcpRenderRunResult() {
   else if (mcpExportRun.running) setMcpReport(report, ['Выгрузка идёт…'])
 }
 
+// Диагностика MCP в одноимённой вкладке настроек: коннекторы, папка/глубина
+// выгрузки, последний отчёт и его копирование.
+function renderMcpDiagnostics(sec) {
+  const host = sec.querySelector('#mcp-diag-rows')
+  if (!host) return
+  const lines = []
+  const dir = state.cfg && typeof state.cfg.mcpExportDir === 'string' && state.cfg.mcpExportDir.trim()
+    ? state.cfg.mcpExportDir.trim()
+    : 'не выбрана'
+  lines.push('Папка выгрузки: ' + dir)
+  lines.push('Глубина выгрузки: ' + normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays) + ' дн.')
+  const run = mcpExportRun || { running: false, report: null }
+  if (run.report) {
+    const report = mcpReportLines(run.report)
+    lines.push('Последняя выгрузка: ' + report.slice(0, 2).join(' | '))
+  } else {
+    lines.push('Выгрузка в этой сессии ещё не запускалась')
+  }
+  host.textContent = lines.join('\n')
+
+  const api = window.hub || {}
+  for (const service of ['tg', 'max']) {
+    const line = document.createElement('div')
+    line.textContent = (service === 'tg' ? 'Telegram' : 'MAX') + ': встроенное чтение из вкладки ChatHub'
+    host.appendChild(line)
+  }
+  if (typeof api.mcpConnectorStatus === 'function') {
+    for (const service of ['mm', 'ydx']) {
+      const name = service === 'mm' ? 'Mattermost' : 'Яндекс Телемост'
+      api.mcpConnectorStatus(service).then(status => {
+        const line = document.createElement('div')
+        line.textContent = name + ': ' + mcpConnectorStatusText(service, status) +
+          (status && status.path
+            ? ' (' + status.path + ', ' + (status.mode || '') + ', инструментов ' + (status.tools || []).length + ')'
+            : '')
+        host.appendChild(line)
+      }).catch(error => {
+        const line = document.createElement('div')
+        line.textContent = name + ': ошибка проверки — ' + mcpShortText(error)
+        host.appendChild(line)
+      })
+    }
+  }
+
+  const copyBtn = sec.querySelector('#copy-mcp-report')
+  if (copyBtn) {
+    copyBtn.disabled = !run.report
+    copyBtn.onclick = async () => {
+      const text = run.report ? mcpReportLines(run.report).join('\n') : ''
+      if (!text) return
+      try {
+        await navigator.clipboard.writeText(text)
+        copyBtn.textContent = 'Скопировано'
+        setTimeout(() => { copyBtn.textContent = '📋 Скопировать отчёт выгрузки' }, 1500)
+      } catch (e) {}
+    }
+  }
+}
+
 function renderMcpSettings(host) {
   host = host || document.getElementById('mcp-rows')
   if (!host) return
@@ -6919,7 +7388,18 @@ function renderMcpSettings(host) {
     text: 'Выбрать папку…',
     attrs: { 'aria-label': 'Выбрать папку для выгрузки' }
   })
-  const dirRow = mcpEl('div', { class: 'mcp-row' }, [dirLabel, dirInput, chooseBtn])
+  // Открывает папку в проводнике. Адрес не передаётся: main берёт сохранённый
+  // mcpExportDir и отказывает, если папки нет или она внутри профиля.
+  const openBtn = mcpEl('button', {
+    id: 'mcp-open-dir',
+    class: 'btn',
+    type: 'button',
+    text: 'Открыть папку',
+    disabled: !String(dir || '').trim(),
+    title: 'Открыть папку выгрузки в проводнике',
+    attrs: { 'aria-label': 'Открыть папку выгрузки в проводнике' }
+  })
+  const dirRow = mcpEl('div', { class: 'mcp-row' }, [dirLabel, dirInput, chooseBtn, openBtn])
 
   const depthLabel = mcpEl('label', { class: 'mcp-label', text: 'Глубина выгрузки', attrs: { for: 'mcp-depth' } })
   const depthInput = mcpEl('input', {
@@ -6943,17 +7423,19 @@ function renderMcpSettings(host) {
       text: service === 'tg' || service === 'max' ? 'встроенное чтение' : 'проверяем…'
     })
     const actions = mcpEl('div', { class: 'mcp-actions' })
-    for (const [action, label] of [['install', 'Установить/Обновить'], ['connect', 'Подключить существующий'], ['probe', 'Проверить']]) {
-      actions.appendChild(mcpEl('button', {
-        id: 'mcp-' + action + '-' + service,
-        class: 'btn',
-        type: 'button',
-        text: label,
-        disabled: true,
-        title: service === 'tg' || service === 'max'
-          ? 'встроенное чтение из вкладки ChatHub — коннектор не нужен'
-          : 'появится в следующем пакете'
-      }))
+    // MAX и Telegram читаются из вкладки ChatHub, коннектор не нужен — кнопки
+    // установки/подключения/проверки им не рисуем вообще.
+    if (service !== 'tg' && service !== 'max') {
+      for (const [action, label] of [['install', 'Установить/Обновить'], ['connect', 'Подключить существующий'], ['probe', 'Проверить']]) {
+        actions.appendChild(mcpEl('button', {
+          id: 'mcp-' + action + '-' + service,
+          class: 'btn',
+          type: 'button',
+          text: label,
+          disabled: true,
+          title: 'появится в следующем пакете'
+        }))
+      }
     }
     cards.appendChild(mcpEl('article', { class: 'mcp-card', dataset: { mcpCard: service } }, [
       mcpEl('h4', { class: 'mcp-card-title', text: title }), status, actions
@@ -7048,6 +7530,7 @@ function initMcpSettings(sec) {
   const root = sec.querySelector('.settings') || sec
   const dirInput = root.querySelector('#mcp-export-dir')
   const chooseBtn = root.querySelector('#mcp-choose-dir')
+  const openBtn = root.querySelector('#mcp-open-dir')
   const depthInput = root.querySelector('#mcp-depth')
   const depthLabel = root.querySelector('#mcp-depth-label')
   const runBtn = root.querySelector('#mcp-export-run')
@@ -7062,6 +7545,13 @@ function initMcpSettings(sec) {
   depthInput.value = String(depth)
   if (depthLabel) depthLabel.textContent = mcpDepthText(depth)
   depthInput.setAttribute('aria-valuetext', mcpDepthText(depth))
+  // Кнопка «Открыть папку» активна только при непустом пути: остальное решает
+  // main (существование каталога и запрет на профиль).
+  const syncOpenDir = () => {
+    if (!openBtn) return
+    openBtn.disabled = !(state.cfg && typeof state.cfg.mcpExportDir === 'string' && state.cfg.mcpExportDir.trim())
+  }
+  syncOpenDir()
 
   // Пересборка панели не трогает подписку запуска: она живёт в модульной
   // переменной и снимается только по завершении выгрузки.
@@ -7097,6 +7587,7 @@ function initMcpSettings(sec) {
         state.cfg.mcpExportDir = chosen
         dirInput.value = chosen
         await saveConfig(state.cfg)
+        syncOpenDir()
         setMcpReport(report, ['Папка выгрузки сохранена.'])
       }
     } catch (error) {
@@ -7104,6 +7595,24 @@ function initMcpSettings(sec) {
     } finally {
       chooseBtn.disabled = false
       updateRun()
+    }
+  }
+
+  if (openBtn) openBtn.onclick = async () => {
+    if (openBtn.disabled) return
+    const api = window.hub || {}
+    if (typeof api.mcpOpenDir !== 'function') {
+      setMcpReport(report, ['Открыть папку нельзя: действие недоступно в этой сборке.'])
+      return
+    }
+    openBtn.disabled = true
+    try {
+      const result = await api.mcpOpenDir()
+      if (!result || result.ok !== true) setMcpReport(report, [mcpOpenDirErrorText(result)])
+    } catch (error) {
+      setMcpReport(report, ['Не удалось открыть папку: ' + mcpShortText(error)])
+    } finally {
+      syncOpenDir()
     }
   }
 
@@ -7400,6 +7909,11 @@ function buildSettings(sec) {
       </div>
       <div class="form-row"><strong>Состояние сеансов</strong></div>
       <div class="hint" id="session-state-rows"></div>
+      <div class="form-row"><strong>MCP и выгрузка</strong></div>
+      <div class="hint" id="mcp-diag-rows"></div>
+      <div class="form-row">
+        <button class="btn" id="copy-mcp-report" disabled>📋 Скопировать отчёт выгрузки</button>
+      </div>
       <p class="hint">Локальная самопроверка интерфейса и данных (без запуска внешних страниц).
       Отчёт можно скопировать и отправить разработчику.</p>
       <div class="form-row">
@@ -7419,6 +7933,7 @@ function buildSettings(sec) {
   // «Состояние сеансов»: журнал общий, поэтому блок строится при каждом
   // открытии настроек, а не только по наблюдению MAX.
   if (typeof renderServiceSessionDiagnostics === 'function') renderServiceSessionDiagnostics(sec)
+  if (typeof renderMcpDiagnostics === 'function') renderMcpDiagnostics(sec)
 
   window.hub.configPath().then(p => {
       const el = sec.querySelector('#cfg-path')

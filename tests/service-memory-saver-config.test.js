@@ -316,7 +316,7 @@ test('main removes trusted-input IPC and keeps config theme focus diagnostics an
     'app:version', 'config:get', 'config:path', 'config:save',
     'diagnostics:telemost-connection', 'favorites:export', 'mcp:cancel', 'mcp:choose-dir',
     'mcp:connector-connect', 'mcp:connector-install', 'mcp:connector-status',
-    'mcp:export', 'mcp:probe', 'service-memory:metrics',
+    'mcp:export', 'mcp:open-dir', 'mcp:probe', 'service-memory:metrics',
     'theme:set-source', 'win:focused'
   ])
 })
@@ -691,7 +691,7 @@ test('preload removes trusted input and retains every non-input method including
   assert.deepEqual(Object.keys(exposedApi).sort(), [
     'configPath', 'favoritesExport', 'getConfig', 'getServiceMemoryMetrics', 'getVersion', 'isWinFocused',
     'mcpCancel', 'mcpChooseDir', 'mcpConnectorConnect', 'mcpConnectorInstall',
-    'mcpConnectorStatus', 'mcpExport', 'mcpProbe', 'onMcpProgress',
+    'mcpConnectorStatus', 'mcpExport', 'mcpOpenDir', 'mcpProbe', 'onMcpProgress',
     'reportTelemostConnection', 'saveConfig', 'setThemeSource'
   ])
   assert.equal(typeof exposedApi.getServiceMemoryMetrics, 'function')

@@ -1,6 +1,6 @@
 'use strict'
 
-const SERVICE_NAMES = { mm: 'Mattermost', max: 'MAX', ydx: 'Яндекс' }
+const SERVICE_NAMES = { mm: 'Mattermost', max: 'MAX', tg: 'Telegram', ydx: 'Яндекс' }
 const localDateTime = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Novosibirsk',
   year: 'numeric', month: '2-digit', day: '2-digit',
@@ -22,8 +22,10 @@ function localDateStamp(date) {
   return `${parts.day}${parts.month}${parts.year}`
 }
 
-function fileName(project, date) {
-  return `${project}_${localDateStamp(date)}.md`
+function fileName(project, date, service) {
+  const services = { mm: 'Mattermost', tg: 'Telegram', max: 'MAX', ydx: 'Yandex' }
+  const prefix = service && services[service] ? services[service] + '_' : ''
+  return `${prefix}${project}_${localDateStamp(date)}.md`
 }
 
 // Единая точка разбора: null/мусор — это отсутствие даты, а не 1970 год.
@@ -68,7 +70,8 @@ function escapeCell(value) {
   return String(value ?? '')
     .trim()
     .replace(/\|/g, '\\|')
-    .replace(/\r\n|\n|\r/g, '<br>')
+    .replace(/\r\n|\n|\r/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
 }
 
 // Заголовок и URL должны остаться одной строкой

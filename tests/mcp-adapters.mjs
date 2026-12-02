@@ -92,6 +92,21 @@ test('mm: личная переписка адресуется person без @ �
   assert.equal(calls[0].toolName, 'mmchat_read_channel')
 })
 
+test('mm: HTML поста превращается в текст без тегов, ссылка сохраняется', async () => {
+  const { ctx } = respondWith({
+    posts: [{
+      post_id: 'h1',
+      author: 'Jira',
+      time: '2026-11-23T04:05:09Z',
+      text: 'Первая<br>Вторая<br><br>Задача <a href="https://jira.example/browse/X-1">X-1</a> &amp; ещё'
+    }],
+    count: 1
+  })
+  const { messages } = await adapter('mm')(chat(), ctx)
+  assert.equal(messages[0].text, 'Первая\nВторая\n\nЗадача X-1 (https://jira.example/browse/X-1) & ещё')
+  assert.ok(messages[0].links.includes('https://jira.example/browse/X-1'))
+})
+
 test('mm: post_id становится messageId, автор и текст сохраняются, время с +07:00', async () => {
   const { ctx } = respondWith(mmChannelThreePosts)
   const { messages } = await adapter('mm')(chat(), ctx)

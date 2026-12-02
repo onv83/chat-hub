@@ -484,7 +484,31 @@ const MCP_EXPORT_TIMEOUT_MS = 10 * 60 * 1000
 // MAX читается из того же webview, где пользователь залогинен: окно 9333 больше
 // не нужно. Сбор идёт в окне-оболочке, сбой сбора не мешает остальным каналам.
 const MAX_COLLECT_TIMEOUT_MS = 10000
+// Потолок на весь сбор: замороженная вкладка иначе держит «Выгрузка идёт…»
+// бесконечно — раньше отмена в этой фазе вообще не срабатывала (ребёнка ещё нет).
+const MAX_PREFETCH_TOTAL_MS = 2 * 60 * 1000
+const TG_PREFETCH_TOTAL_MS = 8 * 60 * 1000
 let mcpExportState = null
+let mcpPrefetchCancel = null
+
+// Префлайт-сбор с общим дедлайном и отменой. Возвращает статус, а не бросает:
+// по нему экспорт решает, писать ли failure всем чатам сервиса.
+function mcpPrefetchRun(promise, ms) {
+  return new Promise(resolve => {
+    let done = false
+    const finish = (status, value) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (mcpPrefetchCancel === cancel) mcpPrefetchCancel = null
+      resolve({ status, value })
+    }
+    const cancel = () => finish('cancelled')
+    const timer = setTimeout(() => finish('timeout'), Math.max(1000, Number(ms) || 1000))
+    mcpPrefetchCancel = cancel
+    Promise.resolve(promise).then(value => finish('ok', value), () => finish('error'))
+  })
+}
 
 // Ленивая загрузка: при обычном старте окна экспорт не нужен, а vm-харнессы
 // старых тестов подменяют require белым списком.
@@ -718,8 +742,15 @@ async function collectTelegramPrefetched(sender, chats) {
     }
     const raw = await sender.executeJavaScript('window.__chatHubCollectTelegramHistory(' + JSON.stringify(request) + ')')
     payload = typeof raw === 'string' ? JSON.parse(raw) : raw
-  } catch { return done() }
-  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.chats)) return done()
+  } catch (error) {
+    const detail = error && error.stack ? String(error.stack) : String(error && error.message || error)
+    notes.push('TG: сборщик вернул ошибку: ' + detail.slice(0, 500))
+    return done()
+  }
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.chats)) {
+    notes.push('TG: ответ сборщика не распознан (нет payload.chats)')
+    return done()
+  }
   notes.push(...maxCollectorNotes(payload.notes))
   for (const item of payload.chats) {
     if (!item || typeof item !== 'object' || !result.has(item.pinId)) continue
@@ -886,6 +917,27 @@ ipcMain.handle('mcp:choose-dir', async event => {
   return { canceled: !chosen, path: chosen }
 })
 
+ipcMain.handle('mcp:open-dir', async event => {
+  requireShellSender(event)
+  // Путь renderer не передаёт: открываем только сохранённую папку выгрузки.
+  // Не создаём её и не открываем профиль — при отсутствии честно говорим код.
+  const exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
+  if (!exportDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
+  if (mcpExportDirIsForbidden(exportDir)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
+  let stat = null
+  try { stat = fs.statSync(exportDir) } catch { return { ok: false, code: 'EXPORT_DIR_NOT_FOUND' } }
+  if (!stat || typeof stat.isDirectory !== 'function' || !stat.isDirectory()) {
+    return { ok: false, code: 'EXPORT_DIR_NOT_FOUND' }
+  }
+  try {
+    const failure = await shell.openPath(exportDir)
+    if (failure) return { ok: false, code: 'OPEN_DIR_FAILED' }
+  } catch {
+    return { ok: false, code: 'OPEN_DIR_FAILED' }
+  }
+  return { ok: true }
+})
+
 ipcMain.handle('mcp:connector-status', (event, service) => {
   requireShellSender(event)
   if (!MCP_SERVICES.includes(service)) {
@@ -1044,7 +1096,11 @@ ipcMain.handle('mcp:export', async event => {
   // отменяет выгрузку: MAX-чаты получают error, MM идёт своим коннектором.
   const maxChats = manifest.chats.filter(chat => chat && chat.service === 'max')
   if (maxChats.length) {
-    const collected = await collectMaxPrefetched(event.sender, maxChats)
+    const run = await mcpPrefetchRun(collectMaxPrefetched(event.sender, maxChats), MAX_PREFETCH_TOTAL_MS)
+    if (run.status === 'cancelled') return { ok: false, code: 'EXPORT_CANCELLED' }
+    const collected = run.status === 'ok' && run.value
+      ? run.value
+      : { prefetched: new Map(), notes: ['MAX: сбор не уложился в отведённое время'] }
     for (const chat of maxChats) {
       chat.prefetched = collected.prefetched.get(chat.pinId) || maxPrefetchedFailure()
     }
@@ -1054,7 +1110,11 @@ ipcMain.handle('mcp:export', async event => {
   // Telegram собирается так же — из вкладки, где пользователь уже вошёл.
   const tgChats = manifest.chats.filter(chat => chat && chat.service === 'tg')
   if (tgChats.length) {
-    const collected = await collectTelegramPrefetched(event.sender, tgChats)
+    const run = await mcpPrefetchRun(collectTelegramPrefetched(event.sender, tgChats), TG_PREFETCH_TOTAL_MS)
+    if (run.status === 'cancelled') return { ok: false, code: 'EXPORT_CANCELLED' }
+    const collected = run.status === 'ok' && run.value
+      ? run.value
+      : { prefetched: new Map(), notes: ['TG: сбор не уложился в отведённое время'] }
     for (const chat of tgChats) {
       chat.prefetched = collected.prefetched.get(chat.pinId)
         || { messages: [], coverage: 'window', status: 'error', code: 'TG_COLLECT_FAILED' }
@@ -1084,6 +1144,12 @@ ipcMain.handle('mcp:export', async event => {
 
 ipcMain.handle('mcp:cancel', event => {
   requireShellSender(event)
+  // Фаза сбора MAX/TG идёт до запуска моста: ребёнка ещё нет, но отмена должна
+  // срабатывать и здесь, иначе «Выгрузка идёт…» нельзя остановить.
+  if (mcpPrefetchCancel) {
+    try { mcpPrefetchCancel() } catch {}
+    return true
+  }
   const state = mcpExportState
   if (!state || state.cancelled || state.finished) return false
   if (!killMcpTree(state.child)) return false

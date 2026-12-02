@@ -418,9 +418,11 @@ async function runExport(manifest, options = {}) {
     for (const [project, sections] of groups) {
       const perChat = project.startsWith('chat:')
       const chatTitle = perChat && sections[0] ? String(sections[0].title || '') : ''
+      const chatServices = [...new Set(sections.map(section => section && section.service).filter(Boolean))]
+      const onlyService = chatServices.length === 1 ? chatServices[0] : null
       const name = perChat
-        ? fileNameFromTitle(chatTitle, now, { used: usedNames, pinId: project.slice(5) })
-        : fileName(project, now)
+        ? fileNameFromTitle(chatTitle, now, { used: usedNames, pinId: project.slice(5), service: onlyService })
+        : fileName(project, now, onlyService)
       const content = renderProjectFile({
         project: perChat ? chatTitle : project,
         sourceKind: perChat ? 'chat' : null,

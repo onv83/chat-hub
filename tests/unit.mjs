@@ -2501,7 +2501,7 @@ function mcpPanel(cfg = {}, hub = {}) {
     'saveConfig', 'queueConfigSave', 'cloneConfigForSave',
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
     'mcpExportBlockedReason', 'mcpReportLines', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
-    'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport',
+    'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'mcpOpenDirErrorText',
     'mcpConnectorErrorText', 'mcpConnectorActionLine',
     'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend', 'mcpProgressReplaceLast', 'mcpProgressPush',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpRenderRunResult', 'mcpSyncRunControls',
@@ -2630,6 +2630,53 @@ test('MCP: отмена диалога выбора папки ничего не
   assert.equal(panel.facadeCalls.length, 0)
 })
 
+test('MCP: кнопка «Открыть папку» активна только при выбранной папке', () => {
+  const empty = mcpPanel()
+  assert.equal(empty.byId('mcp-open-dir').disabled, true)
+  assert.equal(empty.byId('mcp-open-dir').textContent, 'Открыть папку')
+  const ready = mcpPanel({ mcpExportDir: 'C:\\out' })
+  assert.equal(ready.byId('mcp-open-dir').disabled, false)
+})
+
+test('MCP: «Открыть папку» зовёт mcpOpenDir без аргументов и не пишет конфиг', async () => {
+  const calls = []
+  const panel = mcpPanel({ mcpExportDir: 'C:\\out' }, {
+    mcpOpenDir: async (...args) => { calls.push(args); return { ok: true } }
+  })
+  await panel.byId('mcp-open-dir').onclick()
+  assert.deepEqual(calls, [[]])
+  assert.equal(panel.facadeCalls.length, 0, 'конфиг не переписывается')
+  assert.equal(panel.byId('mcp-open-dir').disabled, false, 'кнопка снова доступна')
+})
+
+test('MCP: ошибка «Открыть папку» объясняется человеческим текстом', async () => {
+  const panel = mcpPanel({ mcpExportDir: 'C:\\out' }, {
+    mcpOpenDir: async () => ({ ok: false, code: 'EXPORT_DIR_NOT_FOUND' })
+  })
+  await panel.byId('mcp-open-dir').onclick()
+  assert.match(panel.byId('mcp-report').textContent, /Папка выгрузки не найдена/)
+  assert.equal(panel.byId('mcp-open-dir').disabled, false)
+})
+
+test('MCP: выбор папки включает «Открыть папку»', async () => {
+  const panel = mcpPanel({ mcpExportDir: '' }, {
+    mcpChooseDir: async () => ({ canceled: false, path: 'C:\\Новая' }),
+    mcpOpenDir: async () => ({ ok: true })
+  })
+  assert.equal(panel.byId('mcp-open-dir').disabled, true)
+  await panel.byId('mcp-choose-dir').onclick()
+  assert.equal(panel.byId('mcp-open-dir').disabled, false)
+})
+
+test('MCP: коды «Открыть папку» переводятся в понятные фразы', () => {
+  const ctx = sandbox(['mcpOpenDirErrorText'])
+  assert.match(ctx.mcpOpenDirErrorText({ ok: false, code: 'EXPORT_DIR_MISSING' }), /не выбрана/)
+  assert.match(ctx.mcpOpenDirErrorText({ ok: false, code: 'EXPORT_DIR_FORBIDDEN' }), /нельзя/)
+  assert.match(ctx.mcpOpenDirErrorText({ ok: false, code: 'OPEN_DIR_FAILED' }), /проводнике/)
+  assert.match(ctx.mcpOpenDirErrorText({ ok: false }), /Не удалось открыть/)
+  assert.match(ctx.mcpOpenDirErrorText(null), /Не удалось открыть/)
+})
+
 test('MCP: выгрузка вызывает mcpExport без аргументов и рисует отчёт', async () => {
   let releaseExport = null
   const pendingPanel = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }] }, {
@@ -2699,13 +2746,18 @@ test('MCP: четыре карточки, Telegram — встроенное чт
   const cards = panel.sec.querySelectorAll('[data-mcp-card]')
   assert.deepEqual(cards.map(card => card.dataset.mcpCard), ['mm', 'max', 'tg', 'ydx'])
   assert.deepEqual(cards.map(card => card.querySelector('h4').textContent), ['Mattermost', 'MAX', 'Telegram', 'Яндекс Телемост'])
-  for (const service of ['mm', 'max', 'tg', 'ydx']) {
+  for (const service of ['mm', 'ydx']) {
     for (const action of ['install', 'connect', 'probe']) {
       assert.equal(panel.byId('mcp-' + action + '-' + service).disabled, true, action + '/' + service + ' выключена без каналов hub')
     }
   }
+  for (const service of ['tg', 'max']) {
+    for (const action of ['install', 'connect', 'probe']) {
+      assert.equal(panel.byId('mcp-' + action + '-' + service), null, action + '/' + service + ' не рисуется — встроенное чтение')
+    }
+  }
   assert.equal(panel.byId('mcp-install-mm').title, 'появится в следующем пакете')
-  assert.equal(panel.byId('mcp-probe-max').title, 'встроенное чтение из вкладки ChatHub — коннектор не нужен')
+  assert.equal(panel.byId('mcp-probe-max'), null)
   assert.equal(panel.byId('mcp-install-ydx').title, 'появится в следующем пакете')
   assert.equal(panel.byId('mcp-status-ydx').textContent, 'проверяем…')
   assert.notEqual(panel.byId('mcp-status-ydx').textContent, 'ждёт коннектор')
@@ -2713,7 +2765,7 @@ test('MCP: четыре карточки, Telegram — встроенное чт
   assert.equal(panel.byId('mcp-export-dir').getAttribute('readonly'), 'readonly')
   assert.equal(panel.byId('mcp-cancel').hidden, true)
   assert.equal(panel.byId('mcp-status-tg').textContent, 'встроенное чтение')
-  assert.equal(panel.byId('mcp-install-tg').title, 'встроенное чтение из вкладки ChatHub — коннектор не нужен')
+  assert.equal(panel.byId('mcp-install-tg'), null)
 })
 
 test('MCP: статусы коннекторов берутся из ответа, сбой вызова даёт «ошибка»', async () => {
@@ -2902,7 +2954,7 @@ test('MCP: кнопки карточек ставят, подключают и �
       return { service, installed: true, path: 'C:\\mm.exe', mode: 'existing', tools: ['mmchat_whoami'] }
     }
   }))
-  for (const service of ['mm', 'max']) {
+  for (const service of ['mm', 'ydx']) {
     for (const action of ['install', 'connect', 'probe']) {
       const button = panel.byId('mcp-' + action + '-' + service)
       assert.equal(button.disabled, false, action + '/' + service + ' должна быть доступна')
@@ -2911,13 +2963,13 @@ test('MCP: кнопки карточек ставят, подключают и �
   }
   await panel.byId('mcp-install-mm').onclick()
   await panel.byId('mcp-connect-mm').onclick()
-  await panel.byId('mcp-probe-max').onclick()
-  assert.deepEqual(calls, [['install', 'mm'], ['connect', 'mm'], ['probe', 'max']])
+  await panel.byId('mcp-probe-ydx').onclick()
+  assert.deepEqual(calls, [['install', 'mm'], ['connect', 'mm'], ['probe', 'ydx']])
   const lines = panel.byId('mcp-progress').children.map(item => item.textContent)
   assert.equal(lines.length, 3, 'каждое действие даёт строку прогресса')
   assert.match(lines[0], /Mattermost: установка прошла, инструментов: 2/)
   assert.match(lines[1], /Mattermost: подключение не удалось\. .*отмен/i)
-  assert.match(lines[2], /MAX: проверка прошла, инструментов: 1/)
+  assert.match(lines[2], /проверка прошла/)
   assert.ok(statuses.length >= 3, 'статус перечитывается после действия')
   await settle()
   assert.equal(panel.byId('mcp-status-mm').textContent, 'готов')
@@ -2999,8 +3051,8 @@ test('MCP: повторная инициализация панели не уд�
   const calls = []
   const panel = mcpPanel({}, connectorHub(calls))
   panel.ctx.initMcpSettings(panel.sec)
-  await panel.byId('mcp-install-max').onclick()
-  assert.deepEqual(calls, [['install', 'max']], 'обработчик один')
+  await panel.byId('mcp-install-mm').onclick()
+  assert.deepEqual(calls, [['install', 'mm']], 'обработчик один')
 })
 
 // ---------- MAX-SESSION-1: разлогин MAX — это не «нет сообщений» ----------
@@ -6506,4 +6558,207 @@ test('MAX-RENAME: опрос поднимает переименованный �
   assert.equal(state.lastMsgAt.sasha, clockAt(13, 18), 'время из строки «Саша»')
   assert.equal(state.lastMsgPreview.sasha, 'Илья М: привет')
   assert.deepEqual(state.cfg.pinned.map(p => p.id), ['sasha', 'older'], 'чат поднялся выше старого')
+})
+
+/* ---------- Telegram: выгрузка истории (префлайт и даты) ---------- */
+
+// now = 2026-12-01 12:00 +05:00 — в Новосибирске 14:00 того же дня.
+const TG_NOW = Date.UTC(2026, 11, 1, 7, 0, 0)
+const tgPlain = value => JSON.parse(JSON.stringify(value))
+
+test('TG-дата: русские разделители, точки, сегодня/вчера и год без числа', () => {
+  const ctx = sandbox(['__chatHubTgStamp'])
+  const stamp = (date, time, now = TG_NOW) => ctx.__chatHubTgStamp(date, time, now)
+  assert.deepEqual(tgPlain(stamp('12 ноября 2026', '18:28')), { timestamp: '2026-11-12T18:28:00+07:00', dayOnly: false })
+  assert.deepEqual(tgPlain(stamp('12 ноября', '18:28')), { timestamp: '2026-11-12T18:28:00+07:00', dayOnly: false })
+  assert.deepEqual(tgPlain(stamp('12 ноября 2026 г.', '')), { timestamp: '2026-11-12T00:00:00+07:00', dayOnly: true })
+  assert.deepEqual(tgPlain(stamp('12.11.2026', '07:05')), { timestamp: '2026-11-12T07:05:00+07:00', dayOnly: false })
+  assert.deepEqual(tgPlain(stamp('12.11.26', '07:05')), { timestamp: '2026-11-12T07:05:00+07:00', dayOnly: false })
+  assert.deepEqual(tgPlain(stamp('12.11', '')), { timestamp: '2026-11-12T00:00:00+07:00', dayOnly: true })
+  assert.deepEqual(tgPlain(stamp('Сегодня', '08:05')), { timestamp: '2026-12-01T08:05:00+07:00', dayOnly: false })
+  assert.deepEqual(tgPlain(stamp('Вчера', '23:59')), { timestamp: '2026-11-30T23:59:00+07:00', dayOnly: false })
+  assert.deepEqual(tgPlain(stamp('Позавчера', '')), { timestamp: '2026-11-29T00:00:00+07:00', dayOnly: true })
+  // 31 декабря без года в январе — прошлый год, а не будущий.
+  assert.deepEqual(tgPlain(stamp('31 декабря', '10:00', Date.UTC(2027, 0, 5, 7, 0, 0))),
+    { timestamp: '2026-12-31T10:00:00+07:00', dayOnly: false })
+  assert.equal(stamp('мусор', '10:00'), null)
+  assert.equal(stamp('', '10:00'), null)
+})
+
+test('TG-эпоха: секунды и миллисекунды дают одно время Новосибирска', () => {
+  const ctx = sandbox(['__chatHubTgEpochStamp'])
+  const expected = '2026-11-12T18:26:40+07:00'
+  assert.equal(ctx.__chatHubTgEpochStamp(1794482800), expected)
+  assert.equal(ctx.__chatHubTgEpochStamp(1794482800000), expected)
+  assert.equal(ctx.__chatHubTgEpochStamp(0), null)
+  assert.equal(ctx.__chatHubTgEpochStamp('abc'), null)
+})
+
+function tgCollectorView(kind, spec) {
+  const view = {
+    kind,
+    calls: [],
+    input: [],
+    loaded: [],
+    isConnected: true,
+    __chatHubDomReady: true,
+    focus() {},
+    addEventListener() {},
+    sendInputEvent(event) { view.input.push(event); return Promise.resolve() },
+    loadURL(url) { view.loaded.push(url); return Promise.resolve() },
+    reload() { view.loaded.push('reload'); return Promise.resolve() },
+    executeJavaScript(code) {
+      const text = String(code)
+      const step = text.includes('__chatHubTgProbeView') ? 'probe'
+        : text.includes('__chatHubTgClickRow') ? 'click'
+        : text.includes('__chatHubTgVerifyOpen') ? 'verify'
+        : text.includes('__chatHubTgReadWindow') ? 'read'
+        : text.includes('__chatHubTgIdentity') ? 'identity'
+        : 'unknown'
+      view.calls.push(step)
+      const value = spec[step]
+      if (value === undefined) return Promise.resolve(null)
+      if (Array.isArray(value)) {
+        const next = value.length > 1 ? value.shift() : value[0]
+        return Promise.resolve(next === undefined ? null : JSON.stringify(next))
+      }
+      return Promise.resolve(JSON.stringify(value))
+    }
+  }
+  return view
+}
+
+function tgCollector(spec) {
+  const empty = { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 } }
+  const pin = tgCollectorView('pin', spec.pin || empty)
+  const service = tgCollectorView('service', spec.service || empty)
+  const state = {
+    cfg: { pinned: [{ id: 'pin1', serviceId: 'tg' }] },
+    activePinId: 'pin1',
+    pinViews: { pin1: pin },
+    svcViews: { tg: service }
+  }
+  const ctx = sandbox([
+    '__chatHubCollectTelegramHistory', '__chatHubTgProbeView', '__chatHubTgClickRow',
+    '__chatHubTgClickAllChats', '__chatHubTgVerifyOpen', '__chatHubTgReadWindow', '__chatHubTgIdentity',
+    '__chatHubTgEpochStamp', '__chatHubTgStamp', '__chatHubTgFeedMetrics', '__chatHubTgScrollFeedTo', '__chatHubMaxLinks'
+  ], {
+    state, setTimeout, clearTimeout,
+    document: { querySelector: () => ({ dataset: { tab: 'settings' } }) },
+    activateTab: id => { state.tabs.push(id) },
+    ensurePinView: pin => state.pinViews[pin.id]
+  })
+  state.tabs = []
+  return { ctx, pin, service, tabs: state.tabs }
+}
+
+test('TG-выгрузка: пустой скелет — один код TG_VIEW_NOT_READY без обхода чатов', async () => {
+  const { ctx, pin, service } = tgCollector({})
+  const result = JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [
+      { pinId: 'a', url: 'https://web.telegram.org/k/#-1001', title: 'Первый' },
+      { pinId: 'b', url: 'https://web.telegram.org/k/#@user', title: 'Второй' }
+    ],
+    timeoutMs: 500
+  })))
+  assert.deepEqual(result.chats.map(chat => chat.code), ['TG_VIEW_NOT_READY', 'TG_VIEW_NOT_READY'])
+  assert.match(result.notes[0], /TG_VIEW_NOT_READY/)
+  assert.match(result.notes[0], /rows=0/)
+  assert.equal(pin.calls.includes('click'), false)
+  assert.equal(service.calls.includes('click'), false)
+})
+
+test('TG-выгрузка: живая служебная вкладка важнее пустой пин-вьюхи', async () => {
+  const read = {
+    ok: true, serviceCount: 1, dateSamples: ['12 ноября 2026'],
+    messages: [
+      { mid: 'm1', text: 'раз', out: false, author: 'Иван', time: '18:28', date: '12 ноября 2026', ts: 1794482800 },
+      { mid: 'm2', text: 'два', out: true, author: '', time: '', date: '12 ноября 2026', ts: 0 },
+      { mid: 'm3', text: 'три', out: false, author: 'Пётр', time: '09:15', date: '', ts: 0 }
+    ]
+  }
+  const { ctx, pin, service, tabs } = tgCollector({
+    service: {
+      probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 },
+      identity: { hash: '', title: '' },
+      click: { ok: true, href: '#-1001', title: 'Первый' },
+      verify: { ok: true, peerId: '-1001', title: 'Первый', hash: '@first' }
+    },
+    pin: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, read }
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [{ pinId: 'pin1', url: 'https://web.telegram.org/k/#-1001', title: 'Первый' }],
+    timeoutMs: 500
+  })))
+  assert.equal(pin.calls.includes('read'), true)
+  assert.deepEqual(tabs, [], 'вкладку пользователя не переключаем')
+  assert.equal(service.loaded.length, 0, 'страницу не перезагружаем')
+  const chat = result.chats[0]
+  assert.equal(chat.status, 'ok')
+  assert.equal(chat.messages.length, 3)
+  assert.equal(chat.messages[0].timestamp, '2026-11-12T18:26:40+07:00')
+  assert.equal(chat.messages[0].dayOnly, false)
+  assert.equal(chat.messages[1].timestamp, '2026-11-12T00:00:00+07:00')
+  assert.equal(chat.messages[1].dayOnly, true)
+  assert.equal(chat.messages[2].timestamp, null, 'нет даты — не выдумываем')
+  assert.equal(chat.messages[2].dayOnly, false)
+  assert.match(result.notes.join('\n'), /рабочий webview — service, строк 20/)
+  assert.match(result.notes.join('\n'), /TG диагностика: service=1, ts=1\/3/)
+})
+
+test('TG-выгрузка: пустое окно за период — skipped no_messages, а не ошибка', async () => {
+  const { ctx, pin } = tgCollector({
+    service: {
+      probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 },
+      identity: { hash: '', title: '' }
+    },
+    pin: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, read: { ok: false, code: 'NO_MESSAGES' } }
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [{ pinId: 'pin1', url: 'https://web.telegram.org/k/#-1001', title: 'Пустой' }],
+    timeoutMs: 500
+  })))
+  assert.equal(result.chats[0].status, 'skipped')
+  assert.equal(result.chats[0].code, 'no_messages')
+  assert.equal(pin.calls.includes('read'), true)
+})
+
+
+test('MCP отчёт: проверка по сервисам считает ок, ошибки, пропуски и сообщения', () => {
+  const state = { cfg: { pinned: [
+    { id: 't1', serviceId: 'tg' }, { id: 't2', serviceId: 'tg' }, { id: 'm1', serviceId: 'mm' }
+  ] } }
+  const ctx = sandbox(['mcpReportLines', 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText', 'mcpBaseName', 'mcpErrorExplanation'], { state })
+  const lines = ctx.mcpReportLines({
+    ok: true,
+    files: [{ project: 'p', path: 'C:/out/p_1.md', count: 2 }],
+    chats: [
+      { pinId: 't1', service: 'tg', status: 'ok', code: null, coverage: 'full', count: 2 },
+      { pinId: 't2', service: 'tg', status: 'error', code: 'CHAT_NOT_FOUND', count: 0 },
+      { pinId: 'm1', service: 'mm', status: 'skipped', code: 'no_messages', count: 0 }
+    ],
+    truncated: false, errors: []
+  })
+  const text = lines.join('\n')
+  assert.match(text, /Проверка по сервисам:/)
+  assert.match(text, /Telegram: чатов 2 из 2 избранных — ок 1, ошибок 1, пропущено 0, сообщений 2/)
+  assert.match(text, /Mattermost: чатов 1 из 1 избранных — ок 0, ошибок 0, пропущено 1, сообщений 0/)
+})
+
+
+
+
+test('TG-выгрузка: пина нет в избранном — TG_PIN_MISSING без падения сборщика', async () => {
+  const { ctx } = tgCollector({
+    service: {
+      probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 },
+      identity: { hash: '', title: '' }
+    }
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [{ pinId: 'unknown-pin', url: 'https://web.telegram.org/k/#-1001', title: 'Нет пина' }],
+    timeoutMs: 500
+  })))
+  assert.equal(result.chats[0].code, 'TG_PIN_MISSING')
+  assert.equal(result.chats[0].status, 'error')
 })

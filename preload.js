@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('hub', {
   getServiceMemoryMetrics: () => ipcRenderer.invoke('service-memory:metrics'),
   // MCP-экспорт: пути и список чатов не передаются — main собирает manifest сам
   mcpChooseDir: () => ipcRenderer.invoke('mcp:choose-dir'),
+  mcpOpenDir: () => ipcRenderer.invoke('mcp:open-dir'),
   mcpConnectorStatus: (service) => ipcRenderer.invoke('mcp:connector-status', service),
   mcpConnectorInstall: (service) => ipcRenderer.invoke('mcp:connector-install', service),
   mcpConnectorConnect: (service) => ipcRenderer.invoke('mcp:connector-connect', service),
