@@ -773,6 +773,21 @@ function applyBadgeVisibility() {
   document.body.classList.toggle('fav-badge-always', state.cfg.favBadgeAlways === true)
 }
 
+// @упоминания в строках избранного (настройка favoritesMentionBadge):
+// перерисовывает бейджи уже отрисованных строк из последнего достоверного
+// замера {c,m}, чтобы галочка применялась сразу, без перезапуска.
+function applyFavoriteMentionBadges() {
+  for (const p of state.cfg.pinned || []) {
+    const row = document.querySelector('.chat-row[data-pin="' + p.id + '"]')
+    if (!row) continue
+    const totals = (state.unreadTotals || {})[p.id] || { c: 0, m: 0 }
+    const count = totals.c || 0
+    const mentions = totals.m || 0
+    setRowBadge(row, { count, mentions,
+      unread: count > 0 || mentions > 0 || !!(state.unreadDots || {})[p.id] })
+  }
+}
+
 function applyFavouriteDensity() {
   const size = ['large', 'medium', 'small'].includes(state.cfg.favAvatarSize) ? state.cfg.favAvatarSize : 'large'
   const lines = state.cfg.favPreviewLines === 1 ? 1 : 2
@@ -1224,8 +1239,9 @@ function updateBadge2(svcId, total, mentions, partial = false) {
 }
 
 /* ---------- журнал сеансов (общий для всех мессенджеров) ----------
-   Разлогин по DOM умеет распознавать только MAX; у mm/tg/ydx детектора пока
-   нет, но журнал всё равно общий: каждый сервис фиксирует своё наблюдение.
+   Состояние сеанса каждый сервис определяет по-своему: MAX и TG — своими
+   детекторами с антидребезгом, mm/ydx — ответом экстрактора строк (страница
+   входа/живой список). Журнал общий: каждый сервис фиксирует своё наблюдение.
    Запись появляется только при СМЕНЕ состояния (или при первом наблюдении
    сервиса) — повторные опросы журнал не раздувают. Журнал сеансов и журнал
    фолбэков времени строки входят в cfg.activity и переживают перезапуск. */
@@ -1426,15 +1442,20 @@ function renderServiceSessionDiagnostics(root) {
 
 // Живая проверка всех сервисов для «Диагностики»: состояние читается из DOM
 // служебной вкладки, время последней проверки — отдельно от смены состояния.
+// Проба — не смена сессии: если DOM не дал однозначного ответа, журнал не
+// трогаем (иначе ручное обновление снова превращало бы «есть» в «неизвестно»,
+// когда селектор не совпал с обновлённой вёрсткой мессенджера).
 async function probeServiceSessionStates() {
   const withTimeout = (promise, ms) => Promise.race([
     promise,
     new Promise(resolve => setTimeout(() => resolve(null), ms))
   ])
   const probes = {
+    // Mattermost: живой список — сайдбар каналов/личных сообщений, страница
+    // входа — /login с полем пароля (или #loginId/.login-body).
     mm: () => ({
-      ok: !!document.querySelector('.SidebarChannelLinkLabel, .channel-header, #channelHeader'),
-      auth: !!document.querySelector('input[type="password"], input[name="password"]')
+      ok: !!document.querySelector('.SidebarChannelLinkLabel, .channel-header, #channelHeader, #SidebarContainer, .sidebar--left'),
+      auth: !!document.querySelector('input[type="password"], input[name="password"], #loginId, .login-body')
     }),
     tg: () => ({
       ok: document.querySelectorAll('a.row-clickable').length > 0,
@@ -1444,9 +1465,11 @@ async function probeServiceSessionStates() {
       ok: !!document.querySelector('button.main[aria-label^="Открыть профиль "], aside div.item, button.cell'),
       auth: !!document.querySelector('input[type="tel"]')
     }),
+    // Телемост: живой список строк чата или шапка чата; страница входа —
+    // поле телефона/пароля либо форма паспорта Яндекса (passp-field-*).
     ydx: () => ({
       ok: !!document.querySelector('.yamb-chat-list-item, .yamb-chat-bar, .yamb-header'),
-      auth: !!document.querySelector('input[type="tel"], input[type="password"]')
+      auth: !!document.querySelector('input[type="tel"], input[type="password"], #passp-field-login, #passp-field-passwd')
     })
   }
   for (const id of ['mm', 'max', 'tg', 'ydx']) {
@@ -1461,7 +1484,8 @@ async function probeServiceSessionStates() {
       } catch (e) { observation.state = 'unknown' }
     }
     const before = serviceSessionState(id)
-    noteServiceSession(id, observation)
+    const known = observation.state === 'ok' || observation.state === 'auth'
+    if (known || !serviceSessionEntries(id).length) noteServiceSession(id, observation)
     if (before === observation.state) {
       // Состояние не изменилось, но проверка была только что — фиксируем её время.
       const entries = serviceSessionEntries(id)
@@ -2091,6 +2115,7 @@ function makeChatRow(p) {
         <div class="chat-row-title"></div>
         <span class="chat-row-comment"></span>
         <span class="row-badge hidden"></span>
+        <span class="row-mentions hidden" data-mentions=""></span>
         <span class="row-time"></span>
         <span class="row-stale hidden" title="данные с последнего успешного опроса">?</span>
       </div>
@@ -4501,6 +4526,13 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     const SLOW_SWEEP_STEPS = 20
     const SLOW_SWEEP_STEP_MS = 150
     const SLOW_SWEEP_BUDGET_MS = 3300
+    // Состояние сеанса mm/ydx по ответу их экстрактора: страница входа —
+    // «auth», любой разобранный ответ со списком строк — живой сеанс «ok»,
+    // всё остальное — «unknown». Тоже внутри функции: тот же срез исполняется
+    // в тестовых харнессах.
+    const sessionObservation = result => !result || typeof result !== 'object'
+      ? 'unknown'
+      : result.auth === true ? 'auth' : Array.isArray(result.favs) ? 'ok' : 'unknown'
     const eventMode = !!(options && options.eventFastpath === true)
     // Гибридная каденция TG/MAX с неполным покрытием считается ДО favs:
     // deep-цикл читает ВСЕ избранные сервиса. Иначе slow-batch (1–3 id за
@@ -4547,6 +4579,11 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     // TG: экран входа/QR распознаётся тем же экстрактором, что читает строки, —
     // отдельного тяжёлого опроса для этого не нужно.
     let tgSessionObs = null
+    // mm/ydx: отдельного детектора сеанса (как у MAX/TG) в пакете нет —
+    // состояние отдаёт тот же экстрактор строк. Наблюдение берём только с
+    // сервисной вкладки: пин-вьюха одного чата для решения о разлогине не
+    // годится.
+    let svcSessionObs = null
     if (state.svcViews[svc.id]) candidates.push(state.svcViews[svc.id])
     if (wv && candidates.indexOf(wv) < 0) candidates.push(wv)
     for (const [pvId, pvView] of Object.entries(state.pinViews)) {
@@ -4638,11 +4675,18 @@ async function pollUnreadService(svc, job, optionalIds, options) {
               const parseChatTime = ${typeof parseChatTime === 'function' ? parseChatTime.toString() : 'null'};
               const __chatHubMaxSession = ${typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession.toString() : 'null'};
               const __chatHubTgAuthScreen = ${typeof __chatHubTgAuthScreen === 'function' ? __chatHubTgAuthScreen.toString() : 'null'};
+              const __chatHubMmAuthScreen = ${typeof __chatHubMmAuthScreen === 'function' ? __chatHubMmAuthScreen.toString() : 'null'};
+              const __chatHubYdxAuthScreen = ${typeof __chatHubYdxAuthScreen === 'function' ? __chatHubYdxAuthScreen.toString() : 'null'};
               return (${ext.toString()})(${JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, remoteTitle: (state.maxRemoteTitle || {})[f.id] || '', pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg && !blindService && !partialService, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !eventMode && !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && (optionalIds !== undefined || (state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))},${JSON.stringify(allowScroll)}${sweepOptions ? ',' + JSON.stringify(sweepOptions) : ''});
             })()`
           ) }))
           const r = JSON.parse(out)
           if (!r || !Array.isArray(r.favs)) throw new Error('Invalid unread response')
+          // mm/ydx: состояние сеанса читает сам экстрактор — страница входа
+          // отдаёт { favs: [], auth: true }, живой список — массив favs.
+          if (svc.id !== 'max' && svc.id !== 'tg' && cand === state.svcViews[svc.id]) {
+            svcSessionObs = sessionObservation(r)
+          }
           // MAX: состояние сессии читаем только с сервисной вкладки (полный
           // список). Пин-вьюха одного чата для решения о разлогине не годится.
           if (svc.id === 'max' && r.session && cand === state.svcViews[svc.id]) maxSessionObs = r.session
@@ -4684,12 +4728,14 @@ async function pollUnreadService(svc, job, optionalIds, options) {
       }
     }
     job.check()
-    // mm/ydx: своего детектора сеанса в этом пакете нет — в общий журнал
-    // пишем «неизвестно» при первом наблюдении сервиса (повторные опросы
-    // записей не добавляют), маркер в UI для них не рисуем. TG свой детектор
-    // имеет (ниже) и пишет разрешённое состояние сам.
+    // mm/ydx: в общий журнал пишем состояние, которое вернул экстрактор, —
+    // экран входа «auth», живой список «ok», нет разобранного ответа
+    // «unknown». Раньше здесь безусловно писалось «неизвестно» на КАЖДОМ
+    // опросе, и «Диагностика» мигала ok/unknown (ручная проба — ok, опрос —
+    // unknown). Повторы журнал не раздувают: noteServiceSession пишет только
+    // смену состояния. TG/MAX свои детекторы имеют (ниже) и пишут сами.
     if (svc.id !== 'max' && svc.id !== 'tg' && typeof noteServiceSession === 'function') {
-      noteServiceSession(svc.id, { state: 'unknown' })
+      noteServiceSession(svc.id, { state: svcSessionObs || sessionObservation(res) })
     }
     // MAX: состояние сессии проверяем ДО слияния строк. При разлогине список
     // пуст — это не «нет сообщений»: не трогаем счётчики, время и превью,
@@ -5452,12 +5498,34 @@ function shouldAutoRenameTitle(svcId, title, url) {
 function setRowBadge(row, r) {
   const b = row.querySelector('.row-badge')
   if (!b) return
-  const show = (r.mentions || 0) > 0
-    ? '@' + r.mentions
-    : ((r.count || 0) > 0 ? String(r.count) : (r.unread ? '•' : ''))
+  const mentions = Math.max(0, Math.floor(Number(r.mentions) || 0))
+  const count = Math.max(0, Math.floor(Number(r.count) || 0))
+  // Отдельные @-метки умеют только Mattermost (mention_count из API/экстрактора)
+  // и Telegram (красные бейджи диалогов). У MAX и Телемоста один общий счётчик:
+  // им отдельный бейдж не рисуем и упоминания не выдумываем — только число.
+  const pinId = row.dataset ? row.dataset.pin : ''
+  const pin = (state.cfg && Array.isArray(state.cfg.pinned))
+    ? state.cfg.pinned.find(p => p && p.id === pinId)
+    : null
+  const mentionService = !!pin && (pin.serviceId === 'mm' || pin.serviceId === 'tg')
+  const separateMentions = !!(state.cfg && state.cfg.favoritesMentionBadge === true)
+  // Настройка включена: красный бейдж — ВСЕГДА число непрочитанных, упоминания
+  // рисуются отдельным компактным бейджем. Выключена: прежнее поведение — @N
+  // на месте числа.
+  const show = (!separateMentions && mentions > 0)
+    ? '@' + mentions
+    : (count > 0 ? String(count) : (r.unread ? '•' : ''))
   b.classList.toggle('hidden', !show)
   b.textContent = show
-  b.classList.toggle('mention', (r.mentions || 0) > 0)
+  b.classList.toggle('mention', !separateMentions && mentions > 0)
+  const mBadge = row.querySelector('.row-mentions')
+  if (mBadge) {
+    const showMentions = separateMentions && mentionService && mentions > 0
+    mBadge.classList.toggle('hidden', !showMentions)
+    mBadge.textContent = showMentions ? '@' + mentions : ''
+    if (mBadge.dataset) mBadge.dataset.mentions = showMentions ? String(mentions) : ''
+    mBadge.title = showMentions ? 'Упоминания: ' + mentions : ''
+  }
 }
 
 // Аватарка чата в строке избранного: <img> из кэша экстрактора или
@@ -5708,10 +5776,34 @@ function columnCssForService(serviceId, ownCss) {
   return [own, ydxHideCssFor(serviceId)].filter(Boolean).join('\n')
 }
 
+// Mattermost: страница входа (/login) — это не «нет сообщений». Признак —
+// поле пароля (или форма логина) БЕЗ рабочего сайдбара. Сами настройки
+// аккаунта («Сменить пароль») живут поверх живого списка, поэтому живой
+// сайдбар сильнее любого поля пароля: одна пустота признаком разлогина не
+// является. Функция сериализуется в гостевой вызов рядом с экстрактором.
+function __chatHubMmAuthScreen() {
+  try {
+    const doc = typeof document !== 'undefined' ? document : null
+    if (!doc || typeof doc.querySelector !== 'function') return false
+    // Список каналов/личных сообщений рендерится только у авторизованного
+    // аккаунта — он сильнее любой оставшейся в DOM формы входа.
+    if (doc.querySelector('#SidebarContainer') || doc.querySelector('.SidebarChannelLinkLabel') ||
+        doc.querySelector('.sidebar--left') || doc.querySelector('a[href*="/messages/"]')) return false
+    if (doc.querySelector('input[type="password"]') || doc.querySelector('input[name="password"]') ||
+        doc.querySelector('#loginId') || doc.querySelector('.login-body') || doc.querySelector('.login-page')) return true
+    return false
+  } catch (e) { return false }
+}
+
 // Mattermost: непрочитанные избранных каналов + ВСЕ личные сообщения.
 // li.unread = есть непрочитанное; в ЛИЧНЫХ чатах span.badge = число непрочитанных
 // сообщений (идёт в count), в каналах = число упоминаний (идёт в mentions).
 async function __chatHubMmUnread(favs) {
+  // Разлогин: страница входа — не «нет сообщений». Проверяем ДО чтения строк:
+  // пустой сайдбар авторизованного аккаунта сюда не попадает.
+  if (typeof __chatHubMmAuthScreen === 'function' && __chatHubMmAuthScreen()) {
+    return JSON.stringify({ favs: [], auth: true, dmMentions: 0, dmUnread: false })
+  }
   const avatarBudget = { attempts: 0 }
   const out = []
   const avatarRows = []
@@ -9873,12 +9965,33 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
   })
 }
 
+// Яндекс Чат (Телемост): при разлогине вкладка уходит на страницу входа —
+// свою (поле телефона) или паспорта Яндекса (passp-field-*). Список чатов
+// рендерится только у авторизованного аккаунта, поэтому он сильнее любого
+// поля: живой список с телефонным полем — не разлогин.
+function __chatHubYdxAuthScreen() {
+  try {
+    const doc = typeof document !== 'undefined' ? document : null
+    if (!doc || typeof doc.querySelector !== 'function') return false
+    if (doc.querySelector('.yamb-chat-list-item') || doc.querySelector('.yamb-chat-bar')) return false
+    if (doc.querySelector('input[type="tel"]') || doc.querySelector('input[type="password"]')) return true
+    if (doc.querySelector('#passp-field-login') || doc.querySelector('#passp-field-passwd') ||
+        doc.querySelector('.passp-auth')) return true
+    return false
+  } catch (e) { return false }
+}
+
 // Яндекс Чат (Телемост): строки списка .yamb-chat-list-item, имя —
 // .yamb-chat-list-item__name, время последнего сообщения — .ui-entity-block-date.
 // Непрочитанные: контейнер .yamb-chat-list-item__badges — при непрочитанных
 // туда рендерится бейдж с числом (aria-labelledby строки ссылается на
 // элемент «<id>_unread», в DOM он появляется только с бейджем).
 async function __chatHubYdxUnread(favs, allowScroll) {
+  // Разлогин: страница входа — не «нет сообщений». Проверяем ДО работы со
+  // списком (скролл/React-идентификаторы на странице входа бессмысленны).
+  if (typeof __chatHubYdxAuthScreen === 'function' && __chatHubYdxAuthScreen()) {
+    return JSON.stringify({ favs: [], auth: true, svcTotals: null, observedTotals: null, coverage: { complete: false } })
+  }
   const avatarBudget = { attempts: 0 }
   // Verified Telemost row contract: the row's React owner passes chatId to
   // the list-item component and its select handler. DOM aria IDs are hashes,
@@ -12147,6 +12260,11 @@ function buildSettings(sec) {
         <label>Число активных чатов: <input type="number" id="priority-polling-count" min="1" max="500" step="1"></label>
         <p class="hint">Самые активные чаты из всех мессенджеров проверяются каждые 5 секунд; остальные — по очереди примерно за 5 минут. Если настройка выключена, проверяются все чаты.</p>
       </fieldset>
+      <fieldset class="setting-group" data-setting-group="favorites-mentions">
+        <legend>@упоминания в избранном</legend>
+        <label><input type="checkbox" id="favorites-mention-badge"> Показывать @упоминания отдельно в избранном</label>
+        <p class="hint">Рядом с красным счётчиком появится отдельный бейдж @N. Работает только для Mattermost и Telegram — у MAX и Телемоста отдельных меток упоминаний нет, там показывается только число непрочитанных.</p>
+      </fieldset>
       <div id="pin-rows"></div>
 
       <div id="mcp-rows"></div>
@@ -12220,6 +12338,17 @@ function buildSettings(sec) {
         return
       }
       state.cfg.priorityPollingCount = value
+      saveConfig(state.cfg).catch(() => {})
+    }
+  }
+  // «Показывать @упоминания отдельно в избранном»: отдельный бейдж @N рядом
+  // с красным счётчиком; применяется сразу, без перезапуска.
+  const favMentionCb = sec.querySelector('#favorites-mention-badge')
+  if (favMentionCb) {
+    favMentionCb.checked = state.cfg.favoritesMentionBadge === true
+    favMentionCb.onchange = () => {
+      state.cfg.favoritesMentionBadge = favMentionCb.checked
+      applyFavoriteMentionBadges()
       saveConfig(state.cfg).catch(() => {})
     }
   }
