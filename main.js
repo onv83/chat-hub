@@ -92,6 +92,9 @@ const DEFAULT_CONFIG = {
   favCommentVisible: true,
   favCommentStyle: 'muted',
   favCommentPlacement: 'right',
+  // Отдельный бейдж @упоминаний рядом с красным счётчиком в строках избранного.
+  // По умолчанию выключен: прежнее поведение — @N вместо числа непрочитанных.
+  favoritesMentionBadge: false,
   services: [
     { id: 'mm',  name: 'Mattermost',             url: 'https://mattermost.example.com',    partition: 'persist:mm' },
     { id: 'tg',  name: 'Telegram',               url: 'https://web.telegram.org/k/', partition: 'persist:tg', proxy: 'http://127.0.0.1:18888' },
@@ -174,6 +177,7 @@ function validateConfig(value) {
   if ('favCommentVisible' in value && typeof value.favCommentVisible !== 'boolean') invalid()
   if ('favCommentStyle' in value && !['muted', 'title'].includes(value.favCommentStyle)) invalid()
   if ('favCommentPlacement' in value && !['inline', 'right'].includes(value.favCommentPlacement)) invalid()
+  if ('favoritesMentionBadge' in value && typeof value.favoritesMentionBadge !== 'boolean') invalid()
   if ('serviceMemorySaver' in value && typeof value.serviceMemorySaver !== 'boolean') invalid()
   if ('serviceBackgroundThrottling' in value && typeof value.serviceBackgroundThrottling !== 'boolean') invalid()
   if ('serviceIdleUnload' in value && typeof value.serviceIdleUnload !== 'boolean') invalid()

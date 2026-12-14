@@ -225,6 +225,14 @@ body.hide-chat-preview.fav-avatar-small .chat-row { padding-top: 4px; padding-bo
 }
 .row-badge.hidden { display: none; }
 .row-badge.mention { background: #ff453a; font-weight: 800; }
+/* @упоминания отдельным компактным бейджем рядом с красным счётчиком. */
+.row-mentions {
+  flex: 0 0 auto; background: #7c5cff; color: #fff;
+  border-radius: 10px; padding: 1px 6px; font-size: 10px; font-weight: 700;
+  line-height: 1.45; letter-spacing: .2px; user-select: none; white-space: nowrap;
+}
+.row-mentions.hidden { display: none; }
+.chat-row.selected .row-mentions { background: rgba(255, 255, 255, .24); }
 .svc-badge {
   flex: 0 0 22px; height: 22px; border-radius: 6px; color: #fff;
   display: flex; align-items: center; justify-content: center;
