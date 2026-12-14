@@ -1144,7 +1144,7 @@ function buildSection(id, deferSrc) {
   wv.className = 'svc-webview'
   sec.appendChild(wv)
   state.svcViews[svc.id] = wv
-  // событийный наблюдатель списка (TG/MAX): переарминг на загрузку/навигацию,
+  // событийный наблюдатель списка (TG/MAX/YDX): переарминг на загрузку/навигацию,
   // снятие при уничтожении вьюхи
   if (typeof eventFastpathAttach === 'function') eventFastpathAttach(svc.id, wv)
   // Телемост: левый глобальный рельс Яндекса скрываем тем же inline-механизмом,
@@ -3283,7 +3283,7 @@ function recoverPriorityGuest(serviceId, now) {
 
 /* EVENT_FASTPATH_SHELL_BEGIN */
 /* ---------- событийное чтение списков (event fastpath) ----------
-   На сервисных вкладках TG/MAX стоит MutationObserver: он смотрит ТОЛЬКО
+   На сервисных вкладках TG/MAX/YDX стоит MutationObserver: он смотрит ТОЛЬКО
    строки избранных чатов и будит шелл, когда у строки меняется видимый
    отпечаток (бейдж/время/превью/название). Шелл запускает обычный экстрактор
    только по изменившимся пинам, без прокрутки, одним executeJavaScript.
@@ -3293,7 +3293,7 @@ function recoverPriorityGuest(serviceId, now) {
    считает существующий путь (pollUnreadService → refreshUnreadPresentation).
    Строка вне DOM (виртуализация) наблюдателю не видна — её добирает страховка. */
 
-const EVENT_FASTPATH_SERVICES = ['tg', 'max']
+const EVENT_FASTPATH_SERVICES = ['tg', 'max', 'ydx']
 const UNREAD_POLL_BASE_MS = 5000
 const EVENT_FASTPATH_DEFAULTS = Object.freeze({ debounceMs: 250, safetyPollSeconds: 30, idleMs: 30000, retryMs: 3000 })
 
@@ -3315,6 +3315,27 @@ const EVENT_FASTPATH_TARGETS = Object.freeze({
     rowProbe: 'div.item',
     titleSelectors: ['span.name', 'h3.title'],
     signature: [['span.name'], ['h3.title'], ['.indicator'], ['.meta'], ['span.time'], ['span.text.svelte-q2jdqb', 'span.text']]
+  },
+  // Яндекс (Телемост): проверено на Telemost 3.11.3. Контейнер — скроллер
+  // виртуального списка (родитель .yamb-sidebar__chat-list). В строке два
+  // .ui-entity-block-horizontal-layout: первый — имя и время, второй — превью
+  // и пустая ячейка. Счётчик непрочитанных в DOM не текст (иконка «уведомления
+  // выключены»), его читает экстрактор из React-пропсов; для отпечатка строки
+  // достаточно текста контейнера бейджей.
+  ydx: {
+    containers: ['.ui-scroller.ui-virtual-list__scroller', '.yamb-sidebar__chat-list', '.ui-virtual-list__scroller'],
+    rows: ['.yamb-chat-list-item'],
+    rowProbe: '.yamb-chat-list-item',
+    titleSelectors: [
+      '.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:first-child > div:first-child',
+      '.ui-text'
+    ],
+    signature: [
+      ['.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:first-child > div:first-child', '.ui-text'],
+      ['.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:first-child > div:nth-child(2)'],
+      ['.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:nth-child(2) > div:first-child'],
+      ['.yamb-chat-list-item__badges']
+    ]
   }
 })
 
@@ -3417,9 +3438,10 @@ function eventFastpathWatch(serviceId) {
   // webk не встречается — единственный ключ для него это название строки.
   // Название попадает в watch.titles только если оно уникально среди ВСЕХ
   // TG-пинов (дубли не выбирают ни один пин), иначе мутация строки могла бы
-  // разбудить чужой избранный чат.
+  // разбудить чужой избранный чат. YDX (Телемост) — как TG: неизменного id
+  // строки нет, ключ только название, дубли названий не наблюдаются.
   const titleCounts = new Map()
-  if (serviceId === 'tg') {
+  if (serviceId === 'tg' || serviceId === 'ydx') {
     for (const pin of pins) {
       const normalized = eventFastpathTitleKey(pin.title)
       if (!normalized) continue
@@ -3441,15 +3463,32 @@ function eventFastpathWatch(serviceId) {
     } else if (serviceId === 'max') {
       add(watch.titles, key.title)
       add(watch.titles, String((state.maxRemoteTitle || {})[pin.id] || '').trim())
+    } else if (serviceId === 'ydx') {
+      // Телемост: только уникальные названия пинов. Пин с дублем названия
+      // наблюдателем не выбирается — его добирает обычный скан.
+      const normalized = eventFastpathTitleKey(key.title)
+      if (normalized && titleCounts.get(normalized) === 1) add(watch.titles, key.title)
     }
   }
   return watch
 }
 
 // Знаменатель покрытия: сколько избранных сервиса наблюдатель в принципе может
-// отслеживать — у пина есть хоть один watch-ключ (TG: pid или href, MAX: title).
-// watchedRows из гостя — только те watched-строки, что реально в DOM.
+// отслеживать — у пина есть хоть один watch-ключ (TG: pid или href, MAX: title,
+// YDX: уникальное название). watchedRows из гостя — только те watched-строки,
+// что реально в DOM.
 function eventFastpathExpectedPins(serviceId) {
+  // YDX: пин с неуникальным названием наблюдателем не выбирается — он не
+  // входит в знаменатель, иначе покрытие навсегда осталось бы «частичным».
+  let ydxTitleCounts = null
+  if (serviceId === 'ydx') {
+    ydxTitleCounts = new Map()
+    for (const pin of (state.cfg.pinned || [])) {
+      if (pin.serviceId !== serviceId) continue
+      const normalized = eventFastpathTitleKey(pin.title)
+      if (normalized) ydxTitleCounts.set(normalized, (ydxTitleCounts.get(normalized) || 0) + 1)
+    }
+  }
   let count = 0
   for (const pin of (state.cfg.pinned || [])) {
     if (pin.serviceId !== serviceId) continue
@@ -3459,6 +3498,9 @@ function eventFastpathExpectedPins(serviceId) {
       if (key.pid || key.href || cached) count += 1
     } else if (serviceId === 'max') {
       if (key.title || String((state.maxRemoteTitle || {})[pin.id] || '').trim()) count += 1
+    } else if (serviceId === 'ydx') {
+      const normalized = eventFastpathTitleKey(key.title)
+      if (normalized && ydxTitleCounts.get(normalized) === 1) count += 1
     }
   }
   return count
@@ -3485,6 +3527,7 @@ function eventFastpathPartialService(serviceId) {
 // но только когда и название пина, и строка в пачке однозначны (как MAX).
 // MAX: название, только если оно однозначно и у пина, и в пачке строк —
 // иначе прежний коллектор сам решает неоднозначность своими правилами.
+// YDX: название — единственный ключ, правило однозначности то же, что у MAX.
 function eventFastpathPinsFor(serviceId, rows) {
   const pins = (state.cfg.pinned || []).filter(pin => pin.serviceId === serviceId)
   if (!pins.length) return []
@@ -3516,6 +3559,32 @@ function eventFastpathPinsFor(serviceId, rows) {
       // ложное пробуждение допустимо, выбор чужого пина — нет.
       if ((pinTitleCounts.get(normalized) || 0) !== 1) continue
       if ((titleCounts.get(normalized) || 0) !== 1) continue
+      out.push(pin.id)
+    }
+    return out
+  }
+  if (serviceId === 'ydx') {
+    const counts = new Map()
+    for (const row of (rows || [])) {
+      const title = String((row && row.title) || '').trim()
+      if (!title) continue
+      counts.set(title, (counts.get(title) || 0) + 1)
+    }
+    if (!counts.size) return []
+    const pinCounts = new Map()
+    for (const pin of pins) {
+      const title = String(pin.title || '').trim()
+      if (!title) continue
+      pinCounts.set(title, (pinCounts.get(title) || 0) + 1)
+    }
+    const out = []
+    for (const pin of pins) {
+      const title = String(pin.title || '').trim()
+      if (!title) continue
+      // Дубль названия среди пинов или в пачке строк — пин не выбран:
+      // ложное пробуждение допустимо, выбор чужого пина — нет.
+      if ((pinCounts.get(title) || 0) !== 1) continue
+      if ((counts.get(title) || 0) !== 1) continue
       out.push(pin.id)
     }
     return out
