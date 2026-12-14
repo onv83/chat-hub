@@ -45,7 +45,7 @@ const NAME_SELECTORS = {
   mm: ['#channelHeaderTitle', '[data-testid="channelHeaderTitle"]', '.channel-header__title'],
   tg: ['.top .user-title .peer-title', '.top .peer-title', '.topbar .peer-title', '.chat-info .peer-title'],
   max: ['.app main h1', '.app main .title', '.app main h2'],
-  ydx: []
+  ydx: ['.yamb-chat .ui-entity-block__details .ui-text', '.yamb-chat .ui-cell.ui-cell_flex .ui-text', '.yamb-chat .ui-entity-block__details']
 }
 
 // Экстракторы непрочитанных и сборщики папок запускаются ВНУТРИ страниц
@@ -1900,12 +1900,19 @@ async function pinCurrentChat(svc) {
     if (chatRe && !chatRe.test(url)) { toast('Сначала откройте конкретный чат, а не список'); return }
   }
   const title = (await getChatNameFor(svc.id, wv, url)) || 'Чат'
-  const key = pinKeyOf(svc.id, url, title)
+  // Никаких служебных заглушек в названии пина: «Чат», «Диалог», «Telemost» —
+  // это не имя человека/канала, и по нему ломается и вид строки, и ключ пина.
+  const genericTitle = /^(чат|chat|диалог|conversation|яндекс телемост|telemost|mattermost|telegram web|веб-версия max)$/i.test(String(title).trim())
+  let finalTitle = title
+  if (genericTitle) {
+    try { const alt = await getChatName(svc.id, wv); if (alt && !/^(чат|chat|диалог|conversation|яндекс телемост|telemost|mattermost|telegram web|веб-версия max)$/i.test(String(alt).trim())) finalTitle = alt } catch (e) {}
+  }
+  const key = pinKeyOf(svc.id, url, finalTitle)
   if (state.cfg.pinned.some(p => (p.key || (p.serviceId + '|' + p.url)) === key)) { toast('Этот чат уже в избранном'); return }
   const pin = {
     id: 'p' + Date.now() + Math.random().toString(36).slice(2, 6),
     serviceId: svc.id,
-    title,
+    title: finalTitle,
     url,
     key
   }
@@ -1922,7 +1929,7 @@ async function pinCurrentChat(svc) {
   renderChatList()
   refreshUnreadPresentation()
   updateSvcBar(svc.id)
-  toast('В избранном: ' + title)
+  toast('В избранном: ' + finalTitle)
 }
 
 async function getChatName(svcId, wv) {
@@ -5351,7 +5358,11 @@ async function mmLastPosts(pinId, onStart) {
                       Number.isSafeInteger(unread.msg_count) && unread.msg_count >= 0 &&
                       Number.isSafeInteger(unread.mention_count) && unread.mention_count >= 0) {
                     unreadCount = unread.msg_count;
-                    mentions = unread.mention_count;
+                    // В личных (D) и групповых (G) чатах Mattermost считает любое
+                    // сообщение «упоминанием»: mention_count равен числу непрочитанных.
+                    // Это не @-упоминание — отдельный бейдж для них не рисуем.
+                    const directLike = ch.type === 'D' || ch.type === 'G';
+                    mentions = directLike ? 0 : unread.mention_count;
                     // Total fields include replies. Root fields are separate subsets,
                     // not extra unread messages; this API has no CRT query parameter.
                     if (Number.isSafeInteger(unread.msg_count_root) && unread.msg_count_root >= 0) rootCount = unread.msg_count_root;
