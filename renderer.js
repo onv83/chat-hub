@@ -5511,14 +5511,14 @@ function setRowBadge(row, r) {
   if (!b) return
   const mentions = Math.max(0, Math.floor(Number(r.mentions) || 0))
   const count = Math.max(0, Math.floor(Number(r.count) || 0))
-  // Отдельные @-метки умеют только Mattermost (mention_count из API/экстрактора)
-  // и Telegram (красные бейджи диалогов). У MAX и Телемоста один общий счётчик:
-  // им отдельный бейдж не рисуем и упоминания не выдумываем — только число.
+  // Отдельные @-метки умеют Mattermost (mention_count), Telegram (красные бейджи
+  // диалогов) и Телемост (флаг hasUnreadMentions в React-пропсах строки).
+  // У MAX отдельного счётчика упоминаний нет: только число непрочитанных.
   const pinId = row.dataset ? row.dataset.pin : ''
   const pin = (state.cfg && Array.isArray(state.cfg.pinned))
     ? state.cfg.pinned.find(p => p && p.id === pinId)
     : null
-  const mentionService = !!pin && (pin.serviceId === 'mm' || pin.serviceId === 'tg')
+  const mentionService = !!pin && (pin.serviceId === 'mm' || pin.serviceId === 'tg' || pin.serviceId === 'ydx')
   const separateMentions = !!(state.cfg && state.cfg.favoritesMentionBadge === true)
   // Настройка включена: красный бейдж — ВСЕГДА число непрочитанных, упоминания
   // рисуются отдельным компактным бейджем. Выключена: прежнее поведение — @N
@@ -10078,13 +10078,31 @@ async function __chatHubYdxUnread(favs, allowScroll) {
       return style?.display !== 'none' && style?.visibility !== 'hidden'
     } catch { return true }
   }
+  // Телемост держит счётчик непрочитанных не в DOM (в DOM только иконка
+  // «уведомления выключены»), а в пропсах React-компонента строки: badge и
+  // hasUnreadMentions. Читаем их с ОРИГИНАЛЬНОЙ строки — cloneNode их теряет.
+  const reactUnread = (row, chatId) => {
+    try {
+      const key = Object.keys(row).find(k => k.startsWith('__reactFiber$'))
+      if (!key) return null
+      let fiber = own(row, key)
+      for (let depth = 0; fiber && depth < 14; fiber = fiber.return, depth++) {
+        const p = fiber.memoizedProps
+        if (p && typeof p === 'object' && (p.chatId === chatId || !chatId) && ('badge' in p || 'hasUnreadMentions' in p)) {
+          const badge = Number(p.badge)
+          return { badge: Number.isFinite(badge) && badge >= 0 ? badge : 0, mentions: p.hasUnreadMentions === true, muted: p.muted === true }
+        }
+      }
+      return null
+    } catch { return null }
+  }
   const collect = () => {
     const occurrences = new Map()
     return Array.from(document.querySelectorAll('.yamb-chat-list-item')).filter(visible).map((r, i) => {
       const chatId = rowId(r), base = chatId || 'unknown:' + i
       const occurrence = occurrences.get(base) || 0
       occurrences.set(base, occurrence + 1)
-      return { key: base + ':' + occurrence, chatId, messageTime: rowTime(r, chatId), el: r.cloneNode(true) }
+      return { key: base + ':' + occurrence, chatId, messageTime: rowTime(r, chatId), react: reactUnread(r, chatId), el: r.cloneNode(true) }
     })
   }
   const badgeObservation = item => {
@@ -10104,7 +10122,9 @@ async function __chatHubYdxUnread(favs, allowScroll) {
   const observedById = new Map(), ambiguousObservedIds = new Set()
   for (const row of collect()) {
     if (!row.chatId) continue
-    const observation = badgeObservation(row.el)
+    const observation = row.react
+      ? { known: true, count: row.react.badge, unread: row.react.badge > 0 || row.react.mentions }
+      : badgeObservation(row.el)
     if (!observation.known) { ambiguousObservedIds.add(row.chatId); continue }
     const prior = observedById.get(row.chatId)
     if (!prior) observedById.set(row.chatId, { row, count: observation.count })
@@ -10126,25 +10146,36 @@ async function __chatHubYdxUnread(favs, allowScroll) {
       identity.kind === 'chats' ? r.chatId === identity.id :
         r.chatId.includes('_') && r.chatId.split('_').includes(identity.id)) : []
     const idx = candidates.length === 1 ? candidates[0].index : -1
-    const observation = idx >= 0 ? badgeObservation(items[idx]) : null
+    const react = idx >= 0 ? rows[idx].react : null
+    const observation = idx >= 0
+      ? (react ? { known: true, count: react.badge, unread: react.badge > 0 || react.mentions } : badgeObservation(items[idx]))
+      : null
+    let mentions = 0
     if (idx >= 0 && observation?.known) {
       rank = idx
       // Displayed date may be a draft timestamp; never promote it to activity.
       count = observation.count
       unread = observation.unread
+      if (react && react.mentions) mentions = react.badge > 0 ? react.badge : 1
       if (f.needAvatar) avatar = await __chatHubBoundedAvatar(items[idx], avatarBudget)
     }
     const prevEl2 = idx >= 0 ? (items[idx].querySelector('[id$="_text"]') || items[idx].querySelector('.yamb-chat-list-item__preview, .yamb-chat-list-item__last-message, .ui-entity-block-text')) : null
-    out.push({ id: f.id, found: idx >= 0 && observation?.known === true, unread: unread, count: count, mentions: 0, rank: rank, time: time, messageTime: idx >= 0 && rows[idx].messageTime ? { ...rows[idx].messageTime, canonicalUrl: f.url } : null, avatar: avatar, preview: prevEl2 ? String(prevEl2.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90) : '' })
+    out.push({ id: f.id, found: idx >= 0 && observation?.known === true, unread: unread, count: count, mentions: mentions, rank: rank, time: time, messageTime: idx >= 0 && rows[idx].messageTime ? { ...rows[idx].messageTime, canonicalUrl: f.url } : null, avatar: avatar, preview: prevEl2 ? String(prevEl2.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90) : '' })
   }
   // п.20: общая сумма непрочитанных по ВСЕМУ списку Телемоста — на вкладку.
-  // Маркеров упоминаний список не показывает — только общее число.
+  // Упоминания: строка отдаёт флаг hasUnreadMentions (числа отдельного нет).
   let svcTotal = 0
+  let svcMentions = 0
   for (const row of observedRows) {
+    if (row.react) {
+      svcTotal += row.react.badge
+      if (row.react.mentions) svcMentions += row.react.badge > 0 ? row.react.badge : 1
+      continue
+    }
     const observation = badgeObservation(row.el)
     if (observation.known) svcTotal += observation.count
   }
-  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: 0 }, coverage: { complete: false } })
+  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, coverage: { complete: false } })
 }
 
 /* ---------- настройка вида чата справа (CSS + зум) ---------- */
@@ -12185,7 +12216,7 @@ function buildSettings(sec) {
         <label><input type="checkbox" id="badge-visible"> Показывать счётчики непрочитанных на вкладках</label>
         <label class="setting-suboption"><input type="checkbox" id="fav-badge-always"> У ★ Сборной всегда показывать счётчик новых</label>
         <label class="setting-suboption"><input type="checkbox" id="favorites-mention-badge"> Показывать @упоминания отдельно в избранном</label>
-        <p class="hint">Рядом с красным счётчиком появится отдельный бейдж @N. Работает только для Mattermost и Telegram — у MAX и Телемоста отдельных меток упоминаний нет, там показывается только число непрочитанных.</p>
+        <p class="hint">Рядом с красным счётчиком появится отдельный бейдж @N. Работает для Mattermost, Telegram и Телемоста — у MAX отдельных меток упоминаний нет, там показывается только число непрочитанных.</p>
       </fieldset>
       <fieldset class="setting-group" data-setting-group="favorite-appearance">
         <legend>Отображение строк избранного</legend>
