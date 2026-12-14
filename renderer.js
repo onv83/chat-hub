@@ -12173,6 +12173,8 @@ function buildSettings(sec) {
         <legend>Индикаторы непрочитанного</legend>
         <label><input type="checkbox" id="badge-visible"> Показывать счётчики непрочитанных на вкладках</label>
         <label class="setting-suboption"><input type="checkbox" id="fav-badge-always"> У ★ Сборной всегда показывать счётчик новых</label>
+        <label class="setting-suboption"><input type="checkbox" id="favorites-mention-badge"> Показывать @упоминания отдельно в избранном</label>
+        <p class="hint">Рядом с красным счётчиком появится отдельный бейдж @N. Работает только для Mattermost и Telegram — у MAX и Телемоста отдельных меток упоминаний нет, там показывается только число непрочитанных.</p>
       </fieldset>
       <fieldset class="setting-group" data-setting-group="favorite-appearance">
         <legend>Отображение строк избранного</legend>
@@ -12259,11 +12261,6 @@ function buildSettings(sec) {
         <label><input type="checkbox" id="priority-polling-enabled"> Чаще опрашивать активные чаты</label>
         <label>Число активных чатов: <input type="number" id="priority-polling-count" min="1" max="500" step="1"></label>
         <p class="hint">Самые активные чаты из всех мессенджеров проверяются каждые 5 секунд; остальные — по очереди примерно за 5 минут. Если настройка выключена, проверяются все чаты.</p>
-      </fieldset>
-      <fieldset class="setting-group" data-setting-group="favorites-mentions">
-        <legend>@упоминания в избранном</legend>
-        <label><input type="checkbox" id="favorites-mention-badge"> Показывать @упоминания отдельно в избранном</label>
-        <p class="hint">Рядом с красным счётчиком появится отдельный бейдж @N. Работает только для Mattermost и Telegram — у MAX и Телемоста отдельных меток упоминаний нет, там показывается только число непрочитанных.</p>
       </fieldset>
       <div id="pin-rows"></div>
 
