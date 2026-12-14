@@ -284,20 +284,17 @@ body.hide-chat-preview.fav-avatar-small .chat-row { padding-top: 4px; padding-bo
 .empty h2 { color: var(--text); margin: 0 0 8px; }
 .hidden { display: none !important; }
 
-/* ---------- MAX: сеанс завершён ----------
+/* ---------- разлогин MAX/Telegram: «!» ----------
    Маркер на вкладке важнее настройки «скрыть счётчики»: это не число, а
-   предупреждение о том, что данные не обновляются. */
+   предупреждение о том, что данные не обновляются. Полос-панелей в шапке нет —
+   состояние видно по «!» на вкладке и в КАЖДОЙ строке сервиса в «Избранном». */
 .tab .badge.auth-required { background: #da373c; font-weight: 800; }
-body.hide-badges #tabbar .tab[data-tab="svc:max"] .badge.auth-required { display: inline-block !important; }
-.svc-session-bar {
-  flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
-  padding: 7px 12px; font-size: 13px; color: var(--text);
-  background: rgba(218, 55, 60, .16);
-  border-bottom: 1px solid rgba(218, 55, 60, .5);
+body.hide-badges #tabbar .tab[data-tab="svc:max"] .badge.auth-required,
+body.hide-badges #tabbar .tab[data-tab="svc:tg"] .badge.auth-required { display: inline-block !important; }
+.chat-row .row-stale {
+  flex: 0 0 auto; color: #e0a03a; font-size: 12px; font-weight: 800;
+  padding: 0 3px; border-radius: 4px; background: rgba(224, 160, 58, .18);
 }
-.svc-session-bar .svc-session-text { flex: 1 1 auto; }
-.svc-session-bar .btn { flex: 0 0 auto; }
-.chat-row .row-stale { flex: 0 0 auto; color: #e0a03a; font-size: 12px; font-weight: 700; padding: 0 2px; }
 .chat-row.stale .row-time { opacity: .55; }
 
 /* ---------- настройки ---------- */

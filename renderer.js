@@ -728,8 +728,9 @@ function buildTabs() {
     if ((state.unreadDots || {})[p.id]) total++
   }
   updateBadge2('combined', total, mentions)
-  // построенная заново панель вкладок должна сразу показать разлогин MAX
+  // построенная заново панель вкладок должна сразу показать разлогин MAX и TG
   if (typeof applyMaxSessionUi === 'function') applyMaxSessionUi()
+  if (typeof applyTgSessionUi === 'function') applyTgSessionUi()
   mk('settings', 'Настройки')
 }
 
@@ -1477,11 +1478,12 @@ async function probeServiceSessionStates() {
 /* ---------- MAX: разлогин — это не «нет сообщений» ----------
    MAX периодически завершает сессию сразу на всех устройствах. Пустой список
    при этом выглядит как «в чатах тихо», поэтому состояние сессии проверяем по
-   DOM и показываем явно: маркер «!» на вкладке, полосу в шапке, устаревшие
-   строки в «Избранном» — вместо выдуманного нуля. */
+   DOM и показываем явно: маркер «!» на вкладке и «!» в КАЖДОЙ строке сервиса в
+   «Избранном» — вместо выдуманного нуля. Полос-панелей в шапке нет. */
 const MAX_SESSION_AUTH_TEXT = 'MAX: сеанс завершён. Сообщения и счётчики не обновляются.'
 const MAX_SESSION_AUTH_LABEL = 'MAX: сеанс завершён — требуется вход'
-const MAX_SESSION_STALE_TITLE = 'данные с последнего успешного опроса'
+const MAX_SESSION_STALE_TITLE = 'сеанс завершён — требуется вход'
+const MAX_SESSION_STALE_DEFAULT_TITLE = 'данные с последнего успешного опроса'
 
 function maxSessionInfo() {
   if (!state.maxSession) state.maxSession = { state: 'unknown', streak: 0, since: 0, lastOkAt: 0, noticeSent: false }
@@ -1536,28 +1538,10 @@ function maxSessionDiagnosticText() {
   return 'MAX: состояние проверяется'
 }
 
-// Полоса-предупреждение: живёт в сервисной вкладке MAX и в шапке «Сборной».
-function maxSessionBar(pane, root) {
-  if (!pane || !root || typeof root.createElement !== 'function') return null
-  const bar = root.createElement('div')
-  bar.className = 'svc-session-bar'
-  bar.setAttribute('data-max-session-bar', '')
-  bar.setAttribute('role', 'status')
-  const text = root.createElement('span')
-  text.className = 'svc-session-text'
-  text.textContent = MAX_SESSION_AUTH_TEXT
-  const open = root.createElement('button')
-  open.className = 'btn svc-session-open'
-  open.textContent = 'Открыть MAX'
-  open.onclick = () => { try { activateTab('svc:max') } catch (e) {} }
-  bar.appendChild(text)
-  bar.appendChild(open)
-  if (typeof pane.insertBefore === 'function') pane.insertBefore(bar, pane.firstChild || null)
-  else pane.appendChild(bar)
-  return bar
-}
-
 // Строки MAX в «Избранном» при разлогине — устаревшие, а не «нет сообщений».
+// Помечается КАЖДАЯ строка сервиса: строку, отрисованную без маркера, помечаем
+// сами («!» перед временем, иначе в конце строки), чтобы знак был виден сразу у
+// всех чатов, а не только у тех, где маркер успел появиться при отрисовке.
 function applyMaxStaleRows(root) {
   const doc = root || (typeof document !== 'undefined' ? document : null)
   if (!doc || typeof doc.querySelectorAll !== 'function') return
@@ -1566,11 +1550,25 @@ function applyMaxStaleRows(root) {
   for (const row of doc.querySelectorAll('.chat-row')) {
     const pinId = row.dataset ? row.dataset.pin : ''
     const pin = pins.find(item => item.id === pinId)
-    const stale = !!(auth && pin && pin.serviceId === 'max')
-    const marker = typeof row.querySelector === 'function' ? row.querySelector('.row-stale') : null
+    // Чужие строки не трогаем вовсе: иначе проход TG снимал бы «!» MAX.
+    if (!pin || pin.serviceId !== 'max') continue
+    const stale = auth
+    let marker = typeof row.querySelector === 'function' ? row.querySelector('.row-stale') : null
+    if (!marker && stale && typeof doc.createElement === 'function') {
+      marker = doc.createElement('span')
+      marker.className = 'row-stale hidden'
+      marker.textContent = '?'
+      marker.title = MAX_SESSION_STALE_DEFAULT_TITLE
+      const time = typeof row.querySelector === 'function' ? row.querySelector('.row-time') : null
+      const parent = time ? (time.parentNode || time.parent) : null
+      if (time && parent && typeof parent.insertBefore === 'function') parent.insertBefore(marker, time)
+      else if (typeof row.appendChild === 'function') row.appendChild(marker)
+    }
     if (marker) {
-      marker.title = MAX_SESSION_STALE_TITLE
-      marker.classList.toggle('hidden', !stale)
+      // Вход есть — прежний вид: «?» и hidden (маркер не удаляем: он штатный).
+      marker.title = stale ? MAX_SESSION_STALE_TITLE : MAX_SESSION_STALE_DEFAULT_TITLE
+      marker.textContent = stale ? '!' : '?'
+      if (marker.classList) marker.classList.toggle('hidden', !stale)
     }
     if (row.classList) row.classList.toggle('stale', stale)
   }
@@ -1606,15 +1604,14 @@ function applyMaxSessionUi(root) {
       }
     }
   }
+  // Полос-панелей в шапке больше нет: разлогин показывают «!» на вкладке и «!» в
+  // строках избранного. Строки ниже убирают след прежних сборок, если панель
+  // успела попасть в DOM до обновления.
   for (const selector of ['section[data-tab="svc:max"]', 'section[data-tab="combined"]']) {
     const pane = doc.querySelector(selector)
     if (!pane || typeof pane.querySelector !== 'function') continue
     const bar = pane.querySelector('[data-max-session-bar]')
-    if (!auth) {
-      if (bar && typeof bar.remove === 'function') bar.remove()
-      continue
-    }
-    if (!bar) maxSessionBar(pane, doc)
+    if (bar && typeof bar.remove === 'function') bar.remove()
   }
   const status = doc.querySelector('#max-session-status')
   if (status) status.textContent = maxSessionDiagnosticText()
@@ -1650,6 +1647,185 @@ function applyMaxSession(observation, root) {
   }
   return transition
 }
+
+/* ---------- Telegram: разлогин — это не «нет сообщений» ----------
+   Telegram-web (webk) при завершении сеанса показывает экран входа/QR, а не
+   список чатов: строки не приходят, счётчики «тихо» обнуляются, и в
+   «Избранном» выглядит так, будто в чатах ничего не происходит. Пустой список
+   при ЖИВОМ аккаунте выглядит похоже, поэтому состояние сессии определяется по
+   DOM экрана входа и с антидребезгом: маркер «!» на вкладке и «!» в КАЖДОЙ
+   строке сервиса, одно уведомление на переход, устаревшие строки вместо
+   выдуманного нуля. Полос-панелей в шапке нет.
+   Устройство зеркалит MAX (см. блок выше) — поведение MAX не меняется. */
+/* TG_SESSION_BEGIN */
+const TG_SESSION_AUTH_TEXT = 'Telegram: сеанс завершён. Сообщения и счётчики не обновляются.'
+const TG_SESSION_AUTH_LABEL = 'Telegram: сеанс завершён — требуется вход (QR)'
+const TG_SESSION_STALE_TITLE = 'сеанс завершён — требуется вход (QR)'
+const TG_SESSION_STALE_DEFAULT_TITLE = 'данные с последнего успешного опроса'
+
+function tgSessionInfo() {
+  if (!state.tgSession) state.tgSession = { state: 'unknown', streak: 0, since: 0, lastOkAt: 0, noticeSent: false }
+  return state.tgSession
+}
+
+// Антидребезг: одиночное наблюдение экрана входа не индицируется (страница
+// могла не догрузиться, и живой список ещё не отрисован). «auth» объявляется
+// после двух последовательных опросов подряд или если признак держится ≥ 20 с;
+// успешный опрос сбрасывает отсчёт.
+function noteTgSession(observation) {
+  const info = tgSessionInfo()
+  const raw = observation && observation.state
+  const now = Date.now()
+  const previous = info.state
+  if (raw === 'ok') {
+    info.streak = 0
+    info.since = 0
+    info.lastOkAt = now
+    info.state = 'ok'
+    info.noticeSent = false
+  } else {
+    if (raw === 'auth') {
+      if (!info.streak) info.since = now
+      info.streak = (info.streak || 0) + 1
+    }
+    const held = info.since > 0 && now - info.since >= 20000
+    if ((info.streak || 0) >= 2 || held) info.state = 'auth'
+  }
+  // Общий журнал сеансов: пишем РАЗРЕШЁННОЕ состояние (с учётом антидребезга),
+  // чтобы Telegram жил в одной картине с mm/max/ydx. Тексты и маркеры — ниже.
+  if (typeof noteServiceSession === 'function') {
+    noteServiceSession('tg', { state: info.state, lastOkAt: info.lastOkAt })
+  }
+  let announce = false
+  if (info.state === 'auth' && !info.noticeSent) { info.noticeSent = true; announce = true }
+  return { state: info.state, previous, changed: info.state !== previous, announce, info }
+}
+
+function tgSessionAuth() {
+  return tgSessionInfo().state === 'auth'
+}
+
+function tgSessionDiagnosticText() {
+  const info = tgSessionInfo()
+  if (info.state === 'auth') {
+    const at = info.lastOkAt
+      ? new Date(info.lastOkAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+      : '—'
+    return 'Telegram: сеанс завершён (последняя успешная проверка ' + at + ')'
+  }
+  if (info.state === 'ok') return 'Telegram: связь есть'
+  return 'Telegram: состояние проверяется'
+}
+
+// Строки TG в «Избранном» при разлогине — устаревшие, а не «нет сообщений».
+// Помечается КАЖДАЯ строка сервиса: строку без маркера помечаем сами («!» перед
+// временем, иначе в конце строки), чтобы знак был виден сразу у всех чатов.
+function applyTgStaleRows(root) {
+  const doc = root || (typeof document !== 'undefined' ? document : null)
+  if (!doc || typeof doc.querySelectorAll !== 'function') return
+  const auth = tgSessionAuth()
+  const pins = (state.cfg && state.cfg.pinned) || []
+  for (const row of doc.querySelectorAll('.chat-row')) {
+    const pinId = row.dataset ? row.dataset.pin : ''
+    const pin = pins.find(item => item.id === pinId)
+    // Чужие строки не трогаем вовсе: иначе проход MAX снимал бы «!» TG.
+    if (!pin || pin.serviceId !== 'tg') continue
+    const stale = auth
+    let marker = typeof row.querySelector === 'function' ? row.querySelector('.row-stale') : null
+    if (!marker && stale && typeof doc.createElement === 'function') {
+      marker = doc.createElement('span')
+      marker.className = 'row-stale hidden'
+      marker.textContent = '?'
+      marker.title = TG_SESSION_STALE_DEFAULT_TITLE
+      const time = typeof row.querySelector === 'function' ? row.querySelector('.row-time') : null
+      const parent = time ? (time.parentNode || time.parent) : null
+      if (time && parent && typeof parent.insertBefore === 'function') parent.insertBefore(marker, time)
+      else if (typeof row.appendChild === 'function') row.appendChild(marker)
+    }
+    if (marker) {
+      // Вход есть — прежний вид: «?» и hidden (маркер не удаляем: он штатный).
+      marker.title = stale ? TG_SESSION_STALE_TITLE : TG_SESSION_STALE_DEFAULT_TITLE
+      marker.textContent = stale ? '!' : '?'
+      if (marker.classList) marker.classList.toggle('hidden', !stale)
+    }
+    if (row.classList) row.classList.toggle('stale', stale)
+  }
+}
+
+function applyTgSessionUi(root) {
+  const doc = root || (typeof document !== 'undefined' ? document : null)
+  if (!doc || typeof doc.querySelector !== 'function') return false
+  const auth = tgSessionAuth()
+  const tab = doc.querySelector('.tab[data-tab="svc:tg"]')
+  const badge = tab && typeof tab.querySelector === 'function' ? tab.querySelector('.badge') : null
+  if (badge) {
+    if (auth) {
+      badge.textContent = '!'
+      badge.title = TG_SESSION_AUTH_LABEL
+      badge.classList.add('on')
+      badge.classList.add('auth-required')
+      badge.classList.remove('mention')
+      if (typeof tab.setAttribute === 'function') tab.setAttribute('aria-label', TG_SESSION_AUTH_LABEL)
+      const mention = typeof tab.querySelector === 'function' ? tab.querySelector('.badge.badge-m') : null
+      if (mention) { mention.textContent = ''; mention.classList.remove('on') }
+    } else if (badge.classList.contains('auth-required')) {
+      // Маркер снимаем и возвращаем последние известные счётчики вкладки.
+      badge.classList.remove('auth-required')
+      badge.title = ''
+      if (typeof tab.removeAttribute === 'function') tab.removeAttribute('aria-label')
+      const cached = (state.svcTabTotals || {}).tg
+      if (typeof updateBadge2 === 'function') {
+        updateBadge2('tg', (cached && cached.t) || 0, (cached && cached.m) || 0, !!(cached && cached.partial))
+      } else {
+        badge.textContent = ''
+        badge.classList.remove('on')
+      }
+    }
+  }
+  // Полос-панелей в шапке больше нет: разлогин показывают «!» на вкладке и «!» в
+  // строках избранного. Строки ниже убирают след прежних сборок, если панель
+  // успела попасть в DOM до обновления.
+  for (const selector of ['section[data-tab="svc:tg"]', 'section[data-tab="combined"]']) {
+    const pane = doc.querySelector(selector)
+    if (!pane || typeof pane.querySelector !== 'function') continue
+    const bar = pane.querySelector('[data-tg-session-bar]')
+    if (bar && typeof bar.remove === 'function') bar.remove()
+  }
+  const status = doc.querySelector('#tg-session-status')
+  if (status) status.textContent = tgSessionDiagnosticText()
+  // Блок «Состояние сеансов» в «Диагностике» обновляется тем же наблюдением:
+  // журнал общий, поэтому рядом с текстом Telegram видны и остальные сервисы.
+  if (typeof renderServiceSessionDiagnostics === 'function') renderServiceSessionDiagnostics(doc)
+  applyTgStaleRows(doc)
+  return true
+}
+
+// Одно системное уведомление на переход в разлогин (тост дублирует его).
+function showTgSessionNotification() {
+  try {
+    if (typeof Notification !== 'function' || Notification.permission === 'denied') return
+    const notice = new Notification(TG_SESSION_AUTH_LABEL, {
+      body: TG_SESSION_AUTH_TEXT + ' Откройте вкладку Telegram и войдите по QR-коду.',
+      silent: true
+    })
+    notice.onclick = () => { try { if (typeof activateTab === 'function') activateTab('svc:tg') } catch (e) {} }
+  } catch (e) {}
+}
+
+// Единая точка применения наблюдения: состояние, индикация, уведомление при
+// разлогине и тост при возврате связи.
+function applyTgSession(observation, root) {
+  const transition = noteTgSession(observation)
+  try { applyTgSessionUi(root) } catch (e) {}
+  if (transition.announce) {
+    try { showTgSessionNotification() } catch (e) {}
+    try { if (typeof toast === 'function') toast(TG_SESSION_AUTH_LABEL) } catch (e) {}
+  } else if (transition.changed && transition.state === 'ok' && transition.previous === 'auth') {
+    try { if (typeof toast === 'function') toast('Telegram снова на связи') } catch (e) {}
+  }
+  return transition
+}
+/* TG_SESSION_END */
 
 /* ---------- избранное ---------- */
 
@@ -1842,8 +2018,9 @@ function renderChatList() {
   trimPinViews(state.activePinId)
   // Автовыбора чата при старте/перерисовке больше нет: Astra Linux или любой
   // другой чат не открывается сам. Пользователь сам выбирает чат кликом.
-  // Индикация разлогина MAX живёт поверх перерисовки списка.
+  // Индикация разлогина MAX и TG живёт поверх перерисовки списка.
   if (typeof applyMaxSessionUi === 'function') applyMaxSessionUi()
+  if (typeof applyTgSessionUi === 'function') applyTgSessionUi()
 }
 
 // Refresh selection chrome without navigating, loading or marking a chat read.
@@ -4367,6 +4544,9 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     // который вернул полезные данные.
     const candidates = []
     let maxSessionObs = null
+    // TG: экран входа/QR распознаётся тем же экстрактором, что читает строки, —
+    // отдельного тяжёлого опроса для этого не нужно.
+    let tgSessionObs = null
     if (state.svcViews[svc.id]) candidates.push(state.svcViews[svc.id])
     if (wv && candidates.indexOf(wv) < 0) candidates.push(wv)
     for (const [pvId, pvView] of Object.entries(state.pinViews)) {
@@ -4457,6 +4637,7 @@ async function pollUnreadService(svc, job, optionalIds, options) {
               const formatMaxPreview = ${formatMaxPreview.toString()};
               const parseChatTime = ${typeof parseChatTime === 'function' ? parseChatTime.toString() : 'null'};
               const __chatHubMaxSession = ${typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession.toString() : 'null'};
+              const __chatHubTgAuthScreen = ${typeof __chatHubTgAuthScreen === 'function' ? __chatHubTgAuthScreen.toString() : 'null'};
               return (${ext.toString()})(${JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, remoteTitle: (state.maxRemoteTitle || {})[f.id] || '', pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg && !blindService && !partialService, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !eventMode && !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && (optionalIds !== undefined || (state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))},${JSON.stringify(allowScroll)}${sweepOptions ? ',' + JSON.stringify(sweepOptions) : ''});
             })()`
           ) }))
@@ -4465,6 +4646,12 @@ async function pollUnreadService(svc, job, optionalIds, options) {
           // MAX: состояние сессии читаем только с сервисной вкладки (полный
           // список). Пин-вьюха одного чата для решения о разлогине не годится.
           if (svc.id === 'max' && r.session && cand === state.svcViews[svc.id]) maxSessionObs = r.session
+          // TG: состояние сессии читаем только с сервисной вкладки (полный
+          // список). Пин-вьюха одного чата для решения о разлогине не годится:
+          // в ней остаётся отрисованная ранее лента/строки.
+          if (svc.id === 'tg' && cand === state.svcViews[svc.id]) {
+            tgSessionObs = { state: r.auth === true ? 'auth' : 'ok' }
+          }
           // TG: запоминаем сопоставление пин → числовой peer-id (после первого
           // нахождения по названию дальше матчуем по pid быстро и однозначно)
           if (svc.id === 'tg' && r && r.favs) {
@@ -4497,10 +4684,11 @@ async function pollUnreadService(svc, job, optionalIds, options) {
       }
     }
     job.check()
-    // mm/tg/ydx: своего детектора сеанса в этом пакете нет — в общий журнал
+    // mm/ydx: своего детектора сеанса в этом пакете нет — в общий журнал
     // пишем «неизвестно» при первом наблюдении сервиса (повторные опросы
-    // записей не добавляют), маркер в UI для них не рисуем.
-    if (svc.id !== 'max' && typeof noteServiceSession === 'function') {
+    // записей не добавляют), маркер в UI для них не рисуем. TG свой детектор
+    // имеет (ниже) и пишет разрешённое состояние сам.
+    if (svc.id !== 'max' && svc.id !== 'tg' && typeof noteServiceSession === 'function') {
       noteServiceSession(svc.id, { state: 'unknown' })
     }
     // MAX: состояние сессии проверяем ДО слияния строк. При разлогине список
@@ -4508,6 +4696,13 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     // оставляем последние достоверные значения и показываем явную индикацию.
     if (svc.id === 'max' && maxSessionObs && typeof applyMaxSession === 'function') {
       const transition = applyMaxSession(maxSessionObs)
+      if (transition && transition.state === 'auth') return
+    }
+    // TG: экран входа/QR — не «нет сообщений». Строки списка в этом состоянии
+    // не читаются, поэтому не трогаем счётчики, время и превью: последние
+    // достоверные значения остаются, а UI показывает «требуется вход (QR)».
+    if (svc.id === 'tg' && tgSessionObs && typeof applyTgSession === 'function') {
+      const transition = applyTgSession(tgSessionObs)
       if (transition && transition.state === 'auth') return
     }
     // Активный пин: после наблюдения сервисной вкладки досматриваем его
@@ -5588,7 +5783,31 @@ async function __chatHubMmUnread(favs) {
 // по числовому peer-id из URL (#-5505486531) и по названию: точное → без
 // пунктуации/регистра → вхождение с любой стороны (пины бывают с полным именем
 // из шапки, строки — с коротким), при неоднозначности не матчуем.
+
+// Экран входа/QR Telegram: webk при разлогине показывает отдельную страницу
+// авторизации и не рендерит список чатов. Живой, но ПУСТОЙ список даёт
+// .chatlist-parts или строки a.row-clickable, поэтому одна пустота признаком
+// разлогина не является. Функция сериализуется в гостевой вызов рядом с
+// остальными помощниками экстрактора.
+function __chatHubTgAuthScreen() {
+  try {
+    const doc = typeof document !== 'undefined' ? document : null
+    if (!doc || typeof doc.querySelector !== 'function') return false
+    // Список чатов рендерится только у авторизованного аккаунта, поэтому он
+    // сильнее любого auth-контейнера: пустой/оставшийся в DOM контейнер входа
+    // не должен превращать живую сессию в «требуется вход».
+    if (doc.querySelector('.chatlist-parts') || doc.querySelector('a.row-clickable')) return false
+    if (doc.querySelector('.auth-pages') || doc.querySelector('#auth-pages')) return true
+    return !!(doc.querySelector('canvas') || doc.querySelector('input[type="tel"]'))
+  } catch (e) { return false }
+}
+
 async function __chatHubTgUnread(favs, allowScroll, options) {
+  // Разлогин/QR: страница входа — это не «нет сообщений». Проверяем ДО любой
+  // работы со списком и зеркалом; живой пустой список сюда не попадает.
+  if (typeof __chatHubTgAuthScreen === 'function' && __chatHubTgAuthScreen()) {
+    return JSON.stringify({ favs: [], auth: true, svcTotals: null, observedTotals: null, coverage: { complete: false } })
+  }
   // Session-local, read-only webk identity mirror. Alias lookup never calls a
   // manager/RPC, persists an alias, or trusts display names/legacy tgPeerOf.
   const readAliases = () => {
@@ -6097,7 +6316,7 @@ async function __chatHubTgUnread(favs, allowScroll, options) {
     svcTotal += r.badgeCount
     svcMentions += r.mentions || 0
   }
-  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, coverage: { complete: false } })
+  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, auth: false, coverage: { complete: false } })
 }
 
 // MAX: строка чата по названию (span.name — НЕ span.text, это текст последнего
@@ -11936,6 +12155,9 @@ function buildSettings(sec) {
       <div class="form-row">
         <span class="hint" id="max-session-status"></span>
       </div>
+      <div class="form-row">
+        <span class="hint" id="tg-session-status"></span>
+      </div>
       <div class="form-row"><strong>Состояние сеансов</strong></div>
       <div class="hint" id="session-state-rows"></div>
       <div class="form-row">
@@ -12003,6 +12225,8 @@ function buildSettings(sec) {
   }
   const maxStatus = sec.querySelector('#max-session-status')
   if (maxStatus && typeof maxSessionDiagnosticText === 'function') maxStatus.textContent = maxSessionDiagnosticText()
+  const tgStatus = sec.querySelector('#tg-session-status')
+  if (tgStatus && typeof tgSessionDiagnosticText === 'function') tgStatus.textContent = tgSessionDiagnosticText()
   // «Состояние сеансов»: журнал общий, поэтому блок строится при каждом
   // открытии настроек, а не только по наблюдению MAX.
   if (typeof renderServiceSessionDiagnostics === 'function') renderServiceSessionDiagnostics(sec)
