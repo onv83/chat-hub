@@ -3235,37 +3235,38 @@ test('MAX session: auth объявляется только после двух 
     'признак держится ≥ 20 с без подтверждения входа')
 })
 
-test('MAX session: вкладка показывает «!» вместо счётчиков, полоса и кнопка «Открыть MAX»', () => {
+test('MAX session: «!» на вкладке вместо счётчиков, полос-панелей в шапке нет', () => {
   assert.equal(MAX_SESSION_CONSTS.MAX_SESSION_AUTH_LABEL, 'MAX: сеанс завершён — требуется вход')
   assert.equal(MAX_SESSION_CONSTS.MAX_SESSION_AUTH_TEXT, 'MAX: сеанс завершён. Сообщения и счётчики не обновляются.')
-  assert.equal(MAX_SESSION_CONSTS.MAX_SESSION_STALE_TITLE, 'данные с последнего успешного опроса')
+  assert.equal(MAX_SESSION_CONSTS.MAX_SESSION_STALE_TITLE, 'сеанс завершён — требуется вход')
+  assert.equal(MAX_SESSION_CONSTS.MAX_SESSION_STALE_DEFAULT_TITLE, 'данные с последнего успешного опроса')
   const ui = maxUiFixture()
-  const opened = []
   ui.badge.textContent = '0'
   const state = {
     cfg: { pinned: [] },
     maxSession: { state: 'auth', streak: 2, since: REF_NOW, lastOkAt: REF_NOW, noticeSent: true }
   }
   const ctx = sandbox(['maxSessionInfo', 'maxSessionAuth', 'maxSessionDiagnosticText',
-    'applyMaxSessionUi', 'applyMaxStaleRows', 'maxSessionBar'], {
-    Date, state, updateBadge2() {}, activateTab: id => opened.push(id), ...MAX_SESSION_CONSTS
+    'applyMaxSessionUi', 'applyMaxStaleRows'], {
+    Date, state, updateBadge2() {}, activateTab() {}, ...MAX_SESSION_CONSTS
   })
   ctx.applyMaxSessionUi(ui.doc)
   assert.equal(ui.badge.textContent, '!', 'вместо счётчика — маркер')
   assert.equal(ui.badge.title, MAX_SESSION_CONSTS.MAX_SESSION_AUTH_LABEL)
   assert.equal(ui.tab.getAttribute('aria-label'), MAX_SESSION_CONSTS.MAX_SESSION_AUTH_LABEL)
   assert.equal(ui.badge.classList.contains('auth-required'), true)
+  // Полоса-панель убрана: ни в сервисной вкладке MAX, ни в «Сборной».
   for (const pane of [ui.combined, ui.maxPane]) {
-    const bar = pane.querySelector('[data-max-session-bar]')
-    assert.ok(bar, 'полоса-предупреждение')
-    assert.equal(bar.querySelector('.svc-session-text').textContent,
-      'MAX: сеанс завершён. Сообщения и счётчики не обновляются.')
-    assert.equal(bar.querySelector('.svc-session-open').textContent, 'Открыть MAX')
+    assert.equal(pane.querySelector('[data-max-session-bar]'), null, 'полосы нет')
+    assert.equal(pane.querySelector('.svc-session-bar'), null, 'класса полосы нет')
   }
-  ui.combined.querySelector('.svc-session-open').onclick()
-  assert.deepEqual(opened, ['svc:max'], 'кнопка переключает на вкладку MAX')
   ctx.applyMaxSessionUi(ui.doc)
-  assert.equal(ui.combined.querySelectorAll('[data-max-session-bar]').length, 1, 'полоса не дублируется')
+  assert.equal(ui.combined.querySelectorAll('[data-max-session-bar]').length, 0, 'и после повтора — нет')
+  // След прежней сборки (панель успела попасть в DOM) убирается, а не копится.
+  const legacy = stubNode('div', { classes: ['svc-session-bar'], attrs: { 'data-max-session-bar': '' } })
+  ui.maxPane.appendChild(legacy)
+  ctx.applyMaxSessionUi(ui.doc)
+  assert.equal(ui.maxPane.querySelector('[data-max-session-bar]'), null, 'след прежней сборки убран')
 })
 
 test('MAX session: уведомление и тост — ровно один раз на переход, повторно только после ok', () => {
@@ -3277,7 +3278,7 @@ test('MAX session: уведомление и тост — ровно один р
   }
   const state = { cfg: { pinned: [] } }
   const ctx = sandbox(['maxSessionInfo', 'noteMaxSession', 'maxSessionAuth', 'showMaxSessionNotification',
-    'applyMaxSession', 'applyMaxSessionUi', 'applyMaxStaleRows', 'maxSessionBar'],
+    'applyMaxSession', 'applyMaxSessionUi', 'applyMaxStaleRows'],
   {
     Date, state, document: ui.doc, Notification: FakeNotification,
     toast: msg => toasts.push(msg), activateTab() {}, updateBadge2() {}, ...MAX_SESSION_CONSTS
@@ -3301,29 +3302,43 @@ test('MAX session: уведомление и тост — ровно один р
   assert.equal(notifications.length, 2, 'новый разлогин после восстановления — второе уведомление')
 })
 
-test('MAX session: строки избранного помечены устаревшими, счётчик не обнуляется', () => {
+test('MAX session: «!» в КАЖДОЙ строке MAX, даже если маркера не было; чужие строки целы', () => {
   const ui = maxUiFixture()
   const maxRow = stubNode('div', { classes: ['chat-row'], dataset: { pin: 'max-1' } })
+  const maxBare = stubNode('div', { classes: ['chat-row'], dataset: { pin: 'max-2' } })
+  const bareTime = stubNode('span', { classes: ['row-time'] })
+  maxBare.appendChild(bareTime)
   const tgRow = stubNode('div', { classes: ['chat-row'], dataset: { pin: 'tg-1' } })
   for (const row of [maxRow, tgRow]) row.appendChild(stubNode('span', { classes: ['row-stale', 'hidden'], text: '?' }))
   ui.doc.appendChild(maxRow)
+  ui.doc.appendChild(maxBare)
   ui.doc.appendChild(tgRow)
   const state = {
-    cfg: { pinned: [{ id: 'max-1', serviceId: 'max' }, { id: 'tg-1', serviceId: 'tg' }] },
+    cfg: { pinned: [{ id: 'max-1', serviceId: 'max' }, { id: 'max-2', serviceId: 'max' }, { id: 'tg-1', serviceId: 'tg' }] },
     maxSession: { state: 'auth', streak: 2, since: REF_NOW, lastOkAt: REF_NOW, noticeSent: true },
     unreadTotals: { 'max-1': { c: 5, m: 0 } }
   }
   const ctx = sandbox(['maxSessionInfo', 'maxSessionAuth', 'maxSessionDiagnosticText',
-    'applyMaxSessionUi', 'applyMaxStaleRows', 'maxSessionBar'], {
+    'applyMaxSessionUi', 'applyMaxStaleRows'], {
     Date, state, updateBadge2() {}, activateTab() {}, ...MAX_SESSION_CONSTS
   })
   ctx.applyMaxSessionUi(ui.doc)
   const marker = maxRow.querySelector('.row-stale')
   assert.equal(maxRow.classList.contains('stale'), true)
   assert.equal(marker.classList.contains('hidden'), false)
-  assert.equal(marker.title, 'данные с последнего успешного опроса')
+  assert.equal(marker.textContent, '!', 'в строке виден «!»')
+  assert.equal(marker.title, 'сеанс завершён — требуется вход')
+  // Строка, отрисованная без маркера, помечается так же — «!» у ВСЕХ чатов сервиса.
+  const created = maxBare.querySelector('.row-stale')
+  assert.ok(created, 'маркер создан на месте')
+  assert.equal(maxBare.classList.contains('stale'), true)
+  assert.equal(created.classList.contains('hidden'), false)
+  assert.equal(created.textContent, '!')
+  assert.equal(created.title, 'сеанс завершён — требуется вход')
+  assert.equal(maxBare.children.indexOf(created), maxBare.children.indexOf(bareTime) - 1, '«!» стоит перед временем')
   assert.equal(tgRow.classList.contains('stale'), false, 'чужие строки не трогаем')
   assert.equal(tgRow.querySelector('.row-stale').classList.contains('hidden'), true)
+  assert.equal(tgRow.querySelector('.row-stale').textContent, '?', 'маркер TG остался прежним')
   assert.deepEqual(state.unreadTotals['max-1'], { c: 5, m: 0 }, 'последний известный счётчик цел')
   assert.equal(ui.badge.textContent, '!', 'агрегат MAX не показывается как 0')
 })
@@ -3340,7 +3355,7 @@ test('MAX session: возврат в ok снимает маркеры и пол�
     svcTabTotals: { max: { t: 3, m: 1 } }
   }
   const ctx = sandbox(['maxSessionInfo', 'noteMaxSession', 'maxSessionAuth', 'maxSessionDiagnosticText',
-    'applyMaxSession', 'applyMaxSessionUi', 'applyMaxStaleRows', 'maxSessionBar'], {
+    'applyMaxSession', 'applyMaxSessionUi', 'applyMaxStaleRows'], {
     Date, state, document: ui.doc, toast: msg => toasts.push(msg), activateTab() {},
     updateBadge2(id, total, mentions, partial) {
       badgeWrites.push([id, total, mentions, partial])
@@ -3350,6 +3365,7 @@ test('MAX session: возврат в ok снимает маркеры и пол�
   })
   ctx.applyMaxSessionUi(ui.doc)
   assert.equal(ui.badge.textContent, '!')
+  assert.equal(maxRow.querySelector('.row-stale').textContent, '!')
   ctx.applyMaxSession({ state: 'ok' })
   assert.equal(ui.badge.textContent, '3', 'вернулись последние счётчики')
   assert.equal(ui.badge.classList.contains('auth-required'), false)
@@ -3357,7 +3373,10 @@ test('MAX session: возврат в ok снимает маркеры и пол�
   assert.equal(ui.combined.querySelector('[data-max-session-bar]'), null)
   assert.equal(ui.maxPane.querySelector('[data-max-session-bar]'), null)
   assert.equal(maxRow.classList.contains('stale'), false)
-  assert.equal(maxRow.querySelector('.row-stale').classList.contains('hidden'), true)
+  const restored = maxRow.querySelector('.row-stale')
+  assert.equal(restored.classList.contains('hidden'), true, 'маркер снова скрыт')
+  assert.equal(restored.textContent, '?', 'прежний вид: «?»')
+  assert.equal(restored.title, 'данные с последнего успешного опроса', 'прежняя подсказка')
   assert.ok(toasts.includes('MAX снова на связи'))
   assert.deepEqual(badgeWrites.at(-1), ['max', 3, 1, false])
 })
