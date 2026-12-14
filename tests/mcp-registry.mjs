@@ -84,7 +84,7 @@ test('seed: mm, max и ydx находят настоящие exe, неизвес
   assert.equal(mm.env.MMCHAT_BASE_URL, 'https://mattermost.example.com')
   assert.equal(mm.env.MMCHAT_READ_ONLY, 'true')
   assert.equal(mm.env.MMCHAT_FAVORITES_FILE.endsWith(path.win32.join('ChatHub', 'config.json')), true)
-  assert.deepEqual(mm.desiredTools, ['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel'])
+  assert.deepEqual(mm.desiredTools, ['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel', 'mmchat_history_range', 'mmchat_day_summary'])
 
   const max = seed.candidates('max')
   assert.ok(max, 'max-кандидат не найден')
@@ -279,7 +279,7 @@ test('install: пишет валидный JSON атомарно, без вре�
   assert.equal(written.version, 1)
   assert.equal(written.connectors.mm.mode, 'bundled')
   // В реестр попадает ожидаемый набор инструментов из seed, а не то, что ответил коннектор.
-  assert.deepEqual(written.connectors.mm.tools, ['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel'])
+  assert.deepEqual(written.connectors.mm.tools, ['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel', 'mmchat_history_range', 'mmchat_day_summary'])
   // временных файлов не осталось: в каталоге реестра ровно один файл
   assert.deepEqual(fs.readdirSync(path.dirname(registryPath)), ['connectors.json'])
   // запись читается валидатором реестра с теми же корнями
@@ -769,7 +769,7 @@ function leakyClient() {
     calls,
     async tools() {
       calls.push(['tools/list'])
-      return ['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel']
+      return ['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel', 'mmchat_history_range', 'mmchat_day_summary']
     },
     async request(method, params) {
       calls.push([method, params && params.name])

@@ -50,6 +50,15 @@ const NAME_SELECTORS = {
 
 // Экстракторы непрочитанных и сборщики папок запускаются ВНУТРИ страниц
 // мессенджеров — сериализуются в executeJavaScript (как __chatHubApplyCss).
+function muteMessengerAudio(wv) {
+  try { if (!wv) return
+    if (wv.setAttribute) wv.setAttribute('muted', '')
+    const apply = () => { try { if (typeof wv.setAudioMuted === 'function') wv.setAudioMuted(true) } catch (e) {} }
+    apply()
+    if (typeof wv.addEventListener === 'function') wv.addEventListener('dom-ready', apply)
+  } catch (e) {}
+}
+
 const UNREAD_EXTRACTORS = {
   mm: __chatHubMmUnread,
   tg: __chatHubTgUnread,
@@ -365,22 +374,18 @@ async function init() {
   // активность пользователя: поисковые проходы TG (требуют фокуса) — только в простое
   ;['keydown', 'mousedown', 'wheel'].forEach(ev =>
     document.addEventListener(ev, () => { state.lastUserInput = Date.now() }, { passive: true, capture: true }))
-  setInterval(() => pollUnread().catch(() => {}), 5000)
+  // страховочный периодический скан: 5 с обычно, реже при живых наблюдателях
+  // (priorityEventDriven + safetyPollSeconds). Первый проход — как раньше, 5 с.
+  scheduleUnreadPolling(UNREAD_POLL_BASE_MS)
   // Telemost может потерять realtime-соединение, пока чат остаётся загруженным.
   // Только фиксируем точный баннер и показываем локальное предупреждение: не
   // перезагружаем страницу и не трогаем очередь исходящих сообщений.
   setInterval(() => checkTelemostReconnect().catch(() => {}), 10000)
-  // MAX-вкладка в фоне иногда перестаёт обновлять список сама: периодически
-  // перезагружаем её, только когда пользователь её не смотрит. Это НЕ открытие
-  // чатов — непрочитанные не снимаются, зато превью и счётчики не застаиваются.
-  setInterval(() => {
-    try {
-      const wv = state.svcViews.max
-      const pane = document.querySelector('section[data-tab="svc:max"]')
-      if (!wv || (pane && pane.classList.contains('visible'))) return
-      wv.reload()
-    } catch (e) {}
-  }, 60000)
+  // MAX-вкладка в фоне иногда перестаёт обновлять список сама. Слепой
+  // перезагрузки «раз в 60 с» больше нет: скрытая вьюха перезагружается
+  // ТОЛЬКО по факту застоя — N подряд плохих сканов (maxStallNoteScan ниже).
+  // Пока скан приносит данные, reload не выполняется вообще, сколько бы
+  // времени ни прошло; видимая вкладка не перезагружается никогда.
   // Универсальное выучивание авторства: каждая личка без известного автора
   // один раз открывается в скрытой пин-вьюхе, читается последний пузырь
   // (is-out → «Вы:»), результат запоминается навсегда (msgAuth в конфиге).
@@ -422,6 +427,7 @@ async function init() {
         if (!svc || !sec || state.svcViews.tg !== wv || wv.isConnected === false) return
         const nv = document.createElement('webview')
         nv.setAttribute('partition', svc.partition)
+        muteMessengerAudio(nv)
         nv.setAttribute('allowpopups', '')
         if (!(state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling)) nv.setAttribute('webpreferences', 'backgroundThrottling=no')
         nv.className = wv.className
@@ -947,6 +953,7 @@ function retireServiceView(svcId) {
   state.svcRetireDepth = (state.svcRetireDepth || 0) + 1
   try { if (typeof wv.__hubPreloadDone === 'function') wv.__hubPreloadDone() } catch (e) {} finally { state.svcRetireDepth -= 1 }
   delete state.svcViews[svcId]
+  if (typeof eventFastpathDisarm === 'function') eventFastpathDisarm(svcId)
   try { wv.remove() } catch (e) {}
   if (sec && sec.dataset && sec.dataset.tab === 'svc:' + svcId) {
     try { sec.remove() } catch (e) {}
@@ -1111,6 +1118,7 @@ function buildSection(id, deferSrc) {
   const wv = document.createElement('webview')
   if (!deferSrc) wv.setAttribute('src', initialSvcUrl(svc))
   wv.setAttribute('partition', svc.partition)
+  muteMessengerAudio(wv)
   wv.setAttribute('allowpopups', '')
   // По умолчанию сервисный коллектор не тормозится в фоне
   // (backgroundThrottling=no). Переключатель «Уменьшать нагрузку от
@@ -1120,6 +1128,13 @@ function buildSection(id, deferSrc) {
   wv.className = 'svc-webview'
   sec.appendChild(wv)
   state.svcViews[svc.id] = wv
+  // событийный наблюдатель списка (TG/MAX): переарминг на загрузку/навигацию,
+  // снятие при уничтожении вьюхи
+  if (typeof eventFastpathAttach === 'function') eventFastpathAttach(svc.id, wv)
+  // Телемост: левый глобальный рельс Яндекса скрываем тем же inline-механизмом,
+  // что и columnCss (insertCSS до гостя не доходит). Подписка на dom-ready и
+  // did-finish-load ставится здесь, до первого показа вкладки.
+  if (svc.id === 'ydx') wireYdxHide(wv, svc.id)
 
   // счётчик непрочитанных в заголовке вкладки — только для сервисов без
   // собственного экстрактора (у остальных считаем сами, по избранному)
@@ -1132,10 +1147,6 @@ function buildSection(id, deferSrc) {
   // фирменная иконка мессенджера — из favicon его же страницы
   wv.addEventListener('dom-ready', () => {
     captureSvcIcon(svc.id, wv)
-    // Телемост: панель сервисов Яндекса (Алиса Про/Почта/Диск/Документы/
-    // Календарь/Заметки) — скрываем и в сервисной вкладке, и в пин-вьюхах
-    // (в пин-вьюхах ещё и через columnCss — там лишняя полоса слева вдвойне мешает)
-    if (svc.id === 'ydx') { try { wv.insertCSS('[class^="GlobalBarRoot"]{display:none !important}') } catch (e) {} }
     // MAX (основная вкладка): оставляем родную левую навигацию MAX. В пин-вьюхах
     // «Избранного» её по-прежнему скрывает ensurePinView; в сервисной вкладке
     // пользователь должен видеть обычный интерфейс мессенджера.
@@ -1642,8 +1653,9 @@ function applyMaxSession(observation, root) {
 
 /* ---------- избранное ---------- */
 
-function favoritesOf(svcId) {
-  return state.cfg.pinned.filter(p => p.serviceId === svcId)
+function favoritesOf(svcId, optionalIds) {
+  const ids = optionalIds === undefined ? null : new Set(optionalIds)
+  return state.cfg.pinned.filter(p => p.serviceId === svcId && (!ids || ids.has(p.id)))
 }
 
 function pinKeyOf(svcId, url, title) {
@@ -1756,7 +1768,7 @@ async function getChatNameFor(svcId, wv, pinUrl) {
           // шапка ОТКРЫТОГО чата — только точные селекторы топбара webk
           // (.top .user-title .peer-title). Голый '.peer-title' НЕЛЬЗЯ:
           // он матчит ПЕРВУЮ строку списка чатов (закреплённый канал),
-          // из-за него пин «Анна Медведева» переименовался в «Data Science»
+          // Historical comment redacted: possible personal data.
           const h = document.querySelector('.top .user-title .peer-title, .top .peer-title, .topbar .peer-title, .chat-info .peer-title')
           if (h && h.textContent.trim()) return h.textContent.trim()
         }
@@ -2382,10 +2394,19 @@ function ensurePinView(p) {
   const stack = document.getElementById('chat-view-stack')
   if (stack) stack.appendChild(wv)
   state.pinViews[p.id] = wv
-  enqueueLoad(wv, p.url, p.id === state.cfg.selectedPinId)
+  // A previously loaded view must be recognisable as ready by the exporter.
+  // Reset on every navigation; dom-ready only describes the current document.
+  wv.__chatHubDomReady = false
+  wv.__chatHubNavigationEpoch = 0
+  wv.addEventListener('did-start-loading', () => { wv.__chatHubDomReady = false; wv.__chatHubNavigationEpoch += 1 })
   wv.addEventListener('dom-ready', () => {
+    wv.__chatHubDomReady = true
     applyColumnTweaks(wv, p)
     captureSvcIcon(svc.id, wv)
+    // Телемост: после полной загрузки гостя повторяем скрытие рельса — SPA
+    // может отрисовать его уже после dom-ready (в сервисной вкладке это делает
+    // wireYdxHide, здесь — applyColumnTweaks с ydxHideCssFor).
+    if (svc.id === 'ydx') wv.addEventListener('did-finish-load', () => applyColumnTweaks(wv, p), { once: true })
     // MAX: реальное имя чата из шапки — локальная подпись пина может быть
     // переименована («Саша Тестовый» против «Саша»), и строка списка
     // иначе не находится. Карта живёт в памяти сессии (state.maxRemoteTitle).
@@ -2416,10 +2437,12 @@ function ensurePinView(p) {
     try {
       const ok = await wv.executeJavaScript('!!window.__chatHubCssTimer')
       if (ok || state.pinViews[p.id] !== wv || wv.isConnected === false) return
-      if (String((state.cfg.columnCss || {})[svc.id] || '').trim()) applyColumnTweaks(wv, p, 4)
+      // Телемост: рельс скрываем даже без пользовательского columnCss.
+      if (svc.id === 'ydx' || String((state.cfg.columnCss || {})[svc.id] || '').trim()) applyColumnTweaks(wv, p, 4)
     } catch (e) {}
     finally { cssProbePending = false }
   }, 5000)
+  enqueueLoad(wv, p.url, p.id === state.cfg.selectedPinId)
   return wv
 }
 
@@ -2919,7 +2942,10 @@ function unreadViewState(view) {
     views.set(view, entry)
     if (view.addEventListener) {
       for (const event of ['did-start-loading', 'render-process-gone', 'destroyed']) {
-        view.addEventListener(event, () => { entry.epoch++; entry.pending.clear() })
+        view.addEventListener(event, () => {
+          entry.epoch++
+          if (event === 'destroyed') entry.pending.clear()
+        })
       }
     }
   }
@@ -2928,7 +2954,9 @@ function unreadViewState(view) {
 
 function unreadGuestCall(view, key, operation) {
   const entry = unreadViewState(view)
-  if (entry.pending.has(key)) return Promise.reject(new Error('Unread guest still busy'))
+  if (entry.pending.has(key) || (state.cfg.priorityPollingEnabled === true && entry.pending.size > 0)) {
+    return Promise.reject(new Error('Unread guest still busy'))
+  }
   const token = { startedAt: Date.now() }
   const epoch = entry.epoch
   entry.pending.set(key, token)
@@ -2973,7 +3001,7 @@ function checkTelemostReconnect() {
 }
 
 function recoverStaleMmGuest(view, key) {
-  if (!view || typeof view.reload !== 'function') return false
+  if (!view || view !== state.svcViews.mm || Object.values(state.pinViews || {}).includes(view) || typeof view.reload !== 'function') return false
   const entry = state.unreadViews && state.unreadViews.get(view)
   const pending = entry && entry.pending.get(key)
   const startedAt = Number(pending && pending.startedAt)
@@ -2981,18 +3009,1073 @@ function recoverStaleMmGuest(view, key) {
   // Reload only the hidden service view: a visible Mattermost tab may contain
   // an unsent user draft. The selected pin-view is never touched.
   const pane = document.querySelector('section[data-tab="svc:mm"]')
-  if (pane && pane.classList.contains('visible')) return false
+  if (!pane || pane.classList.contains('visible')) return false
   if (state.mmGuestRecoveryAt && Date.now() - state.mmGuestRecoveryAt < 60000) return false
   state.mmGuestRecoveryAt = Date.now()
   try { view.reload(); return true } catch (e) { return false }
 }
 
+function priorityPins(now) {
+  const pins = state.cfg.pinned.map((pin, index) => {
+    const value = state.lastMsgAt?.[pin.id]
+    const at = typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+    const rank = state.rankAct?.[pin.id]
+    return { pin, index, at, rank: typeof rank === 'number' && Number.isFinite(rank) ? rank : Infinity }
+  })
+  pins.sort((a, b) => b.at - a.at || Number(!!b.pin.priority) - Number(!!a.pin.priority) || a.rank - b.rank || a.index - b.index)
+  const count = Number.isInteger(state.cfg.priorityPollingCount) ? Math.max(1, Math.min(500, state.cfg.priorityPollingCount)) : 50
+  const fast = pins.filter(x => x.at > 0).slice(0, count)
+  const fastIds = new Set(fast.map(x => x.pin.id))
+  return { fast: fast.map(x => x.pin.id), slow: pins.filter(x => !fastIds.has(x.pin.id)).map(x => x.pin.id) }
+}
+
+function slowBatch(serviceId, slowPins, now) {
+  const all = state.prioritySlowAttempt || (state.prioritySlowAttempt = {})
+  const attempts = all[serviceId] || (all[serviceId] = new Map())
+  const ids = new Set(slowPins)
+  const ordered = state.cfg.pinned.filter(p => p.serviceId === serviceId && ids.has(p.id))
+  const size = Math.ceil(ordered.length / 60)
+  return ordered.filter(p => !attempts.has(p.id) || now - attempts.get(p.id) >= 300000)
+    .sort((a, b) => (attempts.get(a.id) ?? -Infinity) - (attempts.get(b.id) ?? -Infinity))
+    .slice(0, size).map(p => p.id)
+}
+
+function recoverPriorityGuest(serviceId, now) {
+  const view = state.svcViews[serviceId]
+  if (!view || typeof view.reload !== 'function' || Object.values(state.pinViews || {}).includes(view)) return false
+  const pane = document.querySelector('section[data-tab="svc:' + serviceId + '"]')
+  if (!pane || pane.classList.contains('visible')) return false
+  const entry = state.unreadViews && state.unreadViews.get(view)
+  const stale = entry && [...entry.pending.values()].filter(token => now - token.startedAt >= 60000)
+  if (!entry || (!stale.length && !entry.recoveryFailed) || entry.recovering || typeof view.addEventListener !== 'function') return false
+  const recoveries = state.priorityRecoveries || (state.priorityRecoveries = {})
+  if (recoveries[serviceId] && now - recoveries[serviceId] < 60000) return false
+  const attempts = state.prioritySlowAttempt?.[serviceId]
+  const retry = entry.recoveryFailed || new Map(stale.flatMap(token => (token.slowIds || []).map(id => [id, attempts?.get(id)])))
+  entry.recoveryFailed = retry
+  recoveries[serviceId] = now
+  const generation = {}
+  entry.recovering = generation
+  const onFailure = event => {
+    if (event && event.isMainFrame === false) return
+    if (entry.recovering === generation) entry.recovering = false
+    if (view.removeEventListener) view.removeEventListener('did-fail-load', onFailure)
+  }
+  view.addEventListener('did-finish-load', () => {
+    if (view.removeEventListener) view.removeEventListener('did-fail-load', onFailure)
+    if (entry.recovering !== generation) return
+    entry.recovering = false
+    entry.recoveryFailed = null
+    if (attempts) for (const [id, at] of retry) if (attempts.get(id) === at) attempts.delete(id)
+  }, { once: true })
+  view.addEventListener('did-fail-load', onFailure)
+  try { view.reload(); return true } catch { entry.recovering = false; return false }
+}
+
+/* EVENT_FASTPATH_SHELL_BEGIN */
+/* ---------- событийное чтение списков (event fastpath) ----------
+   На сервисных вкладках TG/MAX стоит MutationObserver: он смотрит ТОЛЬКО
+   строки избранных чатов и будит шелл, когда у строки меняется видимый
+   отпечаток (бейдж/время/превью/название). Шелл запускает обычный экстрактор
+   только по изменившимся пинам, без прокрутки, одним executeJavaScript.
+   Периодический скан остаётся страховкой: при активных наблюдателях он идёт
+   реже (priorityEventDriven + safetyPollSeconds), иначе — прежние 5 с.
+   Событие только ВЫБИРАЕТ пины: числа, время, превью и уведомления по-прежнему
+   считает существующий путь (pollUnreadService → refreshUnreadPresentation).
+   Строка вне DOM (виртуализация) наблюдателю не видна — её добирает страховка. */
+
+const EVENT_FASTPATH_SERVICES = ['tg', 'max']
+const UNREAD_POLL_BASE_MS = 5000
+const EVENT_FASTPATH_DEFAULTS = Object.freeze({ debounceMs: 250, safetyPollSeconds: 30, idleMs: 30000, retryMs: 3000 })
+
+// Кандидаты контейнеров — из кода экстракторов: TG строки a.row-clickable
+// (класс chatlist-chat), скролл-родитель .chatlist-parts; MAX строки
+// aside div.item, контейнер .scrollable.scrollListScrollable. Берётся первый
+// существующий кандидат, в котором реально есть строки (rowProbe).
+const EVENT_FASTPATH_TARGETS = Object.freeze({
+  tg: {
+    containers: ['.chatlist-parts', '.chatlist', '#column-left .chatlist', '#column-left .chatlist-parts', '.chatlist-container'],
+    rows: ['a.row-clickable[href^="#"]', '.chatlist-chat'],
+    rowProbe: 'a.row-clickable[href^="#"], .chatlist-chat',
+    titleSelectors: ['.peer-title'],
+    signature: [['.peer-title'], ['.dialog-subtitle-badge-unread'], ['.message-time'], ['.dialog-subtitle']]
+  },
+  max: {
+    containers: ['aside .scrollable.scrollListScrollable', '.scrollable.scrollListScrollable', 'aside .scrollable', 'aside'],
+    rows: ['aside div.item', 'div.item'],
+    rowProbe: 'div.item',
+    titleSelectors: ['span.name', 'h3.title'],
+    signature: [['span.name'], ['h3.title'], ['.indicator'], ['.meta'], ['span.time'], ['span.text.svelte-q2jdqb', 'span.text']]
+  }
+})
+
+function eventFastpathSettings() {
+  const cfg = state.cfg || {}
+  const clamp = (value, min, max, fallback) => {
+    const number = Number(value)
+    if (!Number.isFinite(number)) return fallback
+    return Math.max(min, Math.min(max, Math.round(number)))
+  }
+  return {
+    enabled: cfg.priorityEventDriven !== false,
+    debounceMs: clamp(cfg.priorityEventDebounceMs, 100, 2000, EVENT_FASTPATH_DEFAULTS.debounceMs),
+    safetyPollSeconds: clamp(cfg.safetyPollSeconds, 5, 300, EVENT_FASTPATH_DEFAULTS.safetyPollSeconds),
+    // Порог детектора застоя MAX (конфиг maxStallReloadScans, зажим 2..10).
+    maxStallReloadScans: maxStallReloadSettings().scans
+  }
+}
+
+// Счётчики — единственный способ измерить выигрыш без логирования чатов:
+// вызовы экстрактора, скролл-разрешённые вызовы и уведомления 0→N.
+function eventFastpathStats() {
+  if (!state.eventFastpathStats) {
+    state.eventFastpathStats = {
+      startedAt: Date.now(), arms: 0, disarms: 0, failures: 0, batches: 0, rows: 0,
+      sweeps: 0, pins: 0, extractCalls: 0, extractEvent: 0, extractPoll: 0,
+      scrollEnabled: 0, notifications: 0, lastEventAt: 0, lastSweepAt: 0, lastFailure: ''
+    }
+  }
+  return state.eventFastpathStats
+}
+
+function eventFastpathCountExtract(kind, allowScroll) {
+  const stats = eventFastpathStats()
+  stats.extractCalls += 1
+  if (kind === 'event') stats.extractEvent += 1
+  else stats.extractPoll += 1
+  if (allowScroll) stats.scrollEnabled += 1
+}
+
+function eventFastpathEntries() {
+  if (!state.eventFastpath) state.eventFastpath = {}
+  return state.eventFastpath
+}
+
+function eventFastpathEntry(serviceId) {
+  return eventFastpathEntries()[serviceId] || null
+}
+
+function eventFastpathArmed(serviceId) {
+  const entry = eventFastpathEntry(serviceId)
+  return !!(entry && entry.active && entry.armed &&
+    entry.view === state.svcViews[serviceId] && entry.view.isConnected !== false)
+}
+
+// «Слепой» сервис: наблюдатель взведён, но ни одной watched-строки в DOM нет
+// (избранное выпало из виртуального списка/другой папки). Событийного покрытия
+// у него ноль: страховка и прокрутка возвращаются к прежнему поведению.
+function eventFastpathBlindService(serviceId) {
+  if (!eventFastpathArmed(serviceId)) return false
+  const entry = eventFastpathEntry(serviceId)
+  return !entry || !(Number(entry.watchedRows) > 0)
+}
+
+// entry.watchedRows ← число из ответа guest. true — сервис перешёл между
+// «слепой» и «зрячий», поэтому нужен новый интервал страховки.
+function eventFastpathTrackWatchedRows(entry, result) {
+  if (!entry || !result || result.rows === undefined || result.rows === null) return false
+  const next = Number(result.rows)
+  if (!Number.isFinite(next) || next < 0) return false
+  const before = Math.max(0, Math.floor(Number(entry.watchedRows) || 0))
+  const after = Math.floor(next)
+  if (after === before) return false
+  entry.watchedRows = after
+  return (before === 0) !== (after === 0)
+}
+
+// Пины → компактный список того, что наблюдатель должен отслеживать.
+// TG сопоставляется по peer-id/ссылке (title не используется: одинаковые
+// названия чатов не должны будить чужой пин), MAX — по названию.
+function eventFastpathPinKeys(pin) {
+  const url = String((pin && pin.url) || '')
+  const pid = (url.match(/#(-?\d+)$/) || [])[1] || ''
+  const username = (url.match(/#@([A-Za-z0-9_]+)$/) || [])[1] || ''
+  return { pid, href: username ? '#@' + username.toLowerCase() : '', title: String((pin && pin.title) || '').trim() }
+}
+
+// Нормализованное название — только для проверки уникальности/однозначности
+// (trim + lowercase). Само название в watch.titles кладётся как есть (trim):
+// гость сравнивает точный текст, как у MAX.
+function eventFastpathTitleKey(title) {
+  return String(title || '').trim().toLowerCase()
+}
+
+function eventFastpathWatch(serviceId) {
+  const watch = { pids: [], hrefs: [], titles: [] }
+  const add = (list, value) => { if (value && list.indexOf(value) < 0) list.push(value) }
+  const pins = (state.cfg.pinned || []).filter(pin => pin.serviceId === serviceId)
+  // TG: у username-пина (#@name) нет числового pid, а href '#@name' в строках
+  // webk не встречается — единственный ключ для него это название строки.
+  // Название попадает в watch.titles только если оно уникально среди ВСЕХ
+  // TG-пинов (дубли не выбирают ни один пин), иначе мутация строки могла бы
+  // разбудить чужой избранный чат.
+  const titleCounts = new Map()
+  if (serviceId === 'tg') {
+    for (const pin of pins) {
+      const normalized = eventFastpathTitleKey(pin.title)
+      if (!normalized) continue
+      titleCounts.set(normalized, (titleCounts.get(normalized) || 0) + 1)
+    }
+  }
+  for (const pin of pins) {
+    const key = eventFastpathPinKeys(pin)
+    if (serviceId === 'tg') {
+      add(watch.pids, key.pid)
+      const cached = String((state.tgPeerOf || {})[pin.id] || '')
+      add(watch.pids, cached)
+      add(watch.hrefs, key.href)
+      if (key.pid) add(watch.hrefs, '#' + key.pid)
+      // Числовые пины (в т.ч. подтверждённые кэшем peer-id) — без изменений:
+      // title-ключ им не нужен и только рисковал бы ложным выбором.
+      const normalized = eventFastpathTitleKey(key.title)
+      if (!key.pid && !cached && normalized && titleCounts.get(normalized) === 1) add(watch.titles, key.title)
+    } else if (serviceId === 'max') {
+      add(watch.titles, key.title)
+      add(watch.titles, String((state.maxRemoteTitle || {})[pin.id] || '').trim())
+    }
+  }
+  return watch
+}
+
+// Знаменатель покрытия: сколько избранных сервиса наблюдатель в принципе может
+// отслеживать — у пина есть хоть один watch-ключ (TG: pid или href, MAX: title).
+// watchedRows из гостя — только те watched-строки, что реально в DOM.
+function eventFastpathExpectedPins(serviceId) {
+  let count = 0
+  for (const pin of (state.cfg.pinned || [])) {
+    if (pin.serviceId !== serviceId) continue
+    const key = eventFastpathPinKeys(pin)
+    if (serviceId === 'tg') {
+      const cached = String((state.tgPeerOf || {})[pin.id] || '')
+      if (key.pid || key.href || cached) count += 1
+    } else if (serviceId === 'max') {
+      if (key.title || String((state.maxRemoteTitle || {})[pin.id] || '').trim()) count += 1
+    }
+  }
+  return count
+}
+
+// «Частичный» сервис: наблюдатель взведён, но watched-строк в DOM МЕНЬШЕ
+// ПОЛОВИНЫ избранных с watch-ключом. Виртуализированный список держит в DOM
+// лишь видимое окно (десятки строк из десятков избранных), поэтому событийный
+// путь видит только часть пинов. Но 8 watched из 9 — это рабочее покрытие MAX:
+// полный обход каждый цикл вытесняет строки из DOM, и наблюдатель их теряет.
+// Поэтому partial — только ниже половины; watched=0 — отдельное состояние
+// «слеп» (blind), у него прежняя страховка.
+function eventFastpathPartialService(serviceId) {
+  if (!eventFastpathArmed(serviceId)) return false
+  const entry = eventFastpathEntry(serviceId)
+  const expected = eventFastpathExpectedPins(serviceId)
+  const watched = Number(entry && entry.watchedRows) || 0
+  if (watched <= 0) return false
+  return watched < Math.ceil(expected / 2)
+}
+
+// Изменившиеся строки → пины. TG: точное совпадение peer-id/ссылки; для
+// username-пинов без pid (в т.ч. без кэша) — дополнительный матч по названию,
+// но только когда и название пина, и строка в пачке однозначны (как MAX).
+// MAX: название, только если оно однозначно и у пина, и в пачке строк —
+// иначе прежний коллектор сам решает неоднозначность своими правилами.
+function eventFastpathPinsFor(serviceId, rows) {
+  const pins = (state.cfg.pinned || []).filter(pin => pin.serviceId === serviceId)
+  if (!pins.length) return []
+  if (serviceId === 'tg') {
+    const pids = new Set(), hrefs = new Set(), titleCounts = new Map()
+    for (const row of (rows || [])) {
+      if (row && row.pid) pids.add(String(row.pid))
+      if (row && row.href) hrefs.add(String(row.href).toLowerCase())
+      const title = eventFastpathTitleKey(row && row.title)
+      if (title) titleCounts.set(title, (titleCounts.get(title) || 0) + 1)
+    }
+    if (!pids.size && !hrefs.size && !titleCounts.size) return []
+    const pinTitleCounts = new Map()
+    for (const pin of pins) {
+      const title = eventFastpathTitleKey(pin.title)
+      if (!title) continue
+      pinTitleCounts.set(title, (pinTitleCounts.get(title) || 0) + 1)
+    }
+    const out = []
+    for (const pin of pins) {
+      const key = eventFastpathPinKeys(pin)
+      const cached = String((state.tgPeerOf || {})[pin.id] || '')
+      if ((key.pid && pids.has(key.pid)) || (cached && pids.has(cached)) || (key.href && hrefs.has(key.href))) { out.push(pin.id); continue }
+      // Приоритет pid: пин с числовым pid по названию не матчится никогда.
+      if (key.pid || cached) continue
+      const normalized = eventFastpathTitleKey(key.title)
+      if (!normalized) continue
+      // Дубль названия среди пинов или неоднозначная пачка строк — пропуск:
+      // ложное пробуждение допустимо, выбор чужого пина — нет.
+      if ((pinTitleCounts.get(normalized) || 0) !== 1) continue
+      if ((titleCounts.get(normalized) || 0) !== 1) continue
+      out.push(pin.id)
+    }
+    return out
+  }
+  const counts = new Map()
+  for (const row of (rows || [])) {
+    const title = String((row && row.title) || '').trim()
+    if (!title) continue
+    counts.set(title, (counts.get(title) || 0) + 1)
+  }
+  const pinCounts = new Map()
+  for (const pin of pins) {
+    const title = String(pin.title || '').trim()
+    if (!title) continue
+    pinCounts.set(title, (pinCounts.get(title) || 0) + 1)
+  }
+  const out = []
+  for (const pin of pins) {
+    const names = [String(pin.title || '').trim(), String((state.maxRemoteTitle || {})[pin.id] || '').trim()].filter(Boolean)
+    if (!names.length) continue
+    if (names.some(name => (pinCounts.get(name) || 0) > 1)) continue
+    const hits = names.filter(name => (counts.get(name) || 0) === 1)
+    if (hits.length !== 1) continue
+    out.push(pin.id)
+  }
+  return out
+}
+
+function eventFastpathConfigFor(serviceId, watch, extra) {
+  const targets = EVENT_FASTPATH_TARGETS[serviceId]
+  const settings = eventFastpathSettings()
+  return Object.assign({
+    serviceId,
+    containers: targets.containers,
+    rows: targets.rows,
+    rowProbe: targets.rowProbe,
+    titleSelectors: targets.titleSelectors,
+    signature: targets.signature,
+    watch,
+    debounceMs: settings.debounceMs,
+    idleMs: EVENT_FASTPATH_DEFAULTS.idleMs
+  }, extra || {})
+}
+
+function eventFastpathGuestCall(entry, config) {
+  return Promise.resolve().then(() => entry.view.executeJavaScript(
+    '(' + __chatHubFastpathWait.toString() + ')(' + JSON.stringify(config) + ')'
+  ))
+}
+
+function eventFastpathGuestBusy(serviceId) {
+  try {
+    const view = state.svcViews[serviceId]
+    if (!view || typeof unreadViewState !== 'function') return false
+    const entry = state.unreadViews && state.unreadViews.get(view)
+    return !!(entry && entry.pending && entry.pending.size)
+  } catch (e) { return false }
+}
+
+function eventFastpathSweep(serviceId, rows, duplicateTitles) {
+  let usable = Array.isArray(rows) ? rows : []
+  // MAX: строки с одинаковыми названиями в видимом списке не выбирают пин —
+  // ровно как в полном коллекторе, где такая пара остаётся неоднозначной.
+  if (serviceId === 'max' && Array.isArray(duplicateTitles) && duplicateTitles.length) {
+    const duplicated = new Set(duplicateTitles.map(title => String(title)))
+    usable = usable.filter(row => !duplicated.has(String((row && row.title) || '').trim()))
+  }
+  const pinIds = eventFastpathPinsFor(serviceId, usable)
+  if (!pinIds.length) return Promise.resolve([])
+  const svc = (state.cfg.services || []).find(service => service.id === serviceId)
+  if (!svc) return Promise.resolve([])
+  // Периодический скан уже держит гостя: не теряем событие, а повторяем один
+  // раз после освобождения (страховка всё равно добёрет при отказе).
+  if (eventFastpathGuestBusy(serviceId)) {
+    const retries = state.eventFastpathSweepRetry || (state.eventFastpathSweepRetry = {})
+    if (retries[serviceId]) return Promise.resolve([])
+    retries[serviceId] = setTimeout(() => {
+      delete retries[serviceId]
+      eventFastpathSweep(serviceId, rows, duplicateTitles).catch(() => {})
+    }, 700)
+    return Promise.resolve([])
+  }
+  const stats = eventFastpathStats()
+  stats.sweeps += 1
+  stats.pins += pinIds.length
+  stats.lastSweepAt = Date.now()
+  return runUnreadJob('event:' + serviceId, serviceId, async job => {
+    try {
+      await pollUnreadService(svc, job, pinIds, { noScroll: true, eventFastpath: true, source: 'event' })
+    } finally {
+      refreshUnreadPresentation()
+    }
+  }).then(() => pinIds)
+}
+async function eventFastpathWaitLoop(entry) {
+  const serviceId = entry.serviceId
+  while (entry.active && entry.view === state.svcViews[serviceId]) {
+    const watch = eventFastpathWatch(serviceId)
+    if (!watch.pids.length && !watch.hrefs.length && !watch.titles.length) {
+      eventFastpathDisarm(serviceId)
+      return
+    }
+    let result = null
+    try {
+      result = await eventFastpathGuestCall(entry, eventFastpathConfigFor(serviceId, watch, {}))
+    } catch (e) {
+      result = { ok: false, code: 'GUEST_FAILED' }
+    }
+    if (!entry.active || state.svcViews[serviceId] !== entry.view) return
+    if (!result || result.ok !== true) { eventFastpathUnavailable(serviceId, result && result.code); return }
+    // Число watched-строк из текущего DOM: 0 → сервис «слеп», coverage падает,
+    // интервал возвращается к 5 с; появление строк — обратно к страховке.
+    if (eventFastpathTrackWatchedRows(entry, result)) eventFastpathReschedule()
+    if (result.idle === true) {
+      // Наблюдатель жив и контейнер списка найден, но изменений нет: для
+      // детектора застоя это нейтральный исход — ни данные, ни ошибка.
+      if (serviceId === 'max') maxStallNoteScan('max', 'idle', 'event')
+      continue
+    }
+    const rows = Array.isArray(result.keys) ? result.keys : []
+    if (!rows.length) continue
+    const stats = eventFastpathStats()
+    stats.batches += 1
+    stats.rows += rows.length
+    stats.lastEventAt = Date.now()
+    // MAX: список реально перерисовался — скан здоров, счётчик застоя сброшен.
+    if (serviceId === 'max') maxStallNoteScan('max', 'data', 'event')
+    const swept = await eventFastpathSweep(serviceId, rows, result.duplicateTitles)
+    if (!entry.active) return
+    // пачка строк, не давшая ни одного пина (перерисовка списка), не должна
+    // крутить цикл вхолостую
+    if (!swept.length) await new Promise(resolve => setTimeout(resolve, 200))
+  }
+}
+
+function eventFastpathRearm(serviceId) {
+  const entry = eventFastpathEntry(serviceId)
+  if (entry) {
+    entry.active = false
+    entry.armed = false
+    delete eventFastpathEntries()[serviceId]
+  }
+  return eventFastpathArm(serviceId)
+}
+
+async function eventFastpathArm(serviceId) {
+  const targets = EVENT_FASTPATH_TARGETS[serviceId]
+  const view = state.svcViews[serviceId]
+  if (!targets || !view || typeof view.executeJavaScript !== 'function') return false
+  if (!eventFastpathSettings().enabled) return false
+  const watch = eventFastpathWatch(serviceId)
+  if (!watch.pids.length && !watch.hrefs.length && !watch.titles.length) return false
+  const previous = eventFastpathEntry(serviceId)
+  if (previous && previous.view === view && previous.installing) return false
+  if (previous && previous.view === view && previous.active && previous.armed) return true
+  if (previous) eventFastpathDisarm(serviceId)
+  const entry = {
+    serviceId, view, active: true, armed: false, installing: true,
+    generation: ((state.eventFastpathGeneration || {})[serviceId] || 0) + 1, lastEventAt: 0
+  }
+  if (!state.eventFastpathGeneration) state.eventFastpathGeneration = {}
+  state.eventFastpathGeneration[serviceId] = entry.generation
+  eventFastpathEntries()[serviceId] = entry
+  let result = null
+  try {
+    result = await eventFastpathGuestCall(entry, eventFastpathConfigFor(serviceId, watch, { installOnly: true }))
+  } catch (e) {
+    result = { ok: false, code: 'GUEST_FAILED' }
+  }
+  entry.installing = false
+  if (!entry.active || state.svcViews[serviceId] !== view) return false
+  if (!result || result.ok !== true) {
+    if (eventFastpathEntries()[serviceId] === entry) delete eventFastpathEntries()[serviceId]
+    entry.active = false
+    eventFastpathUnavailable(serviceId, result && result.code)
+    return false
+  }
+  entry.armed = true
+  // installOnly вернул, сколько watched-строк реально в DOM. Ноль — взведён,
+  // но слеп: coverage и страховочный интервал обязаны это учитывать.
+  const installedRows = Number(result.rows)
+  entry.watchedRows = Number.isFinite(installedRows) && installedRows >= 0 ? Math.floor(installedRows) : 0
+  eventFastpathStats().arms += 1
+  if (state.eventFastpathFailures) delete state.eventFastpathFailures[serviceId]
+  const retries = state.eventFastpathRetry
+  if (retries && retries[serviceId]) { clearTimeout(retries[serviceId]); delete retries[serviceId] }
+  eventFastpathReschedule()
+  eventFastpathWaitLoop(entry).catch(() => {})
+  return true
+}
+
+function eventFastpathUnavailable(serviceId, code) {
+  const stats = eventFastpathStats()
+  stats.failures += 1
+  stats.lastFailure = String(code || 'UNKNOWN').slice(0, 40)
+  const failures = state.eventFastpathFailures || (state.eventFastpathFailures = {})
+  failures[serviceId] = (failures[serviceId] || 0) + 1
+  // MAX: наблюдатель не встал или гость не ответил — это тоже плохой скан.
+  // Событийный путь и страховочный опрос кормят один счётчик застоя.
+  if (serviceId === 'max') maxStallNoteScan('max', 'error', 'event')
+  // Сломанная/неготовая страница не должна дёргаться каждые 3 с вечно:
+  // 3 → 6 → 12 → 24 → 48 → 60 с, сброс при успешной установке.
+  const delay = Math.min(60000, EVENT_FASTPATH_DEFAULTS.retryMs * Math.pow(2, Math.min(5, failures[serviceId] - 1)))
+  const retries = state.eventFastpathRetry || (state.eventFastpathRetry = {})
+  if (retries[serviceId]) clearTimeout(retries[serviceId])
+  retries[serviceId] = setTimeout(() => {
+    delete retries[serviceId]
+    const view = state.svcViews[serviceId]
+    if (!view || view.isConnected === false) return
+    eventFastpathArm(serviceId).catch(() => {})
+  }, delay)
+  eventFastpathReschedule()
+}
+
+function eventFastpathDisarm(serviceId) {
+  const retries = state.eventFastpathRetry
+  if (retries && retries[serviceId]) { clearTimeout(retries[serviceId]); delete retries[serviceId] }
+  const sweepRetries = state.eventFastpathSweepRetry
+  if (sweepRetries && sweepRetries[serviceId]) { clearTimeout(sweepRetries[serviceId]); delete sweepRetries[serviceId] }
+  const entry = eventFastpathEntry(serviceId)
+  if (!entry) return false
+  if (entry.active) eventFastpathStats().disarms += 1
+  entry.active = false
+  entry.armed = false
+  if (eventFastpathEntries()[serviceId] === entry) delete eventFastpathEntries()[serviceId]
+  eventFastpathReschedule()
+  return true
+}
+
+function eventFastpathScheduleArm(serviceId, delayMs) {
+  const timers = state.eventFastpathArmTimers || (state.eventFastpathArmTimers = {})
+  if (timers[serviceId]) clearTimeout(timers[serviceId])
+  timers[serviceId] = setTimeout(() => {
+    delete timers[serviceId]
+    eventFastpathRearm(serviceId).catch(() => {})
+  }, Number.isFinite(delayMs) ? delayMs : 150)
+}
+
+// Переарминг на загрузку/навигацию вьюхи и снятие при её уничтожении.
+function eventFastpathAttach(serviceId, view) {
+  if (!EVENT_FASTPATH_TARGETS[serviceId] || !view || typeof view.addEventListener !== 'function') return false
+  if (view.__hubFastpathWired) return true
+  view.__hubFastpathWired = true
+  const rearm = () => eventFastpathScheduleArm(serviceId)
+  try {
+    view.addEventListener('dom-ready', rearm)
+    view.addEventListener('did-finish-load', rearm)
+    view.addEventListener('did-navigate', rearm)
+    view.addEventListener('destroyed', () => eventFastpathDisarm(serviceId))
+  } catch (e) { return false }
+  eventFastpathScheduleArm(serviceId, 0)
+  return true
+}
+
+// Покрытие: сервис с избранным считается страхуемым событийно только когда
+// его наблюдатель реально стоит и ВИДИТ ВСЕ watched-строки. Взведённый, но
+// слепой или частичный наблюдатель покрытием не считается — иначе прокрутка
+// ждала бы 60 с, пока остальные строки избранного появятся в DOM сами.
+// Виртуализированный список держит в DOM лишь видимое окно, поэтому при
+// десятках избранных partial — обычное состояние и цикл остаётся прежним (5 с).
+// Любой сбой — прежние 5 с.
+function eventFastpathCoverage() {
+  const relevant = []
+  for (const serviceId of EVENT_FASTPATH_SERVICES) {
+    const svc = (state.cfg.services || []).find(service => service.id === serviceId)
+    if (!svc) continue
+    if (!(state.cfg.pinned || []).some(pin => pin.serviceId === serviceId)) continue
+    relevant.push(serviceId)
+  }
+  const armed = relevant.filter(serviceId => eventFastpathArmed(serviceId))
+  const blind = armed.filter(serviceId => eventFastpathBlindService(serviceId))
+  const partial = armed.filter(serviceId => eventFastpathPartialService(serviceId))
+  return {
+    relevant,
+    armed,
+    blind,
+    partial,
+    active: relevant.length > 0 && armed.length === relevant.length && blind.length === 0 && partial.length === 0
+  }
+}
+
+function unreadPollIntervalMs() {
+  const settings = eventFastpathSettings()
+  if (settings.enabled && eventFastpathCoverage().active) return settings.safetyPollSeconds * 1000
+  return UNREAD_POLL_BASE_MS
+}
+
+function eventFastpathEnsureArmed() {
+  if (!eventFastpathSettings().enabled) return
+  for (const serviceId of EVENT_FASTPATH_SERVICES) {
+    const svc = (state.cfg.services || []).find(service => service.id === serviceId)
+    const view = state.svcViews[serviceId]
+    if (!svc || !view || view.isConnected === false) continue
+    if (eventFastpathArmed(serviceId)) continue
+    const entry = eventFastpathEntry(serviceId)
+    if (entry && entry.installing) continue
+    if (state.eventFastpathRetry && state.eventFastpathRetry[serviceId]) continue
+    eventFastpathArm(serviceId).catch(() => {})
+  }
+}
+
+function eventFastpathReschedule() {
+  if (state.unreadPollTimer) scheduleUnreadPolling()
+}
+
+function scheduleUnreadPolling(delayMs) {
+  if (state.unreadPollTimer) { clearTimeout(state.unreadPollTimer); state.unreadPollTimer = null }
+  const wait = Number.isFinite(delayMs) ? Math.max(0, delayMs) : unreadPollIntervalMs()
+  state.unreadPollTimer = setTimeout(() => {
+    state.unreadPollTimer = null
+    Promise.resolve().then(() => pollUnread()).catch(() => {}).then(() => {
+      eventFastpathEnsureArmed()
+      scheduleUnreadPolling()
+    })
+  }, wait)
+}
+
+// Единственная точка «пришло новое сообщение»: переход unread 0→N.
+// Повторные наблюдения того же непрочитанного и рост N→N+1 не уведомляют;
+// возврат в 0 снова разрешает одно уведомление. Событийный и страховочный
+// пути зовут её из общего места, поэтому дублей нет.
+function eventFastpathNoteUnread(pinId, previousTotal, total) {
+  const gate = state.eventFastpathNotified || (state.eventFastpathNotified = {})
+  const now = Math.max(0, Number(total) || 0)
+  if (!pinId) return false
+  if (now <= 0) { delete gate[pinId]; return false }
+  if (gate[pinId] !== undefined) return false
+  if (previousTotal !== 0) return false
+  gate[pinId] = now
+  eventFastpathStats().notifications += 1
+  return true
+}
+
+// Отчёт без идентификаторов: только счётчики и интервалы. Нужен, чтобы
+// сравнить «до/после» по вызовам экстрактора и скроллам.
+function eventFastpathReport() {
+  const stats = eventFastpathStats()
+  const settings = eventFastpathSettings()
+  const coverage = eventFastpathCoverage()
+  const stall = maxStallReport()
+  const elapsed = Math.max(1, Date.now() - stats.startedAt)
+  const perMinute = value => Math.round(value * 60000 / elapsed * 100) / 100
+  return {
+    enabled: settings.enabled,
+    debounceMs: settings.debounceMs,
+    safetyPollSeconds: settings.safetyPollSeconds,
+    pollIntervalMs: unreadPollIntervalMs(),
+    eventDrivenActive: coverage.active,
+    servicesWithFavorites: coverage.relevant.length,
+    armedServices: coverage.armed.length,
+    // Сколько названий реально в наблюдении (TG-username-пины без pid, MAX).
+    // Только число: ни названий, ни идентификаторов.
+    watchTitles: EVENT_FASTPATH_SERVICES.reduce((acc, id) => acc + eventFastpathWatch(id).titles.length, 0),
+    // Взведённые, но слепые сервисы (watched-строк в DOM ноль) и число таких
+    // строк по сервису. Только агрегаты: ни названий, ни идентификаторов чатов.
+    blindServices: coverage.blind.length,
+    watchedRows: coverage.relevant.reduce((acc, serviceId) => {
+      const entry = eventFastpathEntry(serviceId)
+      const rows = Number(entry && entry.watchedRows)
+      acc[serviceId] = Number.isFinite(rows) && rows > 0 ? Math.floor(rows) : 0
+      return acc
+    }, {}),
+    // Детектор застоя MAX: подряд идущие плохие сканы, число перезагрузок
+    // скрытой вкладки и код причины последней. Только числа и коды.
+    maxStallScans: stall.scans,
+    maxReloads: stall.reloads,
+    maxLastReloadReason: stall.lastReason,
+    elapsedMs: Date.now() - stats.startedAt,
+    counters: {
+      arms: stats.arms, disarms: stats.disarms, failures: stats.failures,
+      batches: stats.batches, rows: stats.rows, sweeps: stats.sweeps, pins: stats.pins,
+      extractCalls: stats.extractCalls, extractEvent: stats.extractEvent,
+      extractPoll: stats.extractPoll, scrollEnabled: stats.scrollEnabled,
+      notifications: stats.notifications, lastEventAt: stats.lastEventAt,
+      lastSweepAt: stats.lastSweepAt, lastFailure: stats.lastFailure
+    },
+    perMinute: {
+      extractCalls: perMinute(stats.extractCalls),
+      extractEvent: perMinute(stats.extractEvent),
+      extractPoll: perMinute(stats.extractPoll),
+      scrollEnabled: perMinute(stats.scrollEnabled),
+      notifications: perMinute(stats.notifications)
+    }
+  }
+}
+
+/* MAX_STALL_RELOAD_BEGIN */
+// MAX в скрытой вкладке иногда перестаёт обновлять список: страница жива, а
+// экстрактор перестаёт отдавать строки. Раньше это лечилось слепой
+// перезагрузкой раз в 60 с — и когда она была нужна, и когда нет. Теперь
+// перезагрузка выполняется только ПО ФАКТУ ЗАСТОЯ: N подряд плохих сканов
+// (ошибка, таймаут или пустой результат при наличии избранного) и только у
+// скрытой вкладки. Здоровый скан (строки/обновления есть) обнуляет счётчик,
+// поэтому «просто прошло время» reload не вызывает никогда. Событийный путь и
+// страховочный опрос считают один и тот же счётчик.
+const MAX_STALL_RELOAD_DEFAULTS = Object.freeze({ scans: 3, minScans: 2, maxScans: 10 })
+
+function maxStallReloadSettings() {
+  const raw = (state.cfg || {}).maxStallReloadScans
+  // Пустое/булево значение — это не число: берём умолчание, а не «0 → 2».
+  const numeric = raw === null || raw === undefined || raw === '' || typeof raw === 'boolean' ? NaN : Number(raw)
+  const scans = Number.isFinite(numeric) ? Math.round(numeric) : MAX_STALL_RELOAD_DEFAULTS.scans
+  return {
+    scans: Math.max(MAX_STALL_RELOAD_DEFAULTS.minScans, Math.min(MAX_STALL_RELOAD_DEFAULTS.maxScans, scans))
+  }
+}
+
+// Диагностика: только счётчики и коды, никаких идентификаторов чатов.
+function maxStallState() {
+  if (!state.maxStall) state.maxStall = { scans: 0, reloads: 0, lastReason: '' }
+  const stall = state.maxStall
+  if (!Number.isFinite(stall.scans)) stall.scans = 0
+  if (!Number.isFinite(stall.reloads)) stall.reloads = 0
+  if (typeof stall.lastReason !== 'string') stall.lastReason = ''
+  return stall
+}
+
+function maxStallViewVisible() {
+  let pane = null
+  try { pane = document.querySelector('section[data-tab="svc:max"]') } catch (e) { pane = null }
+  return !!(pane && pane.classList && pane.classList.contains('visible'))
+}
+
+// Исход скана по строкам экстрактора MAX:
+//   data  — есть строки/данные: счётчик застоя сбрасывается;
+//   empty — 0 строк при наличии избранного: плохой скан.
+function maxStallClassifyRows(rows) {
+  const list = Array.isArray(rows) ? rows : []
+  for (const row of list) {
+    if (!row) continue
+    // found=false бывает и у живой строки (неразобранный бейдж «99+»),
+    // поэтому «данные есть» доказывают время, ранг, превью или счётчик.
+    if (row.found === true) return 'data'
+    if (row.time) return 'data'
+    if (typeof row.rank === 'number' && row.rank < 9999) return 'data'
+    if (row.preview) return 'data'
+    if (Number(row.count) > 0) return 'data'
+  }
+  return 'empty'
+}
+
+// Скан завершён (или прерван по дедлайну) — учесть исход. Возвращает код
+// решения: reloaded | bad-counted | visible | loading | data | neutral | no-pins.
+function maxStallNoteScan(serviceId, kind, source) {
+  if (serviceId !== 'max') return ''
+  const pins = ((state.cfg || {}).pinned || []).filter(pin => pin && pin.serviceId === 'max').length
+  const stall = maxStallState()
+  // Без избранного MAX наблюдать нечего: счётчик не растёт и не копится.
+  if (!pins) { stall.scans = 0; return 'no-pins' }
+  if (kind === 'data') { stall.scans = 0; return 'data' }
+  if (kind !== 'empty' && kind !== 'error') return 'neutral'
+  // Страница ещё грузится — это не застой, а загрузка: перезагрузка её не
+  // ускорит, поэтому такие сканы не считаются (и счётчик не сбрасывают).
+  const view = state.svcViews && state.svcViews[serviceId]
+  try {
+    if (view && typeof view.isLoading === 'function' && view.isLoading()) return 'loading'
+  } catch (e) {}
+  const settings = maxStallReloadSettings()
+  stall.scans += 1
+  if (stall.scans > settings.scans) stall.scans = settings.scans
+  if (stall.scans < settings.scans) return 'bad-counted'
+  // Порог достигнут, но видимая вкладка не перезагружается НИКОГДА: счётчик
+  // остаётся на пороге, поэтому первый плохой скан уже скрытой вкладки лечит
+  // застой, а лишних перезагрузок нет.
+  if (maxStallViewVisible()) return 'visible'
+  if (!view || typeof view.reload !== 'function' || view.isConnected === false) return 'no-view'
+  try { view.reload() } catch (e) { return 'reload-failed' }
+  stall.reloads += 1
+  stall.lastReason = (kind === 'empty' ? 'STALL_EMPTY' : 'STALL_ERROR') +
+    (source ? ':' + String(source).slice(0, 8).toUpperCase() : '')
+  stall.scans = 0
+  return 'reloaded'
+}
+
+function maxStallReport() {
+  const stall = maxStallState()
+  return { scans: stall.scans, reloads: stall.reloads, lastReason: stall.lastReason }
+}
+/* MAX_STALL_RELOAD_END */
+
+/* EVENT_FASTPATH_SHELL_END */
+
+/* EVENT_FASTPATH_GUEST_BEGIN */
+// Живёт ВНУТРИ webview мессенджера. Держит MutationObserver на контейнере
+// списка и разрешает ожидающий вызов шелла только когда меняется видимый
+// отпечаток строки ИЗБРАННОГО чата. Строки вне избранного игнорируются, поэтому
+// присутствие и «печатает…» чужих чатов шелл не будят.
+function __chatHubFastpathWait(config) {
+  return new Promise(resolve => {
+    try {
+      const cfg = config || {}
+      const debounceMs = Math.max(100, Math.min(2000, Number(cfg.debounceMs) || 250))
+      const idleMs = Math.max(5000, Number(cfg.idleMs) || 30000)
+      const hub = window.__hubFastpath || (window.__hubFastpath = {
+        observer: null, container: null, queue: [], waiters: [], timer: null,
+        batch: null, sigs: null, tokens: null, titles: null, seq: 0, rows: 0
+      })
+      if (!hub.tokens && typeof WeakMap === 'function') hub.tokens = new WeakMap()
+      if (!hub.sigs) hub.sigs = new Map()
+      if (!hub.titles) hub.titles = new Map()
+      const asList = value => Array.isArray(value) ? value : (value ? [value] : [])
+      const attr = (node, name) => {
+        try { return node && node.getAttribute ? String(node.getAttribute(name) || '') : '' } catch (e) { return '' }
+      }
+      const textFrom = (row, selectors) => {
+        for (const selector of asList(selectors)) {
+          let element = null
+          try { element = row.querySelector(selector) } catch (e) { element = null }
+          if (element) return String(element.textContent == null ? '' : element.textContent).replace(/\s+/g, ' ').trim()
+        }
+        return ''
+      }
+      const tokenOf = row => {
+        if (!hub.tokens) return 0
+        let token = hub.tokens.get(row)
+        if (!token) { token = ++hub.seq; hub.tokens.set(row, token) }
+        return token
+      }
+      const keyOf = row => {
+        if (!row) return null
+        let title = ''
+        for (const selector of asList(cfg.titleSelectors)) {
+          let element = null
+          try { element = row.querySelector(selector) } catch (e) { element = null }
+          if (element) {
+            title = String(element.textContent == null ? '' : element.textContent).replace(/\s+/g, ' ').trim()
+            if (title) break
+          }
+        }
+        let pid = attr(row, 'data-peer-id')
+        if (!pid) {
+          try {
+            const peer = row.querySelector('[data-peer-id]')
+            pid = peer ? attr(peer, 'data-peer-id') : ''
+          } catch (e) { pid = '' }
+        }
+        const href = attr(row, 'href')
+        if (!pid && !href && !title) return null
+        return { pid: pid, href: href, title: title, token: tokenOf(row) }
+      }
+      const signatureOf = row => {
+        const parts = [attr(row, 'data-peer-id'), attr(row, 'href')]
+        for (const selector of asList(cfg.signature)) parts.push(textFrom(row, selector))
+        return parts.join('\u0001')
+      }
+      const watch = cfg.watch || {}
+      const list = value => Array.isArray(value) ? value.map(item => String(item)) : []
+      const watchPids = list(watch.pids)
+      const watchHrefs = list(watch.hrefs).map(item => item.toLowerCase())
+      const watchTitles = list(watch.titles)
+      const watched = key => {
+        if (!key) return false
+        if (key.pid && watchPids.indexOf(String(key.pid)) >= 0) return true
+        if (key.href && watchHrefs.indexOf(String(key.href).toLowerCase()) >= 0) return true
+        if (key.title && watchTitles.indexOf(key.title) >= 0) return true
+        return false
+      }
+      // Сколько watched-строк РЕАЛЬНО сейчас в DOM контейнера. Строка вне DOM
+      // (виртуализация, другая папка, прокрутка) наблюдателю не видна: ноль
+      // здесь значит «взведён, но слеп» — событийного покрытия у сервиса нет.
+      const watchedRowsNow = () => {
+        const container = hub.container
+        if (!container || container.isConnected === false) return 0
+        const seen = new Set()
+        let total = 0
+        for (const selector of asList(cfg.rows)) {
+          let nodes = []
+          try { nodes = Array.from(container.querySelectorAll(selector)) } catch (e) { nodes = [] }
+          for (const row of nodes) {
+            if (!row || row.isConnected === false) continue
+            if (seen.has(row)) continue
+            seen.add(row)
+            if (watched(keyOf(row))) total += 1
+          }
+        }
+        return total
+      }
+      const rowOf = node => {
+        let element = node
+        if (element && element.nodeType === 3) element = element.parentElement
+        if (!element || element.nodeType !== 1) return null
+        for (const selector of asList(cfg.rows)) {
+          try { const hit = element.closest ? element.closest(selector) : null; if (hit) return hit } catch (e) {}
+        }
+        return null
+      }
+      const seed = container => {
+        hub.sigs = new Map()
+        hub.titles = new Map()
+        hub.rows = 0
+        for (const selector of asList(cfg.rows)) {
+          let nodes = []
+          try { nodes = Array.from(container.querySelectorAll(selector)) } catch (e) { nodes = [] }
+          if (!nodes.length) continue
+          for (const row of nodes) {
+            const key = keyOf(row)
+            if (!watched(key)) continue
+            hub.sigs.set(key.token, signatureOf(row))
+            hub.titles.set(key.token, key.title || '')
+            hub.rows += 1
+          }
+          // первый селектор мог поймать только служебные строки — пробуем следующий
+          if (hub.rows > 0) break
+        }
+      }
+      // MAX не имеет неизменного id строки: одинаковые названия в видимом
+      // списке должны остаться неоднозначными, а не превратиться в один пин.
+      // Считаем по ТЕКУЩЕМУ DOM: перерисованные/виртуализированные строки не
+      // должны навсегда помечать название как дубль.
+      const duplicates = () => {
+        if (cfg.serviceId !== 'max') return []
+        const counts = new Map()
+        const count = row => {
+          const key = keyOf(row)
+          if (!watched(key)) return
+          const name = String(key.title || '').trim()
+          if (!name) return
+          counts.set(name, (counts.get(name) || 0) + 1)
+        }
+        const container = hub.container
+        if (container && container.isConnected !== false) {
+          for (const selector of asList(cfg.rows)) {
+            let nodes = []
+            try { nodes = Array.from(container.querySelectorAll(selector)) } catch (e) { nodes = [] }
+            if (!nodes.length) continue
+            for (const row of nodes) count(row)
+            break
+          }
+        } else {
+          for (const title of hub.titles.values()) {
+            const name = String(title || '').trim()
+            if (name) counts.set(name, (counts.get(name) || 0) + 1)
+          }
+        }
+        return Array.from(counts.keys()).filter(name => counts.get(name) > 1)
+      }
+      const flush = () => {
+        hub.timer = null
+        if (!hub.batch || !hub.batch.size) return
+        const keys = Array.from(hub.batch.values())
+        hub.batch.clear()
+        for (const key of keys) {
+          // одна строка — одна запись в очереди, даже если изменилась дважды
+          const existing = hub.queue.findIndex(item => item.token === key.token)
+          if (existing >= 0) hub.queue[existing] = key
+          else hub.queue.push(key)
+        }
+        const waiters = hub.waiters.splice(0)
+        for (const waiter of waiters) waiter.done({ ok: true, keys: hub.queue.splice(0), duplicateTitles: duplicates(), rows: watchedRowsNow() })
+      }
+      const consider = row => {
+        const key = keyOf(row)
+        if (!watched(key)) return
+        const signature = signatureOf(row)
+        if (hub.sigs.get(key.token) === signature) return
+        if (hub.sigs.size > 2000) hub.sigs.clear()
+        hub.sigs.set(key.token, signature)
+        if (key.title) hub.titles.set(key.token, key.title)
+        if (!hub.batch) hub.batch = new Map()
+        hub.batch.set(key.token, key)
+      }
+      const observe = mutations => {
+        for (const mutation of mutations) {
+          const row = rowOf(mutation.target)
+          if (row) consider(row)
+          const added = mutation.addedNodes
+          if (added) for (let index = 0; index < added.length; index++) {
+            const next = rowOf(added[index])
+            if (next) consider(next)
+          }
+        }
+        if (!hub.batch || !hub.batch.size) return
+        if (hub.timer) clearTimeout(hub.timer)
+        hub.timer = setTimeout(flush, debounceMs)
+      }
+      const findContainer = () => {
+        for (const selector of asList(cfg.containers)) {
+          let nodes = []
+          try { nodes = Array.from(document.querySelectorAll(selector)) } catch (e) { nodes = [] }
+          for (const node of nodes) {
+            if (!node || node.isConnected === false) continue
+            if (cfg.rowProbe) {
+              let hasRows = false
+              try { hasRows = !!node.querySelector(cfg.rowProbe) } catch (e) { hasRows = false }
+              if (!hasRows) continue
+            }
+            return node
+          }
+        }
+
+        // Фолбэк: классы контейнера в webk меняются между сборками. Берём первую
+        // строку чата и поднимаемся к реально прокручиваемому родителю со строками.
+        try {
+          const probeRow = document.querySelector('a.row-clickable[href^="#"], .chatlist-chat')
+          let walk = probeRow ? probeRow.parentElement : null
+          const rowCount = node => {
+            try { return node ? node.querySelectorAll('a.row-clickable[href^="#"], .chatlist-chat').length : 0 } catch (e) { return 0 }
+          }
+          while (walk && walk !== document.body && walk !== document.documentElement) {
+            if (rowCount(walk) >= 3 && (walk.scrollHeight - walk.clientHeight) > 20) return walk
+            walk = walk.parentElement
+          }
+          if (probeRow && probeRow.parentElement && rowCount(probeRow.parentElement) >= 1) return probeRow.parentElement
+        } catch (e) {}
+        return null
+      }
+      const container = findContainer()
+      if (!container) { resolve({ ok: false, code: 'NO_CONTAINER', rows: 0 }); return }
+      if (!hub.observer || hub.container !== container || (hub.container && hub.container.isConnected === false)) {
+        if (hub.observer) { try { hub.observer.disconnect() } catch (e) {} }
+        if (hub.timer) { clearTimeout(hub.timer); hub.timer = null }
+        hub.batch = null
+        seed(container)
+        const observer = new MutationObserver(observe)
+        observer.observe(container, {
+          subtree: true, childList: true, characterData: true,
+          attributes: true, attributeFilter: ['data-peer-id', 'href', 'class', 'aria-label', 'title']
+        })
+        hub.observer = observer
+        hub.container = container
+        hub.installedAt = Date.now()
+      }
+      if (cfg.installOnly === true) { resolve({ ok: true, installed: true, rows: watchedRowsNow() }); return }
+      if (hub.queue.length) { resolve({ ok: true, keys: hub.queue.splice(0), duplicateTitles: duplicates(), rows: watchedRowsNow() }); return }
+      const superseded = hub.waiters.splice(0)
+      for (const waiter of superseded) waiter.done({ ok: true, idle: true, superseded: true, rows: watchedRowsNow() })
+      let timer = null
+      const waiter = { done: value => { if (timer) { clearTimeout(timer); timer = null } resolve(value) } }
+      hub.waiters.push(waiter)
+      timer = setTimeout(() => {
+        const index = hub.waiters.indexOf(waiter)
+        if (index >= 0) hub.waiters.splice(index, 1)
+        waiter.done(hub.queue.length
+          ? { ok: true, keys: hub.queue.splice(0), duplicateTitles: duplicates(), rows: watchedRowsNow() }
+          : { ok: true, idle: true, rows: watchedRowsNow() })
+      }, idleMs)
+    } catch (error) {
+      resolve({ ok: false, code: 'OBSERVE_FAILED', rows: 0, message: String((error && error.message) || '').slice(0, 120) })
+    }
+  })
+}
+/* EVENT_FASTPATH_GUEST_END */
+
+if (typeof window !== 'undefined') {
+  window.__chatHubEventFastpath = {
+    report: () => eventFastpathReport(),
+    settings: () => eventFastpathSettings(),
+    intervalMs: () => unreadPollIntervalMs()
+  }
+}
+
 async function pollUnread() {
+  const lanes = state.cfg.priorityPollingEnabled === true ? priorityPins(Date.now()) : null
   await Promise.all(state.cfg.services.map(async svc => {
+    const viewState = state.unreadViews?.get(state.svcViews[svc.id])
+    if (lanes && (recoverPriorityGuest(svc.id, Date.now()) || viewState?.recovering || viewState?.recoveryFailed)) return
     const selected = state.cfg.pinned.find(p => p.id === state.activePinId && p.serviceId === svc.id)
     if (selected) await refreshSelectedUnread(selected.id)
+    // Слепой сервис (наблюдатель взведён, watched-строк ноль) не видит строк
+    // вне TOP-N: fast lane берёт только 20 самых свежих, slow доходит до
+    // остальных за ~5 минут, и новый бейдж такого чата не появляется. Пока
+    // сервис слеп, читаем ВСЕ его избранные каждый цикл — как до lanes.
+    // Зрячий сервис сохраняет прежнее распределение fast/slow без изменений.
+    const blind = typeof eventFastpathBlindService === 'function' && eventFastpathBlindService(svc.id)
+    const slowIds = lanes && !blind ? slowBatch(svc.id, lanes.slow, Date.now()) : []
+    const ids = lanes && !blind ? [...lanes.fast.filter(id => state.cfg.pinned.some(p => p.id === id && p.serviceId === svc.id)), ...slowIds] : undefined
     return runUnreadJob('poll:' + svc.id, svc.id, async job => {
-      try { await pollUnreadService(svc, job) }
+      job.slowIds = slowIds
+      try { await pollUnreadService(svc, job, ids) }
       finally { refreshUnreadPresentation() }
     })
   }))
@@ -3222,13 +4305,53 @@ function mergeMaxChatTail(pinId, tail) {
   return true
 }
 
-async function pollUnreadService(svc, job) {
-    const favs = favoritesOf(svc.id)
+// Гибридная каденция partial-сервисов TG/MAX: большинство циклов — top-only
+// (верхнее окно, быстрое оповещение), а не реже раза в SLOW_SWEEP_INTERVAL_MS —
+// полный sweep виртуального списка, чтобы slow-lane чаты вне TOP-окна попадали
+// в DOM и обновляли бейджи. Покрытие (замер: список TG ~154 тыс. px, 16 шагов ×
+// 0.8 высоты ≈ 9.5 тыс. px за проход, viewport ~742 px):
+//   20 шагов × 0.8 × 742 ≈ 11.9 тыс. px за проход;
+//   проходов на весь список: ceil(154000 / 11875) = 13;
+//   следующий deep-цикл планируется после текущего опроса и 5-секундной паузы,
+//   поэтому фактический интервал ≈ 15 + 5 = 20 с;
+//   полный обход: 12 × 20 с + 3.15 с ≈ 243 с ≈ 4.05 мин ≤ 5 мин.
+// Sweep 20 × 150 мс + верхнее окно 150 мс ≈ 3.15 с — укладывается в 4.5 с
+// бюджета unread-задачи, оставляя время на извлечение строк.
+async function pollUnreadService(svc, job, optionalIds, options) {
+    // Константы — внутри функции: тестовые харнессы исполняют ровно этот срез
+    // исходника в vm, без модульной области видимости renderer.js.
+    const SLOW_SWEEP_INTERVAL_MS = 15000
+    const SLOW_SWEEP_STEPS = 20
+    const SLOW_SWEEP_STEP_MS = 150
+    const SLOW_SWEEP_BUDGET_MS = 3300
+    const eventMode = !!(options && options.eventFastpath === true)
+    // Гибридная каденция TG/MAX с неполным покрытием считается ДО favs:
+    // deep-цикл читает ВСЕ избранные сервиса. Иначе slow-batch (1–3 id за
+    // цикл) почти никогда не совпадёт с дочитанным окном списка, и slow-lane
+    // бейдж не обновится, хотя строка уже в DOM.
+    const partialTopService = typeof eventFastpathPartialService === 'function' &&
+      eventFastpathPartialService(svc.id) && (svc.id === 'tg' || svc.id === 'max')
+    const scrollSweepAt = state.scrollSweepAt || (state.scrollSweepAt = {})
+    if (partialTopService && !scrollSweepAt[svc.id]) scrollSweepAt[svc.id] = Date.now()
+    const deepSweepCycle = !eventMode && partialTopService &&
+      (Date.now() - scrollSweepAt[svc.id]) >= SLOW_SWEEP_INTERVAL_MS
+    const favs = favoritesOf(svc.id, deepSweepCycle ? undefined : optionalIds)
     const ext = UNREAD_EXTRACTORS[svc.id]
     const wv = svcViewFor(svc.id)
     // Mattermost: в сайдбаре времён нет — время последнего сообщения берём из API MM
-    if (svc.id === 'mm') mmTabCounts().catch(() => {})
-    if (svc.id === 'mm' && favs.length) mmLastPosts().catch(() => {})
+    if (svc.id === 'mm') {
+      if (optionalIds === undefined) mmTabCounts().catch(() => {})
+      else await job.wait(() => mmTabCounts())
+    }
+    if (svc.id === 'mm' && favs.length) {
+      if (optionalIds === undefined) mmLastPosts().catch(() => {})
+      else await job.wait(() => mmLastPosts(optionalIds, () => {
+        const attempts = state.prioritySlowAttempt?.[svc.id]
+        if (attempts) for (const id of job.slowIds || []) attempts.set(id, Date.now())
+        const pending = state.svcViews.mm && unreadViewState(state.svcViews.mm).pending.get('mm:posts')
+        if (pending) pending.slowIds = [...(job.slowIds || [])]
+      }))
+    }
     // п.20: экстрактор нужен и БЕЗ избранного —svcTotals (два счётчика
     // вкладки) считаются по всему списку мессенджера; избранные строки
     // при пустом favs просто не обновятся
@@ -3250,64 +4373,128 @@ async function pollUnreadService(svc, job) {
       const pvPin = state.cfg.pinned.find(x => x.id === pvId)
       if (pvPin && pvPin.serviceId === svc.id && candidates.indexOf(pvView) < 0) candidates.push(pvView)
     }
-    for (const cand of candidates) {
-      if (!cand) continue
-      // Authoritative username/numeric-user observations never downgrade to a pin-view's
-      // virtualized/stale rows when the service execution itself is unavailable.
-      if (svc.id === 'tg' && cand !== state.svcViews.tg &&
-          favs.some(f => /^https:\/\/web\.telegram\.org\/k\/#(?:@[A-Za-z0-9_]+|[1-9]\d*)$/.test(f.url || ''))) continue
-      try {
-        // второй аргумент экстрактора: можно ли скроллить список. Скрытая
-        // сервисная вкладка доскролливается ВСЕГДА, независимо от фокуса окна:
-        // иначе работа пользователя в ChatHub «замораживает» сайдбар TG/MAX/
-        // Телемоста, и сообщение вне видимой области не попадает в «Избранное».
-        // Видимая вкладка не скроллится принудительно, как и раньше. Внутри
-        // __chatHubScanRows остаётся собственная защита document.hasFocus().
-        const pane = document.querySelector('section[data-tab="svc:' + svc.id + '"]')
-        const allowScroll = ['tg', 'max', 'ydx'].includes(svc.id)
-          && cand === state.svcViews[svc.id]
-          && !(pane && pane.classList.contains('visible'))
-        // аватарки: шлём флаг needAvatar для пинов без закэшированной
-        // аватарки; экстрактор при живой строке превращает <img>/background
-        // строки в data-URL (ВНУТРИ webview). __grabAvatar объявляется
-        // обёрткой в области видимости сериализованного экстрактора.
-        state.pinAvatars = state.pinAvatars || {}
-        const out = await job.wait(() => unreadGuestCall(cand, 'extract', () => cand.executeJavaScript(
-          `(async () => {
-            const __grabAvatar = ${__chatHubGrabAvatar.toString()};
-            const __chatHubScanRows = ${__chatHubScanRows.toString()};
-            const __chatHubBoundedAvatar = ${__chatHubBoundedAvatar.toString()};
-            const formatMaxPreview = ${formatMaxPreview.toString()};
-            const parseChatTime = ${typeof parseChatTime === 'function' ? parseChatTime.toString() : 'null'};
-            const __chatHubMaxSession = ${typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession.toString() : 'null'};
-            return (${ext.toString()})(${JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, remoteTitle: (state.maxRemoteTitle || {})[f.id] || '', pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && ((state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))},${JSON.stringify(allowScroll)});
-          })()`
-        )))
-        const r = JSON.parse(out)
-        if (!r || !Array.isArray(r.favs)) throw new Error('Invalid unread response')
-        // MAX: состояние сессии читаем только с сервисной вкладки (полный
-        // список). Пин-вьюха одного чата для решения о разлогине не годится.
-        if (svc.id === 'max' && r.session && cand === state.svcViews[svc.id]) maxSessionObs = r.session
-        // TG: запоминаем сопоставление пин → числовой peer-id (после первого
-        // нахождения по названию дальше матчуем по pid быстро и однозначно)
-        if (svc.id === 'tg' && r && r.favs) {
-          const timeView = cand === state.svcViews.tg ? 'service-list' : 'pin-view'
-          for (const f of r.favs) {
-            f.timeView = timeView
-            // отравленный/устаревший pid — чистим кэш и матчим заново по названию
-            if (f.pidStale) { try { delete state.tgPeerOf[f.id] } catch (e) {} ; continue }
-            if (f.pid && f.exact && (!state.tgPeerOf[f.id] || String(state.tgPeerOf[f.id]) === String(f.pid))) {
-              const pin = state.cfg.pinned.find(p => p.id === f.id)
-              if (pin && tgPidSafe(pin, f.pid, f.rowTitle)) state.tgPeerOf[f.id] = f.pid
+    // Событийный проход — ровно один вызов экстрактора в сервисной вкладке:
+    // пин-вьюхи не трогаем, они дают укороченный/отставший список.
+    if (eventMode) {
+      const only = state.svcViews[svc.id]
+      candidates.length = 0
+      if (only) candidates.push(only)
+    }
+    // Детектор застоя MAX: скан — единица наблюдения, поэтому его исход
+    // фиксируется даже при прерывании по дедлайну (finally ниже).
+    try {
+      for (const cand of candidates) {
+        if (!cand) continue
+        // Authoritative username/numeric-user observations never downgrade to a pin-view's
+        // virtualized/stale rows when the service execution itself is unavailable.
+        if (svc.id === 'tg' && cand !== state.svcViews.tg &&
+            favs.some(f => /^https:\/\/web\.telegram\.org\/k\/#(?:@[A-Za-z0-9_]+|[1-9]\d*)$/.test(f.url || ''))) continue
+        try {
+          // второй аргумент экстрактора: можно ли скроллить список. Скрытая
+          // сервисная вкладка доскролливается ВСЕГДА, независимо от фокуса окна:
+          // иначе работа пользователя в ChatHub «замораживает» сайдбар TG/MAX/
+          // Телемоста, и сообщение вне видимой области не попадает в «Избранное».
+          // Видимая вкладка не скроллится принудительно, как и раньше. Внутри
+          // __chatHubScanRows остаётся собственная защита document.hasFocus().
+          const pane = document.querySelector('section[data-tab="svc:' + svc.id + '"]')
+          // Прокрутка списка — дорогая операция. Быстрый цикл читает только то,
+          // что уже в DOM; полный обход со скроллом делаем не чаще раза в минуту
+          // на сервис, чтобы оповещение не ждало этот обход каждый раз.
+          // Каденция прокрутки зависит от фактического событийного покрытия:
+          //  - режим выключен или наблюдатель не взведён — прежние 5 с со
+          //    прокруткой каждый цикл (откат к старому поведению);
+          //  - наблюдатель взведён, но слеп (watched-строк в DOM ноль) — тоже
+          //    каждый цикл: иначе строка избранного не появится в DOM вовсе;
+          //  - зрячий наблюдатель — не чаще раза в 60 с на сервис.
+          const eventModeOn = !(state.cfg && state.cfg.priorityEventDriven === false)
+          const eventObserved = eventModeOn && typeof eventFastpathArmed === 'function' && eventFastpathArmed(svc.id)
+          const blindService = typeof eventFastpathBlindService === 'function' && eventFastpathBlindService(svc.id)
+          // «Частичный» сервис: watched-строк в DOM меньше, чем избранных с
+          // watch-ключом. Событийный путь видит только видимое окно списка,
+          // поэтому полный обход со скроллом нельзя откладывать на 60 с, но и
+          // каждый цикл нельзя: список уходил бы от верха, а наблюдатель терял
+          // новые строки. Гибрид: top-скан каждый цикл, deep-sweep раз в
+          // SLOW_SWEEP_INTERVAL_MS (см. константы в начале функции).
+          const partialService = partialTopService || (typeof eventFastpathPartialService === 'function' && eventFastpathPartialService(svc.id))
+          const scrollDue = (eventObserved && !blindService && !partialService)
+            ? (!scrollSweepAt[svc.id] || (Date.now() - scrollSweepAt[svc.id]) >= 60000)
+            : true
+          const scanMode = partialTopService ? (deepSweepCycle ? 'full' : 'top') : 'full'
+          let allowScroll = ['tg', 'max', 'ydx'].includes(svc.id)
+            && cand === state.svcViews[svc.id]
+            && !(pane && pane.classList.contains('visible'))
+            && scrollDue
+          if (allowScroll && scanMode === 'full') scrollSweepAt[svc.id] = Date.now()
+          // Событийный проход никогда не прокручивает список и не тянет аватарки:
+          // он видит ровно те строки, что уже в DOM.
+          if (options && options.noScroll === true) allowScroll = false
+          if (typeof eventFastpathCountExtract === 'function') {
+            eventFastpathCountExtract(options && options.source === 'event' ? 'event' : 'poll', allowScroll)
+          }
+          // аватарки: шлём флаг needAvatar для пинов без закэшированной
+          // аватарки; экстрактор при живой строке превращает <img>/background
+          // строки в data-URL (ВНУТРИ webview). __grabAvatar объявляется
+          // обёрткой в области видимости сериализованного экстрактора.
+          state.pinAvatars = state.pinAvatars || {}
+          // Параметры гостевого вызова: partial-сервис просит top-скан в
+          // большинстве циклов и увеличенный (deep) sweep в цикле полного
+          // обхода; полное покрытие/mm/ydx — прежний full без опций.
+          const sweepOptions = scanMode === 'top'
+            ? { scanMode }
+            : (partialTopService ? { scanMode, sweepSteps: SLOW_SWEEP_STEPS, sweepBudgetMs: SLOW_SWEEP_BUDGET_MS, sweepStepMs: SLOW_SWEEP_STEP_MS } : null)
+          const out = await job.wait(() => unreadGuestCall(cand, 'extract', () => {
+            const attempts = state.prioritySlowAttempt?.[svc.id]
+            if (svc.id !== 'mm' && attempts) {
+              for (const id of job.slowIds || []) attempts.set(id, Date.now())
+              const pending = unreadViewState(cand).pending.get('extract')
+              if (pending) pending.slowIds = [...(job.slowIds || [])]
+            }
+            return cand.executeJavaScript(
+            `(async () => {
+              const __grabAvatar = ${__chatHubGrabAvatar.toString()};
+              const __chatHubScanRows = ${__chatHubScanRows.toString()};
+              const __chatHubBoundedAvatar = ${__chatHubBoundedAvatar.toString()};
+              const formatMaxPreview = ${formatMaxPreview.toString()};
+              const parseChatTime = ${typeof parseChatTime === 'function' ? parseChatTime.toString() : 'null'};
+              const __chatHubMaxSession = ${typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession.toString() : 'null'};
+              return (${ext.toString()})(${JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, remoteTitle: (state.maxRemoteTitle || {})[f.id] || '', pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg && !blindService && !partialService, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !eventMode && !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && (optionalIds !== undefined || (state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))},${JSON.stringify(allowScroll)}${sweepOptions ? ',' + JSON.stringify(sweepOptions) : ''});
+            })()`
+          ) }))
+          const r = JSON.parse(out)
+          if (!r || !Array.isArray(r.favs)) throw new Error('Invalid unread response')
+          // MAX: состояние сессии читаем только с сервисной вкладки (полный
+          // список). Пин-вьюха одного чата для решения о разлогине не годится.
+          if (svc.id === 'max' && r.session && cand === state.svcViews[svc.id]) maxSessionObs = r.session
+          // TG: запоминаем сопоставление пин → числовой peer-id (после первого
+          // нахождения по названию дальше матчуем по pid быстро и однозначно)
+          if (svc.id === 'tg' && r && r.favs) {
+            const timeView = cand === state.svcViews.tg ? 'service-list' : 'pin-view'
+            for (const f of r.favs) {
+              f.timeView = timeView
+              // отравленный/устаревший pid — чистим кэш и матчим заново по названию
+              if (f.pidStale) { try { delete state.tgPeerOf[f.id] } catch (e) {} ; continue }
+              if (f.pid && f.exact && (!state.tgPeerOf[f.id] || String(state.tgPeerOf[f.id]) === String(f.pid))) {
+                const pin = state.cfg.pinned.find(p => p.id === f.id)
+                if (pin && tgPidSafe(pin, f.pid, f.rowTitle)) state.tgPeerOf[f.id] = f.pid
+              }
             }
           }
-        }
-        if (!res) res = r
-        const useful = r && r.favs && r.favs.some(f => f.time || f.found || (typeof f.rank === 'number' && f.rank < 9999))
-        if (svc.id === 'tg' && cand === state.svcViews.tg && r.favs.some(f => f.dialogScoped)) { res = r; break }
-        if (useful) { res = r; break }
-      } catch {}
-      job.check()
+          if (!res) res = r
+          const useful = r && r.favs && r.favs.some(f => f.time || f.found || (typeof f.rank === 'number' && f.rank < 9999))
+          if (svc.id === 'tg' && cand === state.svcViews.tg && r.favs.some(f => f.dialogScoped)) { res = r; break }
+          if (useful) { res = r; break }
+        } catch {}
+        job.check()
+      }
+    } finally {
+      // Скан завершён или прерван по дедлайну: MAX-детектор получает исход —
+      // данные, пусто или ошибка. Остальным сервисам это не нужно.
+      if (typeof maxStallNoteScan === 'function') {
+        let kind = res && typeof maxStallClassifyRows === 'function' ? maxStallClassifyRows(res.favs) : 'error'
+        // Экран входа вместо списка — не застой: перезагрузка его не лечит.
+        if (maxSessionObs && maxSessionObs.state === 'auth') kind = 'auth'
+        maxStallNoteScan(svc.id, kind, options && options.source)
+      }
     }
     job.check()
     // mm/tg/ydx: своего детектора сеанса в этом пакете нет — в общий журнал
@@ -3325,14 +4512,16 @@ async function pollUnreadService(svc, job) {
     }
     // Активный пин: после наблюдения сервисной вкладки досматриваем его
     // открытую пин-вьюху — она может показать более свежее время/превью.
+    // Событийный проход этого не делает: он обязан остаться одним вызовом
+    // экстрактора в сервисной вкладке (пин-вьюха обновит страховка).
     let pinObservation = null
-    try { pinObservation = await probeActivePinView(svc.id) } catch {}
+    if (!eventMode) { try { pinObservation = await probeActivePinView(svc.id) } catch {} }
     job.check()
     // MAX: открытая переписка активного пина — отдельный источник последнего
     // сообщения. Списка чатов в пин-вьюхе нет, поэтому экстрактор строк там
     // молчит: время и превью читаются из самой ленты (плюс карта имени из шапки).
     let maxTail = null
-    if (svc.id === 'max' && state.activePinId && typeof probeMaxChatTail === 'function') {
+    if (!eventMode && svc.id === 'max' && state.activePinId && typeof probeMaxChatTail === 'function') {
       try { maxTail = await probeMaxChatTail(state.activePinId) } catch {}
       job.check()
     }
@@ -3414,7 +4603,7 @@ async function pollUnreadService(svc, job) {
         if (row) setRowAvatar(row, r.avatar)
       }
       // TG: строка не найдена в виртуализированном списке — аватар из шапки пин-вьюхи
-      if (!state.pinAvatars[r.id] && svc.id === 'tg' && !r.identityScoped) {
+      if (!eventMode && !state.pinAvatars[r.id] && svc.id === 'tg' && !r.identityScoped) {
         try {
           const pv = state.pinViews[r.id]
           if (pv) {
@@ -3450,7 +4639,7 @@ async function pollUnreadService(svc, job) {
       }
       if (r.preview && !verifiedPreview && !r.previewScoped) {
       state.lastMsgPreview[r.id] = restorePreviewAuthor(r.preview, (state.msgAuth || {})[r.id], r.messageId)
-      if (svc.id === 'tg' && !r.identityScoped && state.pinViews && state.pinViews[r.id]) {
+      if (svc.id === 'tg' && !eventMode && !r.identityScoped && state.pinViews && state.pinViews[r.id]) {
         try {
           const pv = state.pinViews[r.id]
           const lb = await job.wait(() => unreadGuestCall(pv, 'preview', () => grabViewLastMsg(pv, pin.url)))
@@ -3469,7 +4658,7 @@ async function pollUnreadService(svc, job) {
         } catch (e) {}
       } }
       job.check()
-      if (svc.id === 'max' && state.pinViews && state.pinViews[r.id]) {
+      if (svc.id === 'max' && !eventMode && state.pinViews && state.pinViews[r.id]) {
         try {
           const pv = state.pinViews[r.id]
           const lb = await job.wait(() => unreadGuestCall(pv, 'preview', () => grabViewLastMsgMax(pv, pin.url)))
@@ -3515,6 +4704,9 @@ async function pollUnreadService(svc, job) {
       if (fresh) {
         const total = (r.mentions || 0) + (r.count || 0) + (r.unread ? 1 : 0)
         const prev = state.prevUnread[r.id]
+        // Одно уведомление на переход unread 0→N: общий шлюз для событийного
+        // и страховочного проходов, поэтому дублей нет.
+        if (typeof eventFastpathNoteUnread === 'function') eventFastpathNoteUnread(r.id, prev, total)
         const prevAt = state.__prevLastMsgAt && state.__prevLastMsgAt[r.id] || 0
         const nowAt = state.lastMsgAt[r.id] || 0
         if (shouldBumpLiveAct(prev, total, prevAt, nowAt)) {
@@ -3826,19 +5018,23 @@ async function mmTabCounts() {
   }, 15000)
 }
 
-async function mmLastPosts(pinId) {
-  const taskKey = pinId ? 'mm:read' : 'mm:posts'
+async function mmLastPosts(pinId, onStart) {
+  const scopedIds = Array.isArray(pinId) ? pinId : null
+  const targetId = typeof pinId === 'string' ? pinId : null
+  const taskKey = targetId ? 'mm:read' : 'mm:posts'
   const recoveryView = state.svcViews.mm || svcViewFor('mm')
   if (recoverStaleMmGuest(recoveryView, taskKey)) return
   return runUnreadJob(taskKey, 'mm', async job => {
   const now = Date.now()
-  if (!pinId && state.mmChannelsAt && now - state.mmChannelsAt < 30000) return
+  if (!targetId && !scopedIds && state.mmChannelsAt && now - state.mmChannelsAt < 30000) return
   const wv = state.svcViews['mm'] || svcViewFor('mm')
   if (!wv) return
-  const mmFavs = favoritesOf('mm').filter(p => !pinId || p.id === pinId)
+  const mmFavs = favoritesOf('mm').filter(p => targetId ? p.id === targetId : !scopedIds || scopedIds.includes(p.id))
   if (!mmFavs.length) return
   try {
-    const out = await job.wait(() => unreadGuestCall(wv, taskKey, () => wv.executeJavaScript(`(async () => {
+    const out = await job.wait(() => unreadGuestCall(wv, taskKey, () => {
+      if (typeof onStart === 'function') onStart()
+      return wv.executeJavaScript(`(async () => {
       const H = { "X-Requested-With": "XMLHttpRequest" };
       try {
         const get = async path => {
@@ -3970,11 +5166,11 @@ async function mmLastPosts(pinId) {
         if (!current || current.id !== me.id) return '';
         return JSON.stringify({ uidCache: uidCache, res: res.filter(Boolean) });
       } catch (e) { return "" }
-    })()`)))
+    })()`) }))
     if (!out) return
     const d = JSON.parse(out)
     state.mmUserIds = d.uidCache || {}
-    if (!pinId) state.mmChannelsAt = now
+    if (!targetId && !scopedIds) state.mmChannelsAt = now
     for (const r of (d.res || [])) {
       mergeLastMessageTime(r.id, { at: r.at, dayOnly: false })
       state.mmPinCounts = state.mmPinCounts || {}
@@ -3989,7 +5185,7 @@ async function mmLastPosts(pinId) {
   } catch (e) {}
   // Full MM metadata walks all pinned routes and may include slow server-side
   // user/post lookups. Give the normal batch 45 s; targeted reads stay 4.5 s.
-  }, pinId ? 4500 : 45000)
+  }, targetId ? 4500 : 45000)
 }
 
 // Сортировка избранного сборной вкладки. Главное — время последнего сообщения
@@ -4276,6 +5472,47 @@ function __chatHubApplyCss(css) {
   return true
 }
 
+/* Телемост: глобальный рельс Яндекса слева. Его класс — _GlobalBarRoot_b9z08_5
+   (плюс .yamb-global-bar), поэтому прежний селектор [class^="GlobalBarRoot"]
+   не совпадал. insertCSS в этом Electron до гостя не доходит, поэтому правило
+   применяется тем же inline-механизмом __chatHubApplyCss, что и columnCss. */
+function ydxHideCssFor(serviceId) {
+  return serviceId === 'ydx'
+    ? '[class*="GlobalBarRoot"], .yamb-global-bar { display: none !important; }'
+    : ''
+}
+
+function applyYdxHideCss(wv, serviceId, attempt) {
+  if (!wv || wv.isConnected === false || typeof wv.executeJavaScript !== 'function') return false
+  const css = ydxHideCssFor(serviceId)
+  if (!css) return false
+  try {
+    const pending = wv.executeJavaScript('(' + __chatHubApplyCss.toString() + ')(' + JSON.stringify(css) + ')')
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+  } catch (e) { return false }
+  // SPA может отрисовать рельс позже; несколько повторов, как у columnCss.
+  const retry = Number.isFinite(attempt) && attempt > 0 ? attempt : 0
+  if (retry < 4) setTimeout(() => applyYdxHideCss(wv, serviceId, retry + 1), 2500)
+  return true
+}
+
+// Сервисная вкладка: подписка на обе точки готовности гостя. Функция ничего не
+// делает для tg/mm/max — их вид не меняется.
+function wireYdxHide(wv, serviceId) {
+  if (ydxHideCssFor(serviceId) === '') return false
+  const run = () => applyYdxHideCss(wv, serviceId, 0)
+  try { wv.addEventListener('dom-ready', run) } catch (e) {}
+  try { wv.addEventListener('did-finish-load', run) } catch (e) {}
+  run()
+  return true
+}
+
+// CSS для пин-вьюхи: собственные правила сервиса плюс скрытие рельса Телемоста.
+function columnCssForService(serviceId, ownCss) {
+  const own = String(ownCss == null ? '' : ownCss).trim()
+  return [own, ydxHideCssFor(serviceId)].filter(Boolean).join('\n')
+}
+
 // Mattermost: непрочитанные избранных каналов + ВСЕ личные сообщения.
 // li.unread = есть непрочитанное; в ЛИЧНЫХ чатах span.badge = число непрочитанных
 // сообщений (идёт в count), в каналах = число упоминаний (идёт в mentions).
@@ -4351,7 +5588,7 @@ async function __chatHubMmUnread(favs) {
 // по числовому peer-id из URL (#-5505486531) и по названию: точное → без
 // пунктуации/регистра → вхождение с любой стороны (пины бывают с полным именем
 // из шапки, строки — с коротким), при неоднозначности не матчуем.
-async function __chatHubTgUnread(favs, allowScroll) {
+async function __chatHubTgUnread(favs, allowScroll, options) {
   // Session-local, read-only webk identity mirror. Alias lookup never calls a
   // manager/RPC, persists an alias, or trusts display names/legacy tgPeerOf.
   const readAliases = () => {
@@ -4674,7 +5911,11 @@ async function __chatHubTgUnread(favs, allowScroll) {
   // virtual windows whose rows may have been recycled during the sweep.
   const observedRows = collect()
   const rows = await __chatHubScanRows(() => collect().map(r => ({ ...r, key: r.pid })), '.chatlist-parts', 'tg',
-    allowScroll && !favs.some(f => f.needDialogMetadata === true && /^https:\/\/web\.telegram\.org\/k\/#(?:@[A-Za-z0-9_]+|[1-9]\d*)$/.test(f.url || '')) && supH < 50 && favs.some(f => f.needAvatar || f.needUnread))
+    allowScroll && !favs.some(f => f.needDialogMetadata === true && /^https:\/\/web\.telegram\.org\/k\/#(?:@[A-Za-z0-9_]+|[1-9]\d*)$/.test(f.url || '')) && supH < 50 && favs.some(f => f.needAvatar || f.needUnread),
+    (options && options.scanMode) || 'full',
+    Number(options && options.sweepSteps) || 0,
+    Number(options && options.sweepBudgetMs) || 0,
+    Number(options && options.sweepStepMs) || 0)
   const norm = s => String(s || '').toLowerCase().replace(/[^a-zа-яё0-9]/g, '')
   const out = []
   for (const f of favs) {
@@ -4713,7 +5954,11 @@ async function __chatHubTgUnread(favs, allowScroll) {
         if (!ok) { pidStale = true; row = null; rowExact = false }
       }
     }
-    if (!row && !urlPid && !username && !pid && f.title) {
+    // Username pin without a verified identity: webk rows carry a numeric
+    // href/data-peer-id, so the '#@name' link match finds nothing. The unique
+    // exact-title fallback stays safe (duplicates/ambiguity never match) and
+    // is evidence-only: it caches no pid and no avatar for a fuzzy row.
+    if (!row && !urlPid && !pid && f.title) {
       const ft = String(f.title).trim()
       let cands = rows.filter(x => x.title.trim() === ft)
       const exactOnly = cands.length > 0
@@ -4875,39 +6120,75 @@ function formatMaxPreview(text, author) {
 // One short chunk per guest. Only a numeric cursor survives between calls;
 // observations/DOM snapshots belong to this response, never become falsely fresh.
 // collect() must synchronously copy values or detach rows before the next await.
-async function __chatHubScanRows(collect, selector, key, allowScroll) {
+// mode: 'full' (по умолчанию) — верхнее окно + прогрессивный sweep с возвратом
+// позиции; 'top' — только верхнее окно, список остаётся на 0. Top-режим нужен
+// TG/MAX с неполным покрытием: новый чат поднимается наверх, но если каждый
+// опрос уводит список в середину, наблюдатель и верхнее окно его не видят.
+// steps/timeBudget/stepDelay увеличивают покрытие одного прохода для
+// partial-сервисов: 20 шагов × 0.8 высоты дочитывают slow-lane строки, чтобы
+// весь список обходился за ≤5 мин при каденции SLOW_SWEEP_INTERVAL_MS.
+async function __chatHubScanRows(collect, selector, key, allowScroll, mode, steps, timeBudget, stepDelay) {
   const rows = new Map()
   const take = () => { for (const r of collect()) rows.set(r.key, r) }
   take()
   const focused = () => typeof document.hasFocus === 'function' && document.hasFocus()
   const scans = window.__hubVirtualScans || (window.__hubVirtualScans = {})
   const scan = scans[key] || (scans[key] = { cursor: 0, at: 0, busy: false })
-  if (!allowScroll || focused() || scan.busy || Date.now() - scan.at < 10000) return [...rows.values()]
+  const topOnly = mode === 'top'
+  // Глубина прохода: по умолчанию прежние 16 шагов / 2400 мс / 150 мс на шаг;
+  // partial-сервис передаёт увеличенный проход (20 шагов / 3300 мс) в рамках
+  // 4.5 с бюджета unread-задачи.
+  const stepLimit = Math.max(1, Math.min(64, Math.floor(Number(steps) || 16)))
+  const sweepMs = Math.max(1200, Math.min(4200, Number(timeBudget) || 2400))
+  const stepWait = Math.max(30, Math.min(1000, Math.floor(Number(stepDelay) || 150)))
+  // busy: по этому списку уже идёт другой проход — не двигаем чужую прокрутку.
+  if (!allowScroll || focused() || scan.busy) return [...rows.values()]
   const c = Array.from(document.querySelectorAll(selector)).find(c => {
     const r = c.getBoundingClientRect(); return r.width > 50 && r.height > 50
   })
   if (!c) return [...rows.values()]
   scan.busy = true
-  scan.at = Date.now()
-  const original = c.scrollTop, started = Date.now()
+  const original = c.scrollTop
   let expected = original
+  let touched = false
   const safe = () => !focused() && !window.__hubVirtualSweepBlocked && c.isConnected !== false && c.scrollTop === expected
-  const move = value => { c.scrollTop = value; expected = c.scrollTop; c.dispatchEvent(new Event('scroll', { bubbles: true })) }
+  const move = value => { c.scrollTop = value; expected = c.scrollTop; touched = true; c.dispatchEvent(new Event('scroll', { bubbles: true })) }
   try {
-    if (safe()) {
-      move(Math.min(scan.cursor, Math.max(0, c.scrollHeight - c.clientHeight)))
-      for (let step = 0; step < 16; step++) {
-        await new Promise(resolve => setTimeout(resolve, 150))
-        if (!safe()) break
-        take()
-        const next = Math.min(c.scrollTop + Math.max(1, c.clientHeight * 0.8), Math.max(0, c.scrollHeight - c.clientHeight))
-        scan.cursor = next <= c.scrollTop ? 0 : next
-        if (next <= c.scrollTop || step === 15 || Date.now() - started >= 2400) break
-        move(next)
+    // Верхнее окно списка читается в КАЖДОМ проходе с прокруткой и ДО проверки
+    // 10-секундного троттлинга: новое сообщение поднимает чат на самый верх, а
+    // прогрессивный cursor может стоять в десятках тысяч px ниже и дойти до нуля
+    // лишь через минуты. Троттлинг экономит только дорогой sweep; верхнее окно —
+    // один переход + 150 мс. В full-режиме позиция восстанавливается в finally.
+    if (safe() && c.scrollTop !== 0) {
+      move(0)
+      await new Promise(resolve => setTimeout(resolve, stepWait))
+      if (safe()) take()
+    }
+    // Top-режим остаётся наверху: прогрессивный sweep не выполняется, cursor/at
+    // не двигаются, исходная позиция не восстанавливается. Новые сообщения
+    // поднимают чат в это окно и читаются каждым опросом.
+    if (!topOnly) {
+      // Прогрессивный обход — по-прежнему не чаще раза в 10 с на список.
+      if (Date.now() - scan.at >= 10000 && safe()) {
+        scan.at = Date.now()
+        const started = Date.now()
+        move(Math.min(scan.cursor, Math.max(0, c.scrollHeight - c.clientHeight)))
+        for (let step = 0; step < stepLimit; step++) {
+          await new Promise(resolve => setTimeout(resolve, stepWait))
+          if (!safe()) break
+          take()
+          const next = Math.min(c.scrollTop + Math.max(1, c.clientHeight * 0.8), Math.max(0, c.scrollHeight - c.clientHeight))
+          scan.cursor = next <= c.scrollTop ? 0 : next
+          if (next <= c.scrollTop || step === stepLimit - 1 || Date.now() - started >= sweepMs) break
+          move(next)
+        }
       }
     }
   } finally {
-    try { if (safe()) move(original) } finally { scan.busy = false }
+    // Возврат позиции — только в full-режиме и если реально двигали:
+    // троттлингованный проход без верхнего окна (список уже на нуле) не должен
+    // слать лишний scroll. Top-режим оставляет список на 0 намеренно.
+    try { if (!topOnly && touched && safe()) move(original) } finally { scan.busy = false }
   }
   return [...rows.values()]
 }
@@ -5505,22 +6786,73 @@ function __chatHubMaxSleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+// Ничего из guest eval не должно удерживать следующий pin. Таймаут возвращается
+// как данные, а не бросается исключением: так push() публикует ровно один исход.
+function __chatHubMaxTimeout(phase) {
+  return { ok: false, code: 'MAX_CHAT_TIMEOUT', detail: { phase: String(phase || 'guest') } }
+}
+
+function __chatHubMaxWithin(promise, deadline, phase) {
+  const limit = Number(deadline) - Date.now()
+  if (!Number.isFinite(deadline)) return Promise.resolve(promise)
+  if (limit <= 0) return Promise.resolve(__chatHubMaxTimeout(phase))
+  return new Promise(resolve => {
+    let settled = false
+    const finish = value => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(__chatHubMaxTimeout(phase)), limit)
+    Promise.resolve(promise).then(finish, () => finish(null))
+  })
+}
+
+function __chatHubMaxDelay(ms, deadline, phase) {
+  if (Number.isFinite(deadline) && Date.now() >= Number(deadline)) return Promise.resolve(__chatHubMaxTimeout(phase))
+  return Number.isFinite(deadline)
+    ? __chatHubMaxWithin(__chatHubMaxSleep(ms), deadline, phase)
+    : __chatHubMaxSleep(ms)
+}
+
 // Ожидание переключения — порт live_browser.py (_wait_identity): до 25 попыток
 // по 200 мс, на каждой читается identity и сравнивается заголовок. Совпало —
 // успех; не совпало за весь бюджет — SWITCH_TIMEOUT с фактическим заголовком,
 // чтобы отчёт чата объяснял, что было открыто на самом деле.
-async function __chatHubMaxWaitSwitch(wv, expectedTitle) {
+async function __chatHubMaxWaitSwitch(wv, expectedTitle, deadline) {
+  // Optional fourth argument preserves legacy callers without a generation.
+  const current = typeof arguments[3] === 'function' ? arguments[3] : () => true
   const attempts = 25
   const intervalMs = 200
   const wanted = String(expectedTitle == null ? '' : expectedTitle).trim()
   let actual = ''
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    await __chatHubMaxSleep(intervalMs)
+    if (!current()) return __chatHubMaxTimeout('fenced')
+    const pause = await __chatHubMaxDelay(intervalMs, deadline, 'switch')
+    if (!current()) return __chatHubMaxTimeout('fenced')
+    if (pause && pause.code === 'MAX_CHAT_TIMEOUT') return pause
     let identity = null
-    try { identity = JSON.parse(String(await wv.executeJavaScript('(' + __chatHubMaxChatIdentity.toString() + ')()') || '')) } catch (e) { continue }
+    try {
+      if (!current()) return __chatHubMaxTimeout('fenced')
+      const pending = wv.executeJavaScript('(' + __chatHubMaxChatIdentity.toString() + ')()')
+      const raw = await __chatHubMaxJson(pending, deadline, 'switch')
+      if (!current()) return __chatHubMaxTimeout('fenced')
+      if (raw && raw.code === 'MAX_CHAT_TIMEOUT') return raw
+      identity = raw
+    } catch (e) { continue }
     if (!identity || typeof identity !== 'object') continue
     actual = typeof identity.title === 'string' ? identity.title.trim() : ''
     if (wanted && actual === wanted) {
+      return {
+        ok: true,
+        pathname: typeof identity.pathname === 'string' ? identity.pathname : '',
+        title: actual
+      }
+    }
+    // Локальная подпись длиннее удалённого: «Саша Тестовый» → «Саша».
+    // Принимаем её как открытый чат, только если она — префикс по границе слова.
+    if (wanted && actual && wanted.startsWith(actual + ' ')) {
       return {
         ok: true,
         pathname: typeof identity.pathname === 'string' ? identity.pathname : '',
@@ -5538,10 +6870,26 @@ async function __chatHubMaxWaitSwitch(wv, expectedTitle) {
 // префлайт сессии, гарантия загрузки страницы и однократный перезагруз ленты.
 
 // Ответ webview: JSON-строка или уже значение; мусор — null (не исключение).
-async function __chatHubMaxJson(promise) {
+async function __chatHubMaxJson(promise, deadline, phase) {
   try {
-    const value = await promise
+    const value = Number.isFinite(deadline)
+      ? await __chatHubMaxWithin(promise, deadline, phase || 'guest')
+      : await promise
+    if (value && value.code === 'MAX_CHAT_TIMEOUT') return value
     return typeof value === 'string' ? JSON.parse(value) : value
+  } catch (e) { return null }
+}
+
+// Constructing executeJavaScript is itself outside the Promise timeout: a native
+// guest can throw synchronously before returning its promise. Keep that boundary
+// inside one guarded helper for every preflight and restore call.
+async function __chatHubMaxEval(view, fn, deadline, phase, ...args) {
+  if (!view || typeof view.executeJavaScript !== 'function') return null
+  if (Number.isFinite(deadline) && Date.now() >= deadline) return __chatHubMaxTimeout(phase)
+  try {
+    const script = '(' + fn.toString() + ')(' + args.map(arg => JSON.stringify(arg)).join(', ') + ')'
+    const pending = view.executeJavaScript(script)
+    return await __chatHubMaxJson(pending, deadline, phase)
   } catch (e) { return null }
 }
 
@@ -5573,28 +6921,34 @@ function __chatHubMaxProbeView() {
   })
 }
 
-async function __chatHubMaxProbe(view) {
+async function __chatHubMaxProbe(view, deadline, phase) {
   if (!view || typeof view.executeJavaScript !== 'function') return null
-  const info = await __chatHubMaxJson(view.executeJavaScript('(' + __chatHubMaxProbeView.toString() + ')()'))
-  if (!info || typeof info !== 'object') return null
-  return {
-    href: typeof info.href === 'string' ? info.href : '',
-    historyRoots: Number(info.historyRoots) || 0,
-    rows: Number(info.rows) || 0
-  }
+  try {
+    const pending = view.executeJavaScript('(' + __chatHubMaxProbeView.toString() + ')()')
+    const info = await __chatHubMaxJson(pending, deadline, phase || 'history_root')
+    if (info && info.code === 'MAX_CHAT_TIMEOUT') return info
+    if (!info || typeof info !== 'object') return null
+    return {
+      href: typeof info.href === 'string' ? info.href : '',
+      historyRoots: Number(info.historyRoots) || 0,
+      rows: Number(info.rows) || 0
+    }
+  } catch (e) { return null }
 }
 
 // Выбор рабочего окна: приоритет — лента (historyRoots > 0), затем строки списка,
 // затем подключённое окно на web.max.ru. Подключённое, но ещё не загруженное окно
 // (about:blank) не считается мёртвым: его грузит гарантия загрузки ниже. Мёртвое —
 // отсутствующее или отключённое (isConnected === false).
-async function __chatHubMaxChooseView(candidates) {
+async function __chatHubMaxChooseView(candidates, deadline) {
   const list = Array.isArray(candidates) ? candidates : []
   const probed = []
   for (const item of list) {
     if (!item || !item.view || item.view.isConnected === false) continue
     if (typeof item.view.executeJavaScript !== 'function') continue
-    probed.push({ view: item.view, source: item.source, pinId: item.pinId, probe: await __chatHubMaxProbe(item.view) })
+    const probe = await __chatHubMaxProbe(item.view, deadline, 'view_probe')
+    if (probe && probe.code === 'MAX_CHAT_TIMEOUT') return { timeout: probe }
+    probed.push({ view: item.view, source: item.source, pinId: item.pinId, probe: probe })
   }
   if (!probed.length) return null
   const withHistory = probed.find(item => item.probe && item.probe.historyRoots > 0)
@@ -5610,17 +6964,23 @@ async function __chatHubMaxChooseView(candidates) {
 // Гарантия загрузки: окно отсутствует/стоит на about:blank — грузим корень MAX и
 // ждём готовности (readyState complete и есть строки списка или экран входа,
 // который дальше назовёт префлайт сессии). Бюджет — 15 с, как в требовании.
-async function __chatHubMaxEnsureLoaded(wv) {
+async function __chatHubMaxEnsureLoaded(wv, deadline) {
   if (!wv) return false
   if (/^https?:\/\/web\.max\.ru(\/|$|\?|#)/i.test(__chatHubMaxViewUrl(wv))) return true
   if (typeof wv.loadURL !== 'function') return false
   try {
+    if (Number.isFinite(deadline) && Date.now() >= deadline) return __chatHubMaxTimeout('load')
     const pending = wv.loadURL('https://web.max.ru/')
-    if (pending && typeof pending.then === 'function') await pending
+    const loaded = Number.isFinite(deadline)
+      ? await __chatHubMaxJson(pending, deadline, 'load')
+      : await pending
+    if (loaded && loaded.code === 'MAX_CHAT_TIMEOUT') return loaded
   } catch (e) { return false }
   for (let attempt = 0; attempt < 75; attempt += 1) {
-    await __chatHubMaxSleep(200)
-    const info = await __chatHubMaxJson(wv.executeJavaScript('(' + __chatHubMaxSession.toString() + ')()'))
+    const pause = await __chatHubMaxDelay(200, deadline, 'load')
+    if (pause && pause.code === 'MAX_CHAT_TIMEOUT') return pause
+    const info = await __chatHubMaxEval(wv, __chatHubMaxSession, deadline, 'session')
+    if (info && info.code === 'MAX_CHAT_TIMEOUT') return info
     if (!info) continue
     if (info.readyState === 'complete' &&
         (Number(info.rows) > 0 || Number(info.cells) > 0 || info.state === 'auth')) return true
@@ -5629,27 +6989,43 @@ async function __chatHubMaxEnsureLoaded(wv) {
 }
 
 // Сколько корней ленты нарисовано сейчас; null — пробу снять не удалось.
-async function __chatHubMaxHistoryRoots(wv) {
-  const probe = await __chatHubMaxProbe(wv)
+async function __chatHubMaxHistoryRoots(wv, deadline) {
+  const probe = await __chatHubMaxProbe(wv, deadline, 'history_root')
+  if (probe && probe.code === 'MAX_CHAT_TIMEOUT') return probe
   return probe ? probe.historyRoots : null
+}
+
+// Direct navigation is allowed only for an exact pinned MAX numeric path.
+function __chatHubMaxPinnedPath(raw) {
+  try {
+    const url = new URL(String(raw || ''))
+    if (url.protocol !== 'https:' || url.hostname !== 'web.max.ru' || url.port || url.username || url.password || url.search || url.hash || !/^\/-?\d+$/.test(url.pathname)) return ''
+    return url.pathname
+  } catch { return '' }
 }
 
 // Однократный перезагруз URL пина после пустой ленты: loadURL и одно ожидание
 // появления корня в пределах бюджета (10 с в приложении). Не цикл: вызывается
 // ровно один раз на чат.
-async function __chatHubMaxReloadHistory(wv, url, budgetMs) {
+async function __chatHubMaxReloadHistory(wv, url, budgetMs, deadline) {
   if (!wv || typeof wv.loadURL !== 'function') return 0
+  const budget = Number(budgetMs) > 0 ? Number(budgetMs) : 10000
+  const reloadDeadline = Number.isFinite(deadline)
+    ? Math.min(Number(deadline), Date.now() + budget)
+    : Date.now() + budget
   try {
     const pending = wv.loadURL(String(url || 'https://web.max.ru/'))
-    if (pending && typeof pending.then === 'function') await pending
+    const loaded = await __chatHubMaxJson(pending, reloadDeadline, 'history_root')
+    if (loaded === null) return 0
+    if (loaded && loaded.code === 'MAX_CHAT_TIMEOUT') return loaded
   } catch (e) { return 0 }
-  const budget = Number(budgetMs) > 0 ? Number(budgetMs) : 10000
-  const deadline = Date.now() + budget
   for (;;) {
-    await __chatHubMaxSleep(250)
-    const roots = await __chatHubMaxHistoryRoots(wv)
+    const pause = await __chatHubMaxDelay(250, reloadDeadline, 'history_wait')
+    if (pause && pause.code === 'MAX_CHAT_TIMEOUT') return pause
+    const roots = await __chatHubMaxHistoryRoots(wv, reloadDeadline)
+    if (roots && roots.code === 'MAX_CHAT_TIMEOUT') return roots
     if (Number(roots) > 0) return Number(roots)
-    if (Date.now() >= deadline) return 0
+    if (Date.now() >= reloadDeadline) return 0
   }
 }
 
@@ -5668,14 +7044,94 @@ async function __chatHubCollectMaxHistory(requestJson) {
     const value = typeof requestJson === 'string' ? JSON.parse(requestJson) : requestJson
     request = value && typeof value === 'object' ? value : null
   } catch (e) { request = null }
+  // MAX wire follows the bounded queue/ack shape used by the TG candidate.
+  // The worker runs in this shell; no native Promise is physically cancelled.
+  if (request && request.action && request._wireWorker !== true) {
+    const chat = Array.isArray(request.chats) && request.chats.length === 1 ? request.chats[0] : null
+    const pinId = chat && String(chat.pinId)
+    if (typeof window === 'undefined' || !chat || !pinId || request.schemaVersion !== 2 || request.scope !== 'all_history' ||
+        !Number.isSafeInteger(request.cutoffMs) || typeof request.runId !== 'string' || !request.runId ||
+        typeof request.generation !== 'string' || !request.generation) {
+      return JSON.stringify({ runId: request.runId || '', error: 'MAX_REQUEST_INVALID' })
+    }
+    const runs = window.chathubMaxWireRuns || (window.chathubMaxWireRuns = new Map())
+    if (!['start', 'poll', 'cancel'].includes(request.action)) return JSON.stringify({ runId: request.runId, error: 'MAX_REQUEST_INVALID' })
+    let session = runs.get(pinId)
+    if (request.action === 'cancel') {
+      if (session && session.runId === request.runId && session.generation === request.generation) {
+        session.cancelled = true
+        session.queue.length = 0
+        const active = window.chathubMaxRunState
+        if (active && active.runId === request.runId && active.generation === request.generation) {
+          active.active = false
+          active.readPrefix = null
+          window.chathubMaxRunState = null
+        }
+      }
+      return JSON.stringify({ runId: request.runId, generation: request.generation, cancelled: true })
+    }
+    if (request.action === 'start') {
+      if (session && (session.runId !== request.runId || session.generation !== request.generation)) {
+        session.cancelled = true
+        if (session.pendingGuest > 0) return JSON.stringify({ runId: request.runId, generation: request.generation, error: 'MAX_PREVIOUS_GUEST_PENDING' })
+      }
+      if (!session || session.runId !== request.runId || session.generation !== request.generation) {
+        session = { runId: request.runId, generation: request.generation, cutoffMs: request.cutoffMs,
+          cancelled: false, pendingGuest: 0, queue: [], seq: 0, result: null }
+        runs.set(pinId, session)
+        const workerRequest = { ...request, action: null, _wireWorker: true }
+        Promise.resolve(__chatHubCollectMaxHistory(workerRequest)).then(value => {
+          let payload = null
+          try { payload = typeof value === 'string' ? JSON.parse(value) : value } catch (e) {}
+          const item = payload && Array.isArray(payload.chats) ? payload.chats[0] : null
+          session.result = item ? { status: item.status, code: item.code, acquisition: item.acquisition,
+            reasons: item.reasons, counts: item.counts, eof: item.eof, snapshot: item.snapshot, dimensions: item.dimensions }
+            : { status: 'error', code: 'MAX_COLLECT_FAILED', acquisition: 'error' }
+        }, () => { session.result = { status: 'error', code: 'MAX_COLLECT_FAILED', acquisition: 'error' } })
+      }
+    }
+    session = runs.get(pinId)
+    if (!session || session.runId !== request.runId || session.generation !== request.generation || session.cutoffMs !== request.cutoffMs) {
+      return JSON.stringify({ runId: request.runId, generation: request.generation, error: 'MAX_RUN_MISMATCH' })
+    }
+    if (Number.isSafeInteger(request.ack) && session.queue.length && session.queue[0].seq === request.ack) session.queue.shift()
+    if (session.queue.length) return JSON.stringify({ runId: session.runId, generation: session.generation, cutoffMs: session.cutoffMs, batch: session.queue[0] })
+    if (session.result) return JSON.stringify({ runId: session.runId, generation: session.generation, cutoffMs: session.cutoffMs, result: session.result })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    return JSON.stringify({ runId: session.runId, generation: session.generation, cutoffMs: session.cutoffMs, pending: true })
+  }
+  report.runId = request && typeof request.runId === 'string' ? request.runId : ''
+  report.generation = request && typeof request.generation === 'string' ? request.generation : ''
   const list = request && Array.isArray(request.chats) ? request.chats : []
-  // Бюджет ожидания ленты после перезагруза. Приложение его не передаёт (10 с);
-  // тесты задают меньше, чтобы отказ не ждал полный бюджет.
+  // MAX получает отдельный бюджет на каждый pin. timeoutMs оставлен как
+  // совместимый вход main.js; chatTimeoutMs позволяет тестам и будущим вызовам
+  // явно задать именно per-chat deadline.
+  const requestedChatTimeout = request && Number(request.chatTimeoutMs)
+  const chatTimeoutMs = Math.min(60000, Math.max(100, Number.isFinite(requestedChatTimeout) && requestedChatTimeout > 0 ? requestedChatTimeout : 30000))
   const historyWaitMs = request && Number(request.historyWaitMs) > 0 ? Number(request.historyWaitMs) : 10000
-  // detail попадает в отчёт чата: при SWITCH_TIMEOUT это expected/actual, по
-  // которым видно, какой чат реально был открыт. diag — DOM-диагностика
-  // чтения, её несёт только первый MAX-чат, чтобы отчёт не раздувался.
-  const push = (chat, status, code, messages, detail, diag, coverage) => {
+  const progressStats = { done: 0, ok: 0, skipped: 0, errors: 0 }
+  // Host-batch calls are isolated per pin; main owns their aggregate progress.
+  const notifyProgress = (chat, status) => {
+    progressStats.done += 1
+    if (status === 'ok') progressStats.ok += 1
+    else if (status === 'skipped') progressStats.skipped += 1
+    else progressStats.errors += 1
+    try {
+      if (request && request.hostBatch === true) return
+      if (typeof window !== 'undefined' && window.hub && typeof window.hub.mcpPrefetchProgress === 'function') {
+        const pending = window.hub.mcpPrefetchProgress({
+          service: 'max', pinId: chat && chat.pinId !== undefined ? String(chat.pinId) : '',
+          done: progressStats.done, total: list.length, ok: progressStats.ok,
+          skipped: progressStats.skipped, errors: progressStats.errors,
+          current: String(chat && chat.title != null ? chat.title : '').trim()
+        })
+        // Progress is observational UI telemetry. Never make a guest batch wait
+        // for an IPC bridge that can reject or never settle.
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+      }
+    } catch (e) {}
+  }
+  const push = async (chat, status, code, messages, detail, diag, coverage, outcome) => {
     const entry = {
       pinId: chat && chat.pinId !== undefined ? chat.pinId : null,
       status: status,
@@ -5683,17 +7139,74 @@ async function __chatHubCollectMaxHistory(requestJson) {
       // window — разметка без прокручиваемого контейнера; full — глубина
       // достигнута или запаса прокрутки нет; truncated — возможный срез:
       // ровно 30 обёрток при запасе не меньше 4 px.
-      coverage: coverage === 'full' || coverage === 'truncated' ? coverage : 'window',
+      coverage: 'truncated',
+      truncated: true,
+      acquisition: status === 'error' ? 'error' : 'unknown',
+      eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+      snapshot: { proven: false, method: 'unverified_dom' },
+      dimensions: { messages: 'unknown', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' },
+      reasons: ['MAX_SOURCE_COMPLETENESS_UNPROVEN'],
       messages: Array.isArray(messages) ? messages : []
     }
+    if (outcome && outcome.acquisition === 'partial') entry.acquisition = 'partial'
+    if (outcome && Array.isArray(outcome.reasons)) entry.reasons = entry.reasons.concat(outcome.reasons)
+    if (outcome && outcome.counts) entry.counts = outcome.counts
+    if (outcome && Array.isArray(outcome.overlapEvidence)) entry.overlapEvidence = outcome.overlapEvidence
+    if (outcome && outcome.observationJournal) entry.observationJournal = outcome.observationJournal
     if (detail && typeof detail === 'object') {
-      entry.detail = {
-        expected: String(detail.expected == null ? '' : detail.expected),
-        actual: String(detail.actual == null ? '' : detail.actual)
-      }
+      entry.detail = {}
+      if (detail.phase) entry.detail.phase = String(detail.phase)
+      if (detail.expected !== undefined) entry.detail.expected = String(detail.expected == null ? '' : detail.expected)
+      if (detail.actual !== undefined) entry.detail.actual = String(detail.actual == null ? '' : detail.actual)
     }
     if (diag && typeof diag === 'object') entry.diag = diag
     report.chats.push(entry)
+    notifyProgress(chat, status)
+  }
+  const timeoutAll = async timeout => {
+    const detail = timeout && timeout.detail && typeof timeout.detail === 'object'
+      ? timeout.detail
+      : { phase: 'preflight' }
+    for (const chat of list) await push(chat, 'error', 'MAX_CHAT_TIMEOUT', null, detail)
+  }
+  if (!request || request.scope !== 'all_history' || !Number.isSafeInteger(request.cutoffMs) ||
+      typeof request.runId !== 'string' || !request.runId) {
+    for (const chat of list) await push(chat, 'error', 'MAX_REQUEST_INVALID')
+    return JSON.stringify(report)
+  }
+  // One active shell-side generation per MAX collector. An already issued
+  // executeJavaScript promise cannot be cancelled; check this token at every
+  // boundary we own and never claim it interrupts a native guest call.
+  const runToken = { runId: request.runId, generation: typeof request.generation === 'string' ? request.generation : '', active: true, readPrefix: null }
+  const runWindow = typeof window !== 'undefined' ? window : null
+  const wireSession = request._wireWorker === true && runWindow && runWindow.chathubMaxWireRuns
+    ? runWindow.chathubMaxWireRuns.get(String(list[0] && list[0].pinId)) : null
+  if (request._wireWorker === true && (!wireSession || wireSession.runId !== request.runId || wireSession.generation !== request.generation)) return JSON.stringify(report)
+  if (runWindow) {
+    if (runWindow.chathubMaxRunState) runWindow.chathubMaxRunState.active = false
+    runWindow.chathubMaxRunState = runToken
+  }
+  const runCurrent = () => (!wireSession || (!wireSession.cancelled && runWindow.chathubMaxWireRuns.get(String(list[0].pinId)) === wireSession)) &&
+    (!runWindow || (runWindow.chathubMaxRunState === runToken && runToken.active))
+  // Keep the guard at the actual invocation boundary even inside older nested
+  // helpers, without changing their legacy signatures or serializing callbacks.
+  const guardedViews = new WeakMap()
+  const guardView = view => {
+    if (!view || (typeof view !== 'object' && typeof view !== 'function')) return view
+    if (guardedViews.has(view)) return guardedViews.get(view)
+    const guarded = new Proxy(view, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target)
+        if (typeof value !== 'function') return value
+        if (key === 'executeJavaScript' || key === 'loadURL') {
+          return (...args) => runCurrent() ? value.apply(target, args) : Promise.resolve(__chatHubMaxTimeout('fenced'))
+        }
+        return value.bind(target)
+      }
+    })
+    guardedViews.set(view, guarded)
+    guardedViews.set(guarded, guarded)
+    return guarded
   }
   // Ровно одна строка состояния сессии на отчёт: «сессия ок», «сессия завершена»
   // или «состояние неизвестно» (последнее не блокирует сбор).
@@ -5729,7 +7242,7 @@ async function __chatHubCollectMaxHistory(requestJson) {
   const addCandidate = (view, source, pinId) => {
     if (!view || seenViews.has(view)) return
     seenViews.add(view)
-    candidates.push({ view: view, source: source, pinId: pinId || null })
+    candidates.push({ view: guardView(view), source: source, pinId: pinId || null })
   }
   const activePin = appState && appState.activePinId ? pins.find(pin => pin && pin.id === appState.activePinId) : null
   if (activePin && activePin.serviceId === 'max') addCandidate(pinViews[activePin.id], 'pin', activePin.id)
@@ -5740,39 +7253,110 @@ async function __chatHubCollectMaxHistory(requestJson) {
   addCandidate(appState && appState.svcViews ? appState.svcViews.max : null, 'service', null)
 
   // Живого окна нет вовсе — сбор невозможен, отчёт остаётся схемой.
-  const picked = await __chatHubMaxChooseView(candidates)
+  const preflightDeadline = Date.now() + chatTimeoutMs
+  const picked = await __chatHubMaxChooseView(candidates, preflightDeadline)
+  if (!runCurrent()) return JSON.stringify(report)
+  if (picked && picked.timeout) {
+    setView(null, null, 0)
+    setSession('unknown', null)
+    await timeoutAll(picked.timeout)
+    return JSON.stringify(report)
+  }
   if (!picked) {
     setView(null, null, 0)
     setSession('unknown', null)
-    for (const chat of list) push(chat, 'error', 'MAX_VIEW_MISSING')
+    for (const chat of list) await push(chat, 'error', 'MAX_VIEW_MISSING')
     return JSON.stringify(report)
   }
-  const wv = picked.view
+  const wv = guardView(picked.view)
   // Гарантия загрузки: about:blank и выгруженная вкладка дают пустой DOM, который
   // иначе выглядит как «корней 0» при живом MAX.
   const wasOnMax = /^https?:\/\/web\.max\.ru(\/|$|\?|#)/i.test(__chatHubMaxViewUrl(wv))
-  const ready = await __chatHubMaxEnsureLoaded(wv)
+  const ready = await __chatHubMaxEnsureLoaded(wv, preflightDeadline)
+  if (!runCurrent()) return JSON.stringify(report)
+  if (ready && ready.code === 'MAX_CHAT_TIMEOUT') {
+    setView(null, picked.pinId, 0)
+    setSession('unknown', null)
+    await timeoutAll(ready)
+    return JSON.stringify(report)
+  }
   if (!ready) {
     setView(null, picked.pinId, 0)
     setSession('unknown', null)
-    for (const chat of list) push(chat, 'error', 'MAX_VIEW_MISSING')
+    for (const chat of list) await push(chat, 'error', 'MAX_VIEW_MISSING')
     return JSON.stringify(report)
   }
   // Лента после загрузки: число корней в отчёте должно быть фактическим.
-  const viewProbe = wasOnMax ? picked.probe : await __chatHubMaxProbe(wv)
+  const viewProbe = wasOnMax ? picked.probe : await __chatHubMaxProbe(wv, preflightDeadline, 'view_probe')
+  if (viewProbe && viewProbe.code === 'MAX_CHAT_TIMEOUT') {
+    setView(null, picked.pinId, 0)
+    setSession('unknown', null)
+    await timeoutAll(viewProbe)
+    return JSON.stringify(report)
+  }
   setView(picked.source, picked.pinId, viewProbe ? viewProbe.historyRoots : 0)
   // Префлайт сессии: экран входа — не «битая разметка» и не «чат не найден».
   // «Неизвестно» (документ не догружен) сбор не блокирует.
-  const session = await __chatHubMaxJson(wv.executeJavaScript('(' + __chatHubMaxSession.toString() + ')()'))
-  setSession(session && session.state === 'auth' ? 'auth' : session && session.state === 'ok' ? 'ok' : 'unknown', session)
-  if (report.session.state === 'auth') {
-    for (const chat of list) push(chat, 'error', 'MAX_SESSION_LOST')
+  const session = await __chatHubMaxEval(wv, __chatHubMaxSession, preflightDeadline, 'session')
+  if (!runCurrent()) return JSON.stringify(report)
+  if (session && session.code === 'MAX_CHAT_TIMEOUT') {
+    setSession('unknown', null)
+    await timeoutAll(session)
     return JSON.stringify(report)
   }
-  const call = (fn, ...args) => wv.executeJavaScript('(' + fn.toString() + ')(' + args.map(arg => JSON.stringify(arg)).join(', ') + ')')
+  setSession(session && session.state === 'auth' ? 'auth' : session && session.state === 'ok' ? 'ok' : 'unknown', session)
+  if (report.session.state === 'auth') {
+    for (const chat of list) await push(chat, 'error', 'MAX_SESSION_LOST')
+    return JSON.stringify(report)
+  }
+  // Only the five primitive fields emitted by the current MAX DOM reader are
+  // accepted. Internal messageId/timestamp/links are derived later, not trusted
+  // as guest source IDs. Inspect own descriptors without invoking getters.
+  function normalizeMaxObservation(value) {
+    try {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return { record: null, unsupported: true }
+      const proto = Object.getPrototypeOf(value)
+      let unsupported = proto !== null && Object.getPrototypeOf(proto) !== null
+      const descriptors = Object.getOwnPropertyDescriptors(value)
+      const allowed = ['text', 'author', 'date', 'time', 'dayOnly']
+      const record = Object.create(null)
+      for (const key of Reflect.ownKeys(descriptors)) {
+        if (typeof key !== 'string' || !allowed.includes(key)) { unsupported = true; continue }
+        const descriptor = descriptors[key]
+        if (!Object.hasOwn(descriptor, 'value')) { unsupported = true; continue }
+        const item = descriptor.value
+        const valid = key === 'dayOnly' ? typeof item === 'boolean'
+          : (typeof item === 'string' || ((key === 'date' || key === 'time') && item === null))
+        if (!valid) { unsupported = true; continue }
+        record[key] = item
+      }
+      for (const key of allowed) if (!Object.hasOwn(record, key)) unsupported = true
+      return { record, unsupported }
+    } catch (e) { return { record: null, unsupported: true } }
+  }
+  const call = (fn, ...args) => {
+    if (!runCurrent()) return Promise.resolve(__chatHubMaxTimeout('fenced'))
+    if (fn === __chatHubMaxReadWindow) {
+      // Filter inside the guest before its result crosses back into the shell.
+      // Diagnostics are deliberately discarded: DOM samples can contain text.
+      const script = '(function __chatHubMaxReadWindow(cutoff){try{const read=(' + fn.toString() + '), stamp=(' + __chatHubMaxStamp.toString() + '), normalize=(' + normalizeMaxObservation.toString() + ');' +
+        'const raw=JSON.parse(read(false));if(!raw||raw.ok!==true)return JSON.stringify({ok:false,code:raw&&raw.code==="HISTORY_EMPTY"?"HISTORY_EMPTY":"MALFORMED_DOM"});' +
+        'let excluded=0,unsupported=false;const messages=[];for(const item of Array.isArray(raw.messages)?raw.messages:[]){' +
+        'const n=normalize(item);if(n.unsupported)unsupported=true;if(!n.record)continue;const v=n.record;const s=stamp(v.date,v.time,v.dayOnly);const ms=s?Date.parse(s):NaN;' +
+        'if(Number.isFinite(ms)&&ms>cutoff){excluded++;continue}messages.push(v)}' +
+        'return JSON.stringify({ok:true,messages,excludedAfterCutoff:excluded,unsupportedFields:unsupported})}catch(e){return JSON.stringify({ok:false,code:"MALFORMED_DOM"})}})(' + JSON.stringify(request.cutoffMs) + ')'
+      return wv.executeJavaScript(script)
+    }
+    return wv.executeJavaScript('(' + fn.toString() + ')(' + args.map(arg => JSON.stringify(arg)).join(', ') + ')')
+  }
   const json = __chatHubMaxJson
+  const isChatTimeout = value => !!(value && value.code === 'MAX_CHAT_TIMEOUT')
   // Исходный чат запоминаем ДО первого переключения: путь и заголовок.
-  const before = await json(call(__chatHubMaxChatIdentity))
+  const before = await __chatHubMaxEval(wv, __chatHubMaxChatIdentity, preflightDeadline, 'restore')
+  if (isChatTimeout(before)) {
+    await timeoutAll(before)
+    return JSON.stringify(report)
+  }
   const original = {
     pathname: before && typeof before.pathname === 'string' ? before.pathname : '',
     title: before && typeof before.title === 'string' ? before.title.trim() : ''
@@ -5781,20 +7365,55 @@ async function __chatHubCollectMaxHistory(requestJson) {
   // Трасса скроллера — ровно одна на отчёт: у первого MAX-чата, который дошёл
   // до обхода ленты. По ней видно, двигается ли контейнер и меняется ли окно.
   let traceSeen = false
+  let identityChanged = false
   for (const chat of list) {
+    if (!runCurrent()) return JSON.stringify(report)
+    if (identityChanged) { await push(chat, 'error', 'MAX_IDENTITY_CHANGED'); continue }
+    const deadline = Date.now() + chatTimeoutMs
+    const remaining = () => Math.max(0, deadline - Date.now())
+    const evalChat = async (fn, phase, ...args) => {
+      if (!runCurrent() || remaining() <= 0) return __chatHubMaxTimeout(!runCurrent() ? 'fenced' : phase)
+      let pending
+      try { pending = call(fn, ...args) } catch (e) { return null }
+      if (wireSession) {
+        wireSession.pendingGuest += 1
+        Promise.resolve(pending).then(() => { wireSession.pendingGuest -= 1 }, () => { wireSession.pendingGuest -= 1 })
+      }
+      const value = await json(pending, deadline, phase)
+      return runCurrent() ? value : __chatHubMaxTimeout('fenced')
+    }
+    const timeoutPush = async timeout => push(chat, 'error', 'MAX_CHAT_TIMEOUT', null, timeout && timeout.detail)
     const title = String(chat && chat.title != null ? chat.title : '').trim()
-    if (!title) { push(chat, 'error', 'CHAT_NOT_FOUND'); continue }
+    if (!title) { await push(chat, 'error', 'CHAT_NOT_FOUND'); continue }
     // Переключение — клик по button.cell, как в проверенном коннекторе MAX.
     // Неоднозначность и отсутствие строки — разные коды, клика нет.
-    const opened = await json(call(__chatHubMaxClickRow, title, state.maxRemoteTitle && state.maxRemoteTitle[chat.pinId] || ''))
+    const opened = await evalChat(__chatHubMaxClickRow, 'switch', title, state.maxRemoteTitle && state.maxRemoteTitle[chat.pinId] || '')
+    if (isChatTimeout(opened)) { await timeoutPush(opened); continue }
+    let switched = null
     if (!opened || opened.ok !== true) {
-      const code = opened && opened.code === 'MULTIPLE_CHATS' ? 'MULTIPLE_CHATS' : 'CHAT_NOT_FOUND'
-      push(chat, 'error', code)
-      continue
+      if (opened && opened.code === 'MULTIPLE_CHATS') { await push(chat, 'error', 'MULTIPLE_CHATS'); continue }
+      // Virtualized lists may not contain an authorized pinned chat. Navigate
+      // only to its exact MAX path, then verify both pathname and header before
+      // reading anything; never guess among ambiguous rows.
+      const expectedPath = __chatHubMaxPinnedPath(chat && chat.url)
+      if (!expectedPath || !runCurrent()) { await push(chat, 'error', 'CHAT_NOT_FOUND'); continue }
+      const roots = await __chatHubMaxReloadHistory(wv, chat.url, historyWaitMs, deadline)
+      if (!runCurrent()) return JSON.stringify(report)
+      if (isChatTimeout(roots)) { await timeoutPush(roots); continue }
+      if (!(Number(roots) > 0)) { await push(chat, 'error', 'CHAT_NOT_FOUND'); continue }
+      switched = await __chatHubMaxWaitSwitch(wv, title, deadline, runCurrent)
+      if (!runCurrent()) return JSON.stringify(report)
+      if (isChatTimeout(switched)) { await timeoutPush(switched); continue }
+      if (!switched || switched.ok !== true || switched.pathname !== expectedPath) {
+        await push(chat, 'error', 'MAX_IDENTITY_CHANGED'); continue
+      }
+    } else {
+      switched = await __chatHubMaxWaitSwitch(wv, title, deadline, runCurrent)
     }
-    const switched = await __chatHubMaxWaitSwitch(wv, title)
+    if (!runCurrent()) return JSON.stringify(report)
+    if (isChatTimeout(switched)) { await timeoutPush(switched); continue }
     if (!switched || switched.ok !== true) {
-      push(chat, 'error', 'SWITCH_TIMEOUT', null, {
+      await push(chat, 'error', 'SWITCH_TIMEOUT', null, {
         expected: title,
         actual: switched && typeof switched.actual === 'string' ? switched.actual : ''
       })
@@ -5802,108 +7421,285 @@ async function __chatHubCollectMaxHistory(requestJson) {
     }
     // MAX дорисовывает ленту после внутренней навигации не мгновенно: короткая
     // пауза только при реальной смене пути, чтобы не прочитать прошлое окно.
-    if (switched.pathname && switched.pathname !== original.pathname) await __chatHubMaxSleep(250)
+    if (switched.pathname && switched.pathname !== original.pathname) {
+      const pause = await __chatHubMaxDelay(250, deadline, 'switch')
+      if (!runCurrent()) return JSON.stringify(report)
+      if (isChatTimeout(pause)) { await timeoutPush(pause); continue }
+    }
     // Лента могла не отрисоваться вовсе. Один перезагруз URL пина и одно
     // повторное ожидание (не цикл): пустая лента — отдельный код, а не
     // MALFORMED_DOM/CHAT_NOT_FOUND.
-    let roots = await __chatHubMaxHistoryRoots(wv)
-    if (roots === 0) roots = await __chatHubMaxReloadHistory(wv, chat && chat.url, historyWaitMs)
+    let roots = await __chatHubMaxHistoryRoots(wv, deadline)
+    if (!runCurrent()) return JSON.stringify(report)
+    if (isChatTimeout(roots)) { await timeoutPush(roots); continue }
+    if (roots === 0) roots = await __chatHubMaxReloadHistory(wv, chat && chat.url, historyWaitMs, deadline)
+    if (!runCurrent()) return JSON.stringify(report)
+    if (isChatTimeout(roots)) { await timeoutPush(roots); continue }
     if (roots === 0) {
-      push(chat, 'error', 'HISTORY_ROOT_MISSING')
+      await push(chat, 'error', 'HISTORY_ROOT_MISSING')
       continue
     }
     // Лента: в документе MAX два '.scrollable.scrollListScrollable' — список
     // чатов (индекс 0, без сообщений) и лента (индекс 1, с .messageWrapper).
     // Контейнеров нет вовсе — прежнее однооконное чтение (разметка без
     // виртуализации), покрытие остаётся 'window'.
-    const feedMetrics = await json(call(__chatHubMaxFeedMetrics))
+    const feedMetrics = await evalChat(__chatHubMaxFeedMetrics, 'feed_read')
+    if (isChatTimeout(feedMetrics)) { await timeoutPush(feedMetrics); continue }
     if (feedMetrics && feedMetrics.ok !== true && feedMetrics.code === 'HISTORY_ROOT_MISSING') {
-      push(chat, 'error', 'HISTORY_ROOT_MISSING')
+      await push(chat, 'error', 'HISTORY_ROOT_MISSING')
       continue
     }
     const measured = !!(feedMetrics && feedMetrics.ok === true)
-    // Граница глубины — та же, что у моста (depthDays из конфига).
-    const windowStartMs = request && Number.isFinite(request.windowStartMs) ? Number(request.windowStartMs) : null
+    // A DOM boundary or legacy depth cannot prove source EOF/snapshot.
+    const windowStartMs = null
     // DOM-диагностику берём только у первого прочитанного MAX-чата: она
     // отвечает на вопрос «какие капсулы и мета реально в DOM».
     let diag = null
-    // Накопитель окон. В узкой панели MAX рендерит только окно вокруг
-    // scrollTop, поэтому лента читается шагами сверху вниз, а перекрывающиеся
-    // окна склеиваются по подписи (дата+время+автор+первые 80 символов текста).
-    // Одинаковый текст в разное время даёт разные подписи и не теряется.
+    // Only a unique proper suffix/prefix alignment with at least two distinct
+    // full-record anchors is used. A whole-window match or multiple alignments
+    // is ambiguous, so all observations are retained. This is a model-based
+    // inference, not proof of MAX source identity or snapshot consistency.
     const collected = []
-    const seenMessages = new Set()
-    const messageKey = item => [
-      String(item && item.date != null ? item.date : ''),
-      String(item && item.time != null ? item.time : ''),
-      String(item && item.author != null ? item.author : ''),
-      String(item && item.text != null ? item.text : '').slice(0, 80)
-    ].join('\u0001')
-    const addWindow = windowData => {
-      const items = Array.isArray(windowData && windowData.messages) ? windowData.messages : []
-      for (const item of items) {
-        if (!item || typeof item !== 'object') continue
-        const key = messageKey(item)
-        if (seenMessages.has(key)) continue
-        seenMessages.add(key)
-        collected.push(item)
-      }
+    const overlapEvidence = []
+    const observationWindows = []
+    let excludedWindowObservations = 0
+    let unsupportedFieldsSeen = false
+    const sanitizeFrame = frame => {
+      try {
+        if (!frame || typeof frame !== 'object') return null
+        const descriptors = Object.getOwnPropertyDescriptors(frame)
+        const data = key => Object.hasOwn(descriptors, key) && Object.hasOwn(descriptors[key], 'value') ? descriptors[key].value : undefined
+        if (data('ok') !== true) return { ok: false, code: data('code') === 'HISTORY_EMPTY' ? 'HISTORY_EMPTY' : 'MALFORMED_DOM' }
+        const raw = data('messages')
+        if (!Array.isArray(raw)) return { ok: false, code: 'MALFORMED_DOM' }
+        const lengthDescriptor = Object.getOwnPropertyDescriptor(raw, 'length')
+        const length = lengthDescriptor && lengthDescriptor.value
+        if (!Number.isSafeInteger(length) || length < 0 || length > 2048) return { ok: false, code: 'MAX_RESOURCE_LIMIT' }
+        const entries = Object.getOwnPropertyDescriptors(raw)
+        const extraArrayKeys = Reflect.ownKeys(entries).some(key => key !== 'length' &&
+          (typeof key !== 'string' || !/^(0|[1-9]\d*)$/.test(key) || Number(key) >= length))
+        const suppliedExcluded = data('excludedAfterCutoff')
+        let excluded = Number.isSafeInteger(suppliedExcluded) && suppliedExcluded >= 0 && suppliedExcluded <= 100000 ? suppliedExcluded : 0
+        let unsupported = extraArrayKeys || data('unsupportedFields') === true || (suppliedExcluded !== undefined && excluded !== suppliedExcluded)
+        const messages = []
+        for (let index = 0; index < length; index += 1) {
+          const descriptor = Object.hasOwn(entries, String(index)) ? entries[String(index)] : null
+          if (!descriptor || !Object.hasOwn(descriptor, 'value')) { unsupported = true; continue }
+          const normalized = normalizeMaxObservation(descriptor.value)
+          if (normalized.unsupported) unsupported = true
+          if (!normalized.record) continue
+          const item = normalized.record
+          const stamp = __chatHubMaxStamp(item.date, item.time, item.dayOnly)
+          const ms = stamp ? Date.parse(stamp) : NaN
+          if (Number.isFinite(ms) && ms > request.cutoffMs) { excluded += 1; continue }
+          messages.push(item)
+        }
+        return { ok: true, messages, excludedAfterCutoff: excluded, unsupportedFields: unsupported }
+      } catch (e) { return { ok: false, code: 'MALFORMED_DOM' } }
     }
-    // Сколько раз прочитано окно. 60 — потолок на случай бесконечной ленты.
+    let observedPosition = null
+    let previousWindow = null
+    let observedCount = 0
+    let observedChars = 0
+    let ambiguousOverlap = false
+    const keyOf = item => JSON.stringify([item.date, item.time, item.dayOnly, item.author, item.text])
+    const addWindow = windowData => {
+      const rawItems = Array.isArray(windowData && windowData.messages) ? windowData.messages : []
+      const items = rawItems.filter(item => item && typeof item === 'object')
+      observedCount += rawItems.length
+      const excluded = Number.isSafeInteger(windowData && windowData.excludedAfterCutoff) ? windowData.excludedAfterCutoff : 0
+      excludedWindowObservations += excluded
+      if (windowData && windowData.unsupportedFields === true) unsupportedFieldsSeen = true
+      observationWindows.push({ index: observationWindows.length, position: observedPosition,
+        positionKind: observedPosition === null ? 'unknown' : 'scroll_reply', messages: rawItems.slice(),
+        excludedAfterCutoff: excluded, originalOrderingIncomplete: excluded > 0,
+        unsupportedFields: !!(windowData && windowData.unsupportedFields === true) })
+      let overlap = 0
+      if (previousWindow && items.length) {
+        const prev = previousWindow.map(keyOf)
+        const next = items.map(keyOf)
+        const matches = []
+        for (let n = 1; n <= Math.min(prev.length, next.length); n += 1) {
+          if (prev.slice(prev.length - n).every((key, index) => key === next[index])) matches.push(n)
+        }
+        if (matches.length === 1 && matches[0] < prev.length && matches[0] < next.length &&
+            new Set(next.slice(0, matches[0])).size >= 2) {
+          overlap = matches[0]
+          overlapEvidence.push(items.slice(0, overlap))
+        } else {
+          ambiguousOverlap = true
+        }
+      }
+      collected.push(...items.slice(overlap))
+      previousWindow = items
+    }
+    runToken.readPrefix = () => {
+      const pathname = typeof switched.pathname === 'string' ? switched.pathname : ''
+      const chatId = __chatHubMaxChatId(chat && chat.url) || pathname
+      const messages = []
+      for (let index = 0; index < collected.length; index += 1) {
+        const item = collected[index]
+        const timestamp = __chatHubMaxStamp(item.date, item.time, item.dayOnly)
+        const ms = timestamp ? Date.parse(timestamp) : NaN
+        if (item.dayOnly !== true && Number.isFinite(ms) && ms > request.cutoffMs) continue
+        const text = typeof item.text === 'string' ? item.text : ''
+        messages.push({ service: 'max', chatId, messageId: 'max:' + pathname + ':' + index,
+          author: typeof item.author === 'string' ? item.author : '', timestamp,
+          dayOnly: item.dayOnly === true, text, links: __chatHubMaxLinks(text) })
+      }
+      const eligibleEvidence = overlapEvidence.map(window => window.filter(item => {
+        const stamp = __chatHubMaxStamp(item.date, item.time, item.dayOnly)
+        const ms = stamp ? Date.parse(stamp) : NaN
+        return item.dayOnly === true || !Number.isFinite(ms) || ms <= request.cutoffMs
+      }))
+      return { pinId: chat.pinId, messages, overlapEvidence: eligibleEvidence,
+        observationJournal: { schemaVersion: 1, identity: 'unproven', cutoffMs: request.cutoffMs,
+          cutoffFiltered: true, excludedCountsAreObservations: true, windows: observationWindows.slice() },
+        coverage: 'truncated', truncated: true,
+        status: 'ok', acquisition: 'partial', reasons: ['MAX_INTERRUPTED', 'MAX_OVERLAP_UNPROVEN']
+          .concat(ambiguousOverlap ? ['MAX_OVERLAP_AMBIGUOUS'] : [])
+          .concat(unsupportedFieldsSeen ? ['MAX_UNSUPPORTED_FIELDS'] : []),
+        eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+        snapshot: { proven: false, method: 'unverified_dom' } }
+    }
+    const publishWindow = async (fromIndex, evidenceIndex) => {
+      if (!wireSession) return true
+      while (runCurrent() && wireSession.queue.length >= 1) await new Promise(resolve => setTimeout(resolve, 50))
+      if (!runCurrent()) return false
+      const pathname = typeof switched.pathname === 'string' ? switched.pathname : ''
+      const chatId = __chatHubMaxChatId(chat && chat.url) || pathname
+      const messages = []
+      for (let index = fromIndex; index < collected.length; index += 1) {
+        const item = collected[index]
+        const timestamp = __chatHubMaxStamp(item.date, item.time, item.dayOnly)
+        const ms = timestamp ? Date.parse(timestamp) : NaN
+        if (item.dayOnly !== true && Number.isFinite(ms) && ms > request.cutoffMs) continue
+        const text = typeof item.text === 'string' ? item.text : ''
+        messages.push({ service: 'max', chatId, messageId: 'max:' + pathname + ':' + index,
+          author: typeof item.author === 'string' ? item.author : '', timestamp,
+          dayOnly: item.dayOnly === true, text, links: __chatHubMaxLinks(text) })
+      }
+      const evidence = overlapEvidence.slice(evidenceIndex).map(window => window.filter(item => {
+        const stamp = __chatHubMaxStamp(item.date, item.time, item.dayOnly)
+        const ms = stamp ? Date.parse(stamp) : NaN
+        return item.dayOnly === true || !Number.isFinite(ms) || ms <= request.cutoffMs
+      }))
+      wireSession.queue.push({ seq: ++wireSession.seq, messages,
+        observationWindow: observationWindows[observationWindows.length - 1], overlapEvidence: evidence })
+      return true
+    }
+    // Explicit safety guard; reaching it is partial, never source EOF.
+    const maxCollectedOccurrences = 100000
     let steps = 0
+    let stopReason = null
+    let previousTop = null
+    const recentPositions = []
+    let stalled = 0
     let firstWindow = null
     let coverage = 'window'
-    // Строка трассы скроллера: строится в ветке обхода, а печатается ниже —
-    // там, где уже известны итоговые шаги и число собранных сообщений.
     let scrollerTrace = null
+    let timeoutFailure = null
     if (measured) {
       // Исходная позиция: после обхода вернём её (best effort).
       const originalTop = Number(feedMetrics.scrollTop) || 0
       // В узкой панели в DOM только окно вокруг scrollTop — начинаем с начала.
-      await json(call(__chatHubMaxScrollFeedTo, 0))
-      await __chatHubMaxSleep(400)
+      const reset = await evalChat(__chatHubMaxScrollFeedTo, 'scroll', 0)
+      if (isChatTimeout(reset)) { await timeoutPush(reset); continue }
+      observedPosition = reset && Number.isFinite(reset.scrollTop) ? reset.scrollTop : null
+      const startPause = await __chatHubMaxDelay(400, deadline, 'scroll')
+      if (isChatTimeout(startPause)) { await timeoutPush(startPause); continue }
       // Метрики до первого шага: позиция, высоты ленты и окна, число обёрток.
-      // Снимаются только у первого чата — трасса не растёт на каждый чат.
       let traceBefore = null
       let traceAfter = null
       if (!traceSeen) {
-        const startMetrics = await json(call(__chatHubMaxFeedMetrics))
+        const startMetrics = await evalChat(__chatHubMaxFeedMetrics, 'feed_read')
+        if (isChatTimeout(startMetrics)) { await timeoutPush(startMetrics); continue }
         if (startMetrics && startMetrics.ok === true) traceBefore = startMetrics
       }
       let reachedBottom = false
-      for (let step = 0; step < 60; step += 1) {
+      for (let step = 0; ; step += 1) {
         steps = step + 1
-        const frame = await json(call(__chatHubMaxReadWindow, !diagSeen))
+        const identity = await evalChat(__chatHubMaxChatIdentity, 'feed_identity')
+        if (isChatTimeout(identity)) { timeoutFailure = identity; break }
+        if (!identity || identity.code || identity.title !== switched.title || identity.pathname !== switched.pathname) {
+          stopReason = 'MAX_IDENTITY_CHANGED'
+          identityChanged = true
+          break
+        }
+        const rawFrame = await evalChat(__chatHubMaxReadWindow, 'feed_read', !diagSeen)
+        if (isChatTimeout(rawFrame)) { timeoutFailure = rawFrame; break }
+        const frame = sanitizeFrame(rawFrame)
+        const afterIdentity = await evalChat(__chatHubMaxChatIdentity, 'feed_identity')
+        if (isChatTimeout(afterIdentity)) { timeoutFailure = afterIdentity; break }
+        if (!afterIdentity || afterIdentity.code || afterIdentity.title !== switched.title || afterIdentity.pathname !== switched.pathname) {
+          stopReason = 'MAX_IDENTITY_CHANGED'
+          identityChanged = true
+          break
+        }
         if (step === 0) firstWindow = frame
-        if (!frame || frame.ok !== true) break
+        if (!frame || frame.ok !== true) { stopReason = frame && frame.code === 'MAX_RESOURCE_LIMIT' ? 'MAX_RESOURCE_LIMIT' : 'MAX_WINDOW_UNAVAILABLE'; break }
+        const frameLength = Array.isArray(frame.messages) ? frame.messages.length : 0
+        let frameChars = Infinity
+        try { frameChars = JSON.stringify(frame.messages || []).length } catch (e) {}
+        if (frameLength > 2048 || observedCount + frameLength > maxCollectedOccurrences ||
+            frameChars > 1000000 || observedChars + frameChars > 20000000) {
+          stopReason = 'MAX_RESOURCE_LIMIT'
+          break
+        }
         if (!diagSeen && frame.diag && typeof frame.diag === 'object') {
           diag = frame.diag
           diagSeen = true
         }
+        observedChars += frameChars
+        const collectedBefore = collected.length, evidenceBefore = overlapEvidence.length
         addWindow(frame)
-        const metrics = await json(call(__chatHubMaxFeedMetrics))
-        if (!metrics || metrics.ok !== true) break
+        if (!await publishWindow(collectedBefore, evidenceBefore)) return JSON.stringify(report)
+        const metrics = await evalChat(__chatHubMaxFeedMetrics, 'feed_read')
+        if (isChatTimeout(metrics)) { timeoutFailure = metrics; break }
+        if (!metrics || metrics.ok !== true) { stopReason = 'MAX_METRICS_UNAVAILABLE'; break }
         const top = Number(metrics.scrollTop) || 0
         const height = Number(metrics.clientHeight) || 0
         const total = Number(metrics.scrollHeight) || 0
-        // Низ ленты: дальше двигать некуда. Нулевая высота окна — не крутим
-        // вслепую 60 раз, честно оставляем покрытие неполным.
-        if (height <= 0) break
+        if (height <= 0) { stopReason = 'MAX_METRICS_UNAVAILABLE'; break }
         if (top + height >= total - 2) { reachedBottom = true; break }
-        await json(call(__chatHubMaxScrollFeedTo, top + height * 0.9))
-        await __chatHubMaxSleep(500)
-        // Замер после первого шага: сдвинулась ли позиция и что стало с окном.
-        // Отказ замера не отменяет трассу — остаются метрики до записи позиции.
+        if (previousTop !== null && Math.abs(top - previousTop) > 0.5 && recentPositions.some(value => Math.abs(value - top) <= 0.5)) {
+          stopReason = 'MAX_SCROLL_CYCLE'
+          break
+        }
+        recentPositions.push(top)
+        if (recentPositions.length > 12) recentPositions.shift()
+        stalled = previousTop !== null && top <= previousTop + 0.5 ? stalled + 1 : 0
+        previousTop = top
+        if (stalled >= 3) { stopReason = 'MAX_SCROLL_STALLED'; break }
+        const moved = await evalChat(__chatHubMaxScrollFeedTo, 'scroll', top + height * 0.9)
+        if (isChatTimeout(moved)) { timeoutFailure = moved; break }
+        observedPosition = moved && Number.isFinite(moved.scrollTop) ? moved.scrollTop : null
+        const pause = await __chatHubMaxDelay(500, deadline, 'scroll')
+        if (isChatTimeout(pause)) { timeoutFailure = pause; break }
         if (step === 0 && traceBefore && !traceAfter) {
-          const afterMetrics = await json(call(__chatHubMaxFeedMetrics))
+          const afterMetrics = await evalChat(__chatHubMaxFeedMetrics, 'feed_read')
+          if (isChatTimeout(afterMetrics)) { timeoutFailure = afterMetrics; break }
           traceAfter = afterMetrics && afterMetrics.ok === true ? afterMetrics : metrics
         }
       }
+      // Preserve a prefix if the guest times out after a successful window.
+      // This does not cancel an already running executeJavaScript promise.
+      if (timeoutFailure && collected.length === 0) {
+        if (remaining() > 0) await evalChat(__chatHubMaxScrollFeedTo, 'scroll', originalTop)
+        await timeoutPush(timeoutFailure)
+        continue
+      }
+      if (timeoutFailure) stopReason = 'MAX_CHAT_TIMEOUT'
+      if (stopReason && collected.length === 0) {
+        if (!identityChanged && runCurrent() && remaining() > 0) await evalChat(__chatHubMaxScrollFeedTo, 'scroll', originalTop)
+        await push(chat, 'error', stopReason, null, null, diag)
+        continue
+      }
       // Первое окно не прочиталось — прежние коды, частичной выдачи нет.
       if (!firstWindow || firstWindow.ok !== true) {
-        const failure = firstWindow && firstWindow.code === 'HISTORY_EMPTY' ? 'HISTORY_EMPTY' : 'MALFORMED_DOM'
-        try { await json(call(__chatHubMaxScrollFeedTo, originalTop)) } catch (e) {}
-        push(chat, failure === 'HISTORY_EMPTY' ? 'skipped' : 'error', failure, null, null, diag)
+        const failure = stopReason || (firstWindow && firstWindow.code === 'HISTORY_EMPTY' ? 'HISTORY_EMPTY' : 'MALFORMED_DOM')
+        if (!identityChanged && remaining() > 0) await evalChat(__chatHubMaxScrollFeedTo, 'scroll', originalTop)
+        await push(chat, 'error', failure, null, null, diag)
         continue
       }
       // Самый старый timestamp собранного: по нему видно, дошла ли выгрузка
@@ -5917,12 +7713,7 @@ async function __chatHubCollectMaxHistory(requestJson) {
         if (oldest === null || ms < oldest) oldest = ms
       }
       const reachedDepth = Number.isFinite(windowStartMs) && oldest !== null && oldest <= windowStartMs
-      // full — прошли от начала до низа или дошли до границы глубины;
-      // truncated — упёрлись в потолок 60 шагов или лента исчезла посреди обхода.
-      coverage = reachedBottom || reachedDepth ? 'full' : 'truncated'
-      // Трасса одной строкой: метрики до первого шага, после него и итоги
-      // обхода. Без замера «после» (лента целиком в окне) повторяем «до» —
-      // это честный факт: позиция не двигалась.
+      coverage = 'truncated'
       if (traceBefore && !traceSeen) {
         const after = traceAfter || traceBefore
         scrollerTrace = 'MAX: лента top=' + (Number(traceBefore.scrollTop) || 0) +
@@ -5930,24 +7721,46 @@ async function __chatHubCollectMaxHistory(requestJson) {
           '/ch=' + (Number(traceBefore.clientHeight) || 0) +
           ' wraps=' + (Number(traceBefore.wrapperCount) || 0) +
           ' → top=' + (Number(after.scrollTop) || 0) +
-          '/wraps=' + (Number(after.wrapperCount) || 0) +
-          ', шагов ' + steps + ', собрано ' + collected.length
+          '/wraps=' + (Number(after.wrapperCount) || 0) + ', шагов ' + steps + ', собрано ' + collected.length
       }
-      // Вернуть позицию ленты, в которой чат был до сбора (best effort).
-      try { await json(call(__chatHubMaxScrollFeedTo, originalTop)) } catch (e) {}
+      if (!identityChanged && remaining() > 0) await evalChat(__chatHubMaxScrollFeedTo, 'scroll', originalTop)
     } else {
-      firstWindow = await json(call(__chatHubMaxReadWindow, !diagSeen))
+      const identity = await evalChat(__chatHubMaxChatIdentity, 'feed_identity')
+      if (isChatTimeout(identity)) { await timeoutPush(identity); continue }
+      if (!identity || identity.code || identity.title !== switched.title || identity.pathname !== switched.pathname) {
+        identityChanged = true
+        await push(chat, 'error', 'MAX_IDENTITY_CHANGED')
+        continue
+      }
+      firstWindow = await evalChat(__chatHubMaxReadWindow, 'feed_read', !diagSeen)
+      if (isChatTimeout(firstWindow)) { await timeoutPush(firstWindow); continue }
+      firstWindow = sanitizeFrame(firstWindow)
+      const afterIdentity = await evalChat(__chatHubMaxChatIdentity, 'feed_identity')
+      if (isChatTimeout(afterIdentity)) { await timeoutPush(afterIdentity); continue }
+      if (!afterIdentity || afterIdentity.code || afterIdentity.title !== switched.title || afterIdentity.pathname !== switched.pathname) {
+        identityChanged = true
+        await push(chat, 'error', 'MAX_IDENTITY_CHANGED')
+        continue
+      }
       if (!diagSeen && firstWindow && firstWindow.diag && typeof firstWindow.diag === 'object') {
         diag = firstWindow.diag
         diagSeen = true
       }
       if (!firstWindow || firstWindow.ok !== true) {
-        const failure = firstWindow && firstWindow.code === 'HISTORY_EMPTY' ? 'HISTORY_EMPTY' : 'MALFORMED_DOM'
-        push(chat, failure === 'HISTORY_EMPTY' ? 'skipped' : 'error', failure, null, null, diag)
+        const failure = firstWindow && firstWindow.code === 'HISTORY_EMPTY' ? 'HISTORY_EMPTY' :
+          firstWindow && firstWindow.code === 'MAX_RESOURCE_LIMIT' ? 'MAX_RESOURCE_LIMIT' : 'MALFORMED_DOM'
+        await push(chat, failure === 'HISTORY_EMPTY' ? 'skipped' : 'error', failure, null, null, diag)
+        continue
+      }
+      let singleChars = Infinity
+      try { singleChars = JSON.stringify(firstWindow.messages || []).length } catch (e) {}
+      if ((Array.isArray(firstWindow.messages) && firstWindow.messages.length > 2048) || singleChars > 1000000) {
+        await push(chat, 'error', 'MAX_RESOURCE_LIMIT')
         continue
       }
       addWindow(firstWindow)
-      coverage = 'window'
+      if (!await publishWindow(0, 0)) return JSON.stringify(report)
+      coverage = 'truncated'
     }
     // Диапазон — по нормализованным timestamp: дата берётся из локальной части
     // (+07:00), а не из UTC, иначе полночь уезжает на предыдущий день.
@@ -5960,13 +7773,8 @@ async function __chatHubCollectMaxHistory(requestJson) {
       if (rangeTo === null || stamp > rangeTo) rangeTo = stamp
     }
     const range = rangeFrom && rangeTo ? rangeFrom.slice(0, 10) + '—' + rangeTo.slice(0, 10) : '—'
-    // Одна честная строка: сколько собрано, сколько шагов сделано и за какой
-    // период. Шаги видны и при полном обходе, и при упоре в потолок.
-    const noteLine = 'MAX: собрано ' + collected.length + ' сообщений, шагов ' +
-      steps + ', диапазон ' + range + ', покрытие: ' + coverage
+    const noteLine = 'MAX: собрано ' + collected.length + ' сообщений, шагов ' + steps + ', диапазон ' + range + ', покрытие: ' + coverage
     if (!report.notes.includes(noteLine)) report.notes.push(noteLine)
-    // Трасса скроллера — сразу за строкой «собрано»: она про тот же обход и
-    // печатается один раз на отчёт (у первого чата, дошедшего до обхода).
     if (scrollerTrace) {
       if (!report.notes.includes(scrollerTrace)) report.notes.push(scrollerTrace)
       traceSeen = true
@@ -5974,40 +7782,76 @@ async function __chatHubCollectMaxHistory(requestJson) {
     const pathname = typeof switched.pathname === 'string' ? switched.pathname : ''
     const chatId = __chatHubMaxChatId(chat && chat.url) || pathname
     const messages = []
+    const cutoffMs = request && Number.isSafeInteger(request.cutoffMs) ? request.cutoffMs : null
+    let excludedAfterCutoff = excludedWindowObservations
+    let uncertainTimestamp = 0
     for (let index = 0; index < collected.length; index += 1) {
       const item = collected[index] && typeof collected[index] === 'object' ? collected[index] : {}
       const text = typeof item.text === 'string' ? item.text : ''
+      const timestamp = __chatHubMaxStamp(item.date, item.time, item.dayOnly)
+      const stampMs = timestamp ? Date.parse(timestamp) : NaN
+      if (item.dayOnly === true || !Number.isFinite(stampMs)) uncertainTimestamp += 1
+      else if (cutoffMs !== null && stampMs > cutoffMs) { excludedAfterCutoff += 1; continue }
       messages.push({
-        service: 'max',
-        chatId: chatId,
-        // Серверного id в DOM нет: путь чата + позиция в собранной ленте.
-        messageId: 'max:' + pathname + ':' + index,
+        service: 'max', chatId: chatId, messageId: 'max:' + pathname + ':' + index,
         author: typeof item.author === 'string' ? item.author : '',
-        timestamp: __chatHubMaxStamp(item.date, item.time, item.dayOnly),
-        // День известен, час — нет. Флаг едет в prefetched и markdown.
-        dayOnly: item.dayOnly === true,
-        text: text,
-        links: __chatHubMaxLinks(text)
+        timestamp: timestamp,
+        dayOnly: item.dayOnly === true, text: text, links: __chatHubMaxLinks(text)
       })
     }
-    push(chat, 'ok', null, messages, null, diag, coverage)
+    const reasons = ['MAX_OVERLAP_UNPROVEN']
+    if (unsupportedFieldsSeen) reasons.push('MAX_UNSUPPORTED_FIELDS')
+    if (ambiguousOverlap) reasons.push('MAX_OVERLAP_AMBIGUOUS')
+    if (cutoffMs === null) reasons.push('MAX_CUTOFF_UNAVAILABLE')
+    if (uncertainTimestamp) reasons.push('MAX_TIMESTAMP_UNCERTAIN')
+    if (stopReason) reasons.push(stopReason)
+    const eligibleEvidence = overlapEvidence.map(window => window.filter(item => {
+      const stamp = __chatHubMaxStamp(item.date, item.time, item.dayOnly)
+      const ms = stamp ? Date.parse(stamp) : NaN
+      return item.dayOnly === true || !Number.isFinite(ms) || cutoffMs === null || ms <= cutoffMs
+    }))
+    await push(chat, 'ok', null, messages, null, diag, coverage, {
+      acquisition: stopReason ? 'partial' : 'unknown', reasons,
+      counts: { saved: messages.length, excludedAfterCutoff, uncertainTimestamp }, overlapEvidence: eligibleEvidence,
+      observationJournal: { schemaVersion: 1, identity: 'unproven', cutoffMs: request.cutoffMs,
+        cutoffFiltered: true, excludedCountsAreObservations: true, windows: observationWindows.slice() }
+    })
   }
   // Вернуть чат, который был открыт до выгрузки: тот же клик по button.cell и
-  // проверка заголовка. Ошибки восстановления не валят отчёт.
+  // проверка заголовка. Ошибки восстановления не валят отчёт. Восстановление
+  // тоже ограничено: зависший guest не должен отменять уже завершённый batch.
   try {
-    if (original.title) {
-      const current = await json(call(__chatHubMaxChatIdentity))
+    if (original.title && !identityChanged && runCurrent()) {
+      const restoreDeadline = Date.now() + chatTimeoutMs
+      let current = null
+      try {
+        current = await json(call(__chatHubMaxChatIdentity), restoreDeadline, 'restore')
+      } catch (e) { current = null }
+      if (current && current.code === 'MAX_CHAT_TIMEOUT') {
+        if (runWindow && runWindow.chathubMaxRunState === runToken) {
+          runToken.active = false
+          runToken.readPrefix = null
+          runWindow.chathubMaxRunState = null
+        }
+        return JSON.stringify(report)
+      }
       if (current && typeof current.title === 'string' && current.title.trim() === original.title) {
         report.restored = true
       } else {
-        const back = await json(call(__chatHubMaxClickRow, original.title, state.maxRemoteTitle && state.maxRemoteTitle[chat.pinId] || ''))
+        let back = null
+        try { back = await json(call(__chatHubMaxClickRow, original.title, ''), restoreDeadline, 'restore') } catch (e) { back = null }
         if (back && back.ok === true) {
-          const waited = await __chatHubMaxWaitSwitch(wv, original.title)
+          const waited = await __chatHubMaxWaitSwitch(wv, original.title, restoreDeadline, runCurrent)
           report.restored = !!(waited && waited.ok === true)
         }
       }
     }
   } catch (e) { report.restored = false }
+  if (runWindow && runWindow.chathubMaxRunState === runToken) {
+    runToken.active = false
+    runToken.readPrefix = null
+    runWindow.chathubMaxRunState = null
+  }
   return JSON.stringify(report)
 }
 
@@ -6033,13 +7877,7 @@ function __chatHubTgProbeView() {
 function __chatHubTgIdentity() {
   const peer = document.querySelector('.top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
   const titleEl = peer || document.querySelector('.top .peer-title, .topbar .peer-title, .chat-info .peer-title')
-  let peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
-  // В части сборок webk id открытого чата лежит на контейнере правой колонки,
-  // а не на заголовке. Без этого фолбэка любой переход выглядел как таймаут.
-  if (!peerId) {
-    const holder = document.querySelector('#column-center [data-peer-id], .chat[data-peer-id], .chat-container[data-peer-id]')
-    if (holder) peerId = String(holder.getAttribute('data-peer-id') || '')
-  }
+  const peerId = peer ? String(peer.getAttribute('data-peer-id') || '') : ''
   return {
     hash: location.hash || '',
     peerId,
@@ -6047,6 +7885,120 @@ function __chatHubTgIdentity() {
     docTitle: String(document.title || '').trim()
   }
 }
+
+/* TG_EMPTY_DEACTIVATED_BEGIN */
+// Существует, но не читается: деактивированная базовая группа. webk держит
+// такой чат на сервере (getFullChat), но не поднимает peer: строки в списке
+// диалогов нет, лента пуста. Это не сбой источника — выгружать нечего.
+// Только чтение существующего API сессии: getChatFull, getHistory и локальный
+// dialogsStorage. Identity не обходится: чужой открытый peer, чужой account
+// или чужой chat id в ответе дают mismatch.
+async function __chatHubTgEmptyChatProbe(targetHash) {
+  const wanted = String(targetHash == null ? '' : targetHash).replace(/^#/, '').toLowerCase()
+  // Базовая группа — это chat с отрицательным peer id. Каналы и люди сюда не
+  // относятся: их деактивация не делает чат пустым.
+  if (!/^-[1-9][0-9]*$/.test(wanted)) return { applicable: false }
+  if (typeof document === 'undefined') return { applicable: false }
+  const root = globalThis.rootScope
+  const managers = root && root.managers ? root.managers : null
+  const accountId = String(root && root.myId || '')
+  // Достаточно живой авторизованной сессии: внутренние поля authState у разных
+  // сборок webk различаются, поэтому опираемся на myId и managers.apiManager.
+  if (!managers || !/^[1-9][0-9]*$/.test(accountId)) return { applicable: false }
+  // Открытая лента другого peer — чужая. Нельзя объявлять её пустой целевого.
+  const header = document.querySelector('#column-center .top .peer-title[data-peer-id], .top .peer-title[data-peer-id], .topbar .peer-title[data-peer-id], .chat-info .peer-title[data-peer-id]')
+  const openPeer = header ? String(header.getAttribute('data-peer-id') || '') : ''
+  if (openPeer && openPeer !== wanted) return { mismatch: true }
+  const chatId = Math.abs(Number(wanted))
+  // webk: PeerId — это число с методами на прототипе. chat_id в getFullChat
+  // положительный, peerId в getHistory — отрицательный.
+  if (typeof Number.prototype.toPeerId !== 'function') return { applicable: false }
+  const chatKey = chatId.toPeerId()
+  const peerKey = (-chatId).toPeerId(true)
+  // Локальный тип: если зеркало уже знает канал, это не базовая группа.
+  const localChats = managers.appChatsManager
+  if (localChats && typeof localChats.getChat === 'function') {
+    try {
+      const local = localChats.getChat(chatId)
+      if (local && typeof local._ === 'string' && local._ !== 'chat' && local._ !== 'chatForbidden') return { applicable: false }
+    } catch (e) { /* Неизвестный тип не доказывает ни пустоту, ни ошибку. */ }
+  }
+  // messages.getFullChat — тот же read-only вызов, что в живой диагностике.
+  // apiManager.invokeApi возвращает messages.chatFull (chats + full_chat).
+  // Fallback: appProfileManager.getChatFull отдаёт только full_chat, поэтому
+  // сущность chat берём из локального зеркала.
+  const api = managers.apiManager
+  let full = null
+  if (api && typeof api.invokeApi === 'function') {
+    try { full = await api.invokeApi('messages.getFullChat', { chat_id: chatId }) } catch (e) { return { applicable: true, found: false } }
+  } else {
+    const profiles = managers.appProfileManager || managers.chatsManager
+    if (!profiles || typeof profiles.getChatFull !== 'function') return { applicable: false }
+    let chatFull = null
+    try { chatFull = await profiles.getChatFull(chatKey) } catch (e) { return { applicable: true, found: false } }
+    if (!chatFull || typeof chatFull !== 'object') return { applicable: true, found: false }
+    let local = null
+    try { local = localChats && typeof localChats.getChat === 'function' ? localChats.getChat(chatId) : null } catch (e) { local = null }
+    full = { full_chat: chatFull, chats: local ? [local] : [] }
+  }
+  if (!full || typeof full !== 'object') return { applicable: true, found: false }
+  const fullChat = full.full_chat && typeof full.full_chat === 'object' ? full.full_chat : null
+  if (fullChat && fullChat.id !== undefined && String(fullChat.id) !== String(chatId)) return { mismatch: true }
+  const list = Array.isArray(full.chats) ? full.chats : []
+  let chat = null
+  for (const item of list) if (item && String(item.id) === String(chatId)) { chat = item; break }
+  if (!chat) {
+    // Ответ про другой чат — это не доказательство существования целевого.
+    if (list.length) return { mismatch: true }
+    return { applicable: true, found: false }
+  }
+  if (chat._ === 'chatForbidden') return { applicable: true, found: false, forbidden: true }
+  if (chat._ === 'channel' || chat._ === 'channelForbidden' || chat._ === 'chatEmpty') return { applicable: false }
+  if (chat._ !== 'chat') return { mismatch: true }
+  const flags = chat.pFlags && typeof chat.pFlags === 'object' ? chat.pFlags : {}
+  const deactivated = flags.deactivated === true
+  let participants = Number.isSafeInteger(chat.participants_count) ? chat.participants_count : null
+  if (participants === null && fullChat && fullChat.participants && Array.isArray(fullChat.participants.participants)) {
+    participants = fullChat.participants.participants.length
+  }
+  // Локальный список диалогов: getDialogOnly — прямое чтение без RPC.
+  let dialogAbsent = null
+  let topMessageAbsent = null
+  const dialogs = managers.dialogsStorage
+  if (dialogs && typeof dialogs.getDialogOnly === 'function') {
+    try {
+      const dialog = await dialogs.getDialogOnly(peerKey)
+      if (dialog === undefined || dialog === null) dialogAbsent = true
+      else if (dialog && typeof dialog === 'object' && dialog._ === 'dialog') {
+        dialogAbsent = false
+        topMessageAbsent = !(Number.isSafeInteger(dialog.top_message) && dialog.top_message > 0)
+      }
+    } catch (e) { dialogAbsent = null; topMessageAbsent = null }
+  }
+  // История — только чтение: getHistory не помечает чат прочитанным. Пустота
+  // подтверждается count=0 или пустым окном; таймаут оставляет null.
+  let historyEmpty = null
+  const messages = managers.appMessagesManager
+  if (messages && typeof messages.getHistory === 'function') {
+    try {
+      const page = await Promise.race([
+        messages.getHistory({ peerId: peerKey, limit: 1 }),
+        new Promise(resolve => setTimeout(() => resolve(null), 1500))
+      ])
+      if (page && typeof page === 'object') {
+        if (Number.isSafeInteger(page.count)) historyEmpty = page.count === 0
+        else if (Array.isArray(page.history)) historyEmpty = page.history.length === 0
+      }
+    } catch (e) { historyEmpty = null }
+  }
+  const emptyProof = deactivated && participants === 0 && (historyEmpty === true || topMessageAbsent === true)
+  const absentProof = deactivated && dialogAbsent === true
+  return {
+    applicable: true, found: true, deactivated, participants,
+    dialogAbsent, topMessageAbsent, historyEmpty, emptyProof, absentProof
+  }
+}
+/* TG_EMPTY_DEACTIVATED_END */
 
 // Переключение как у MAX: webk открывает чат по mousedown/mouseup (+click), а не
 // по голому row.click() и не по смене location.hash после загрузки (проверено на
@@ -6060,9 +8012,17 @@ async function __chatHubTgClickRow(targetHash, targetTitle, scrollSteps) {
   }
   const scan = () => {
     const rows = Array.from(document.querySelectorAll('a.row-clickable'))
+    const peerOf = row => {
+      const el = row.querySelector('.peer-title[data-peer-id]')
+      return el ? String(el.getAttribute('data-peer-id') || '').toLowerCase() : ''
+    }
     if (wanted) {
       const byHref = rows.find(row => String(row.getAttribute('href') || '').toLowerCase().replace(/^#/, '') === wanted)
       if (byHref) return { row: byHref }
+      // Строка списка может не нести href в формате пина (архив/папка, другой
+      // вид ссылки), но data-peer-id строки — тот же стабильный id.
+      const byPeer = rows.find(row => peerOf(row) === wanted)
+      if (byPeer) return { row: byPeer }
     }
     if (wantTitle) {
       const exact = rows.filter(row => rowTitle(row).toLowerCase() === wantTitle)
@@ -6077,6 +8037,27 @@ async function __chatHubTgClickRow(targetHash, targetTitle, scrollSteps) {
   let found = scan()
   if (found.multiple) return JSON.stringify({ ok: false, code: 'MULTIPLE_CHATS' })
   let row = found.row
+  // Архив/папка: строка целевого чата не в текущем фильтре. Переключаемся на
+  // основной список «Все» и повторяем поиск, не меняя identity чата. Код
+  // самодостаточен: функция сериализуется в guest, внешние helper'ы недоступны.
+  if (!row) {
+    const tabs = Array.from(document.querySelectorAll('div.menu-horizontal-div-item'))
+    const all = tabs.find(t => t.getAttribute('data-filter-id') === '0') ||
+      tabs.find(t => {
+        const text = String(t.textContent || '').trim().toLowerCase()
+        return text.startsWith('all') || text.startsWith('все')
+      })
+    if (all) {
+      const opts = { bubbles: true, cancelable: true, view: window, button: 0 }
+      all.dispatchEvent(new MouseEvent('mousedown', opts))
+      all.dispatchEvent(new MouseEvent('mouseup', opts))
+      all.dispatchEvent(new MouseEvent('click', opts))
+      await new Promise(resolve => setTimeout(resolve, 220))
+      found = scan()
+      if (found.multiple) return JSON.stringify({ ok: false, code: 'MULTIPLE_CHATS' })
+      row = found.row
+    }
+  }
   const steps = Math.max(0, Number(scrollSteps) || 0)
   if (!row && steps > 0) {
     let node = document.querySelector('a.row-clickable')
@@ -6169,8 +8150,8 @@ async function __chatHubTgVerifyOpen(targetHash, targetTitle, timeoutMs) {
   })
 }
 
-function __chatHubTgReadWindow() {
-  const bubbles = Array.from(document.querySelectorAll('.bubbles .bubble'))
+function __chatHubTgReadWindow(feed) {
+  const bubbles = Array.from(feed ? feed.querySelectorAll('.bubble') : document.querySelectorAll('.bubbles .bubble'))
   if (!bubbles.length) return { ok: false, code: 'NO_MESSAGES' }
   const messages = []
   const dateSamples = []
@@ -6198,22 +8179,25 @@ function __chatHubTgReadWindow() {
       continue
     }
     const textEl = bubble.querySelector('.message, .translatable-message')
-    if (!textEl) continue
-    const clone = textEl.cloneNode(true)
-    clone.querySelectorAll('.time, .reactions, .reaction, .tail').forEach(node => node.remove())
-    const text = String(clone.textContent || '').replace(/\s+/g, ' ').trim()
+    let text = ''
+    if (textEl) {
+      const clone = textEl.cloneNode(true)
+      clone.querySelectorAll('.time, .reactions, .reaction, .tail').forEach(node => node.remove())
+      text = String(clone.textContent || '').replace(/\s+/g, ' ').trim()
+    }
+    if (!text && bubble.querySelector('img.media-photo')) text = '[Фото: изображение не выгружено]'
     if (!text) continue
     const timeEl = bubble.querySelector('.time, .message-time')
     const nameEl = bubble.querySelector('.name')
     // Точное время сообщения: data-timestamp на пузыре или внутри него.
-    let ts = 0
+    let ts = null
     try {
       const holder = bubble.querySelector('[data-timestamp]')
       const raw = String(bubble.getAttribute('data-timestamp') ||
         (holder && holder.getAttribute('data-timestamp')) || '')
       const value = Number(raw)
       if (Number.isFinite(value) && value > 0) ts = value
-    } catch (e) { ts = 0 }
+    } catch (e) { ts = null }
     messages.push({
       mid: bubble.getAttribute('data-mid') || '',
       text,
@@ -6230,7 +8214,9 @@ function __chatHubTgReadWindow() {
 
 // Метрики ленты webk: сколько осталось прокрутить вверх (reserve = scrollTop).
 function __chatHubTgFeedMetrics() {
-  const node = document.querySelector('.bubbles')
+  // webk скроллит не .bubbles, а .bubbles-scrollable: именно там меняется
+  // scrollTop и догружается история. Фолбэк на .bubbles для старой разметки.
+  const node = document.querySelector('.bubbles-scrollable') || document.querySelector('.bubbles')
   if (!node) return JSON.stringify({ ok: false, code: 'NO_MESSAGES' })
   return JSON.stringify({
     ok: true,
@@ -6244,12 +8230,931 @@ function __chatHubTgFeedMetrics() {
 
 // Прокрутка ленты вверх к заданному scrollTop: webk подгружает историю.
 function __chatHubTgScrollFeedTo(top) {
-  const node = document.querySelector('.bubbles')
+  const node = document.querySelector('.bubbles-scrollable') || document.querySelector('.bubbles')
   if (!node) return JSON.stringify({ ok: false, code: 'NO_MESSAGES' })
   const max = Math.max(0, (Number(node.scrollHeight) || 0) - (Number(node.clientHeight) || 0))
   node.scrollTop = Math.min(Math.max(0, Number(top) || 0), max)
   return __chatHubTgFeedMetrics()
 }
+
+// Индикатор асинхронной подгрузки истории webk. Список селекторов намеренно
+// широкий: разметка меняется между сборками, а пропущенный индикатор снова
+// делает результат зависимым от момента старта. Скрытые и нулевые элементы
+// загрузкой не считаются, ошибка чтения тоже: сборщик не должен зависать.
+function __chatHubTgFeedBusy() {
+  try {
+    const root = typeof document !== 'undefined' ? (document.querySelector('#column-center') || document) : null
+    if (!root || typeof root.querySelectorAll !== 'function') return { busy: false }
+    const selectors = ['.bubbles .loading', '.bubbles-scrollable .loading', '.bubbles-loading',
+      '[class*="loading"]', '.spinner', '.progress-arc', '.preloader']
+    const seen = []
+    for (const selector of selectors) {
+      let found = []
+      try { found = Array.from(root.querySelectorAll(selector)) } catch (e) { found = [] }
+      for (const el of found) {
+        if (!el || seen.includes(el) || el.isConnected === false) continue
+        seen.push(el)
+        const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) continue
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
+        if (rect && !(Number(rect.width) > 0) && !(Number(rect.height) > 0)) continue
+        if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) continue
+        return { busy: true }
+      }
+    }
+    return { busy: false }
+  } catch (e) {
+    return { busy: false, error: true }
+  }
+}
+
+// Pick one laid-out feed in the center column. Never silently choose between
+// multiple visible feeds: a stale pane can belong to a different conversation.
+function __chatHubTgSelectFeed() {
+  const primary = Array.from(document.querySelectorAll('#column-center .bubbles-scrollable'))
+  const fallback = Array.from(document.querySelectorAll('#column-center .bubbles'))
+  const visible = node => {
+    if (!node || node.isConnected === false || !(Number(node.clientHeight) > 0)) return false
+    const rect = node.getBoundingClientRect()
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return false
+    const style = getComputedStyle(node)
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse'
+  }
+  const primaries = [...new Set(primary.filter(visible))]
+  const fallbacks = [...new Set(fallback.filter(visible))]
+  if (primaries.length > 1) return null
+  if (primaries.length === 1) {
+    const node = primaries[0]
+    // A nested pair is one feed; a separate visible fallback is ambiguous.
+    return fallbacks.every(other => other === node ||
+      (typeof node.contains === 'function' && node.contains(other)) ||
+      (typeof other.contains === 'function' && other.contains(node))) ? node : null
+  }
+  return fallbacks.length === 1 ? fallbacks[0] : null
+}
+
+/* TG_FEED_SELECTOR_END */
+
+/* TG_ALL_HISTORY_ENGINE_BEGIN */
+
+// The driver owns identity validation and navigation. An edge is not EOF.
+async function __chatHubTgAllHistoryEngine(request, driver, emit) {
+  const seen = new Map()
+  const excluded = new Map()
+  const reasons = []
+  const counts = { emitted: 0, undated: 0, excludedAfterCutoff: 0, unidentifiedObservations: 0, omittedOverLimit: 0 }
+  // Лимит уникальных сообщений на чат — внешний параметр запуска (поле
+  // messageLimit в запросе). Значение по умолчанию задаёт граница
+  // __chatHubTgAllHistoryWire, здесь только чтение готового числа. Прямой
+  // вызов без поля сохраняет прежнее поведение — без лимита.
+  const limit = Number.isSafeInteger(request && request.messageLimit) && request.messageLimit > 0
+    ? request.messageLimit : null
+  // Новейшие `keep` наблюдения окна. Когда у всех есть точная метка времени,
+  // решает время (порядок в DOM может быть любым); иначе — хвост окна, так как
+  // скан идёт от новых сообщений к старым.
+  const selectNewest = (items, keep) => {
+    if (keep <= 0) return []
+    if (items.length <= keep) return items.slice()
+    const dated = items.every(item => typeof item.timestampMs === 'number' && Number.isFinite(item.timestampMs))
+    if (!dated) return items.slice(items.length - keep)
+    return items.map((item, index) => ({ item, index }))
+      .sort((a, b) => (a.item.timestampMs - b.item.timestampMs) || (a.index - b.index))
+      .slice(items.length - keep)
+      .map(entry => entry.item)
+  }
+  const result = acquisition => ({
+    acquisition,
+    eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+    snapshot: { proven: false, method: 'unverified_dom' },
+    counts, reasons,
+    dimensions: { messages: 'unknown', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' },
+    // Лимит виден в результате: truncated=true только при реальном срезе.
+    limit: { messages: limit, truncated: acquisition === 'limited' }
+  })
+  if (!request || request.schemaVersion !== 2 || request.scope !== 'all_history' ||
+      !Number.isSafeInteger(request.cutoffMs) || typeof request.runId !== 'string' || !request.runId ||
+      typeof request.chatKey !== 'string' || !request.chatKey || !driver || typeof emit !== 'function') {
+    reasons.push('TG_INVALID_REQUEST')
+    return result('error')
+  }
+  const cancelled = () => !!(request.signal && request.signal.aborted === true)
+  const cancelledResult = () => { reasons.push('TG_CANCELLED'); return result('cancelled') }
+  // webk подгружает историю асинхронно: одно пустое чтение не доказывает ни
+  // конец истории, ни отсутствие прогресса. Каждый шаг без новых сообщений
+  // сначала выдерживает полное окно ожидания, и только по его истечении
+  // начисляется stall. Те же окна ждут наполнения ленты до первой прокрутки
+  // (гидратация) и исчезновения индикатора загрузки. Время берём через
+  // driver.now, если драйвер его даёт: это единственная точка подмены для
+  // синтетических тестов, в бою работает Date.now.
+  const POLL_MS = 400
+  const WAIT_MS = 5000
+  const HYDRATE_MS = 10000
+  const STALL_LIMIT = 5
+  // Верх ленты — не доказанный конец истории: webk может догрузить последние
+  // сообщения уже после scrollTop=0. Два грейс-окна по ~2 с дают этой
+  // подгрузке шанс; только два пустых подряд закрывают сбор.
+  const TOP_GRACE_MS = 2000
+  const TOP_GRACE_TRIES = 2
+  const BUSY_BUDGET_MS = 30000
+  const now = typeof driver.now === 'function' ? () => Number(driver.now()) : () => Date.now()
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const pause = async ms => {
+    const wait = Number.isFinite(ms) && ms > 0 ? ms : POLL_MS
+    if (typeof driver.wait === 'function') { try { await driver.wait(wait); return } catch (e) {} }
+    if (typeof driver.delay === 'function' && wait >= 1000) { try { await driver.delay(); return } catch (e) {} }
+    await sleep(wait)
+  }
+  let busySpent = 0
+  const busyNow = async () => {
+    if (typeof driver.busy !== 'function' || busySpent >= BUSY_BUDGET_MS) return null
+    try {
+      const value = await driver.busy()
+      if (value === true || value === false) return value
+      return null
+    } catch (e) { return null }
+  }
+  // Ждём исчезновения индикатора загрузки перед прокруткой. Бюджет ограничен,
+  // чтобы постоянный ложный селектор не задерживал весь прогон.
+  const busyWait = async () => {
+    const started = now()
+    while (now() - started < WAIT_MS && busySpent < BUSY_BUDGET_MS) {
+      if (cancelled()) return
+      const busy = await busyNow()
+      if (busy !== true) break
+      await pause(POLL_MS)
+    }
+    busySpent += Math.max(0, now() - started)
+  }
+  let stalls = 0
+  let initialEmptyReads = 0
+  let observedNonempty = false
+  let emitted = 0
+  let hydrated = false
+  const hydrateUntil = now() + HYDRATE_MS
+  let hydrateLast = -1
+  let hydrateBusySeen = false
+  let waitUntil = 0
+  let waitCount = 0
+  let waitTop = null
+  let atTopWindow = false
+  let topGraceLeft = 0
+  // Переиспользованная pin-вьюха остаётся там, где её оставил прошлый прогон
+  // (обычно scrollTop=0, верх). Тогда второй прогон видит только ранее
+  // загруженное окно и выдаёт меньше первого. Перед сбором всегда уходим вниз,
+  // к самым новым: дальше идём вверх и проходим всю доступную историю.
+  let rewound = false
+  if (typeof driver.rewind === 'function') {
+    const reset = await driver.rewind()
+    if (cancelled()) return cancelledResult()
+    if (reset && reset.cancelled) return cancelledResult()
+    if (reset && reset.ownerMismatch === true) {
+      reasons.push(reset.code === 'FEED_CONTENT_CHANGED' ? 'TG_FEED_CONTENT_CHANGED' : 'TG_FEED_OWNER_MISMATCH')
+      return result('error')
+    }
+    rewound = !!(reset && reset.ok === true)
+  }
+  try {
+    for (;;) {
+      if (cancelled()) return cancelledResult()
+      const window = await driver.read()
+      if (cancelled()) return cancelledResult()
+      if (window && window.cancelled) return cancelledResult()
+      // The feed could not be proven to belong to the requested peer. Never
+      // treat it as this peer's history: keep the already emitted prefix and
+      // stop with an explicit reason instead of guessing.
+      if (window && window.ownerMismatch === true) {
+        reasons.push(window.code === 'FEED_CONTENT_CHANGED' ? 'TG_FEED_CONTENT_CHANGED' : 'TG_FEED_OWNER_MISMATCH')
+        return result(emitted ? 'partial' : 'error')
+      }
+      if (window && window.timeout) { reasons.push('TG_TIMEOUT'); return result(emitted ? 'partial' : 'unknown') }
+      if (!window || !Array.isArray(window.messages)) { reasons.push('TG_READ_FAILED'); return result(emitted ? 'partial' : 'error') }
+      if (window.identity !== request.chatKey) { reasons.push('TG_IDENTITY_MISMATCH'); return result(emitted ? 'partial' : 'error') }
+      // A short bounded grace period permits asynchronous initial loading; it is not EOF.
+      if (!observedNonempty && window.messages.length === 0) {
+        initialEmptyReads += 1
+        if (initialEmptyReads >= 20) { reasons.push('TG_INITIAL_EMPTY_GRACE_EXHAUSTED'); return result('unknown') }
+        await pause(1000)
+        continue
+      }
+      if (window.messages.length) observedNonempty = true
+      const batch = []
+      let newIds = 0
+      for (const item of window.messages) {
+        if (!item || typeof item !== 'object') { reasons.push('TG_INVALID_MESSAGE'); continue }
+        const id = item.mid == null ? '' : String(item.mid)
+        let stamp = item.ts === null || item.ts === undefined || item.ts === '' ? null : Number(item.ts)
+        if (stamp !== null && Number.isFinite(stamp) && Math.abs(stamp) < 100000000000) stamp *= 1000
+        if (!Number.isFinite(stamp) || stamp === null || Math.abs(stamp) > 8640000000000000) stamp = null
+        // Compare the complete exposed observation, not just the ID. This is
+        // a local observation identity, not proof of a source revision/snapshot.
+        const signature = JSON.stringify(item)
+        if (stamp !== null && stamp > request.cutoffMs) {
+          if (id) {
+            let after = excluded.get(id)
+            if (!after) { after = new Set(); excluded.set(id, after) }
+            if (!after.has(signature)) { after.add(signature); counts.excludedAfterCutoff += 1; newIds += 1 }
+            if (seen.has(id) && !reasons.includes('TG_ID_VERSION_CONFLICT')) reasons.push('TG_ID_VERSION_CONFLICT')
+          } else {
+            counts.excludedAfterCutoff += 1
+            if (!reasons.includes('TG_ID_MISSING')) reasons.push('TG_ID_MISSING')
+          }
+          continue
+        }
+        let ordinal = 0
+        if (id) {
+          let versions = seen.get(id)
+          if (!versions) { versions = new Map(); seen.set(id, versions) }
+          if (versions.has(signature)) continue
+          ordinal = versions.size + 1
+          versions.set(signature, ordinal)
+          newIds += 1
+          if ((ordinal > 1 || excluded.has(id)) && !reasons.includes('TG_ID_VERSION_CONFLICT')) reasons.push('TG_ID_VERSION_CONFLICT')
+        } else {
+          counts.unidentifiedObservations += 1
+          if (!reasons.includes('TG_ID_MISSING')) reasons.push('TG_ID_MISSING')
+        }
+        if (stamp === null) counts.undated += 1
+        batch.push({
+          service: 'tg', chatId: request.chatKey, sourceMessageId: id || null,
+          // Distinct local observations remain distinct in the legacy deduper;
+          // this identifier does not claim a source-provided revision.
+          messageId: id ? 'tg:v3:id:' + id.length + ':' + id + ':' + ordinal : 'tg:v3:missing:' + counts.unidentifiedObservations,
+          timestamp: stamp === null ? null : new Date(stamp).toISOString(),
+          timestampMs: stamp, text: typeof item.text === 'string' ? item.text : '',
+          author: typeof item.author === 'string' ? item.author : '',
+          sourceIdUncertain: !id, sourceVersionUncertain: true
+        })
+      }
+      // Глубина: если очередное окно даёт больше, чем осталось до лимита,
+      // берём только самые новые его наблюдения и сразу закрываем сбор штатно.
+      // Это не ошибка источника и не EOF — причина TG_MESSAGE_LIMIT.
+      let truncated = false
+      if (limit !== null && batch.length && emitted + batch.length > limit) {
+        const selected = selectNewest(batch, Math.max(0, limit - emitted))
+        counts.omittedOverLimit += batch.length - selected.length
+        truncated = true
+        batch.splice(0, batch.length, ...selected)
+      }
+      if (batch.length) {
+        if (cancelled()) return cancelledResult()
+        await emit(batch)
+        emitted += batch.length
+        counts.emitted = emitted
+        if (cancelled()) return cancelledResult()
+      }
+      if (truncated) {
+        reasons.push('TG_MESSAGE_LIMIT')
+        return result('limited')
+      }
+      const count = window.messages.length
+      const top = Number.isFinite(window.scrollTop) ? Number(window.scrollTop) : null
+      // Гидратация: до первой прокрутки ждём, пока лента наполнится. Готовность:
+      // два подряд одинаковых count (400 мс) либо исчезновение индикатора
+      // загрузки после того, как он был виден. Дедлайн завершает ожидание, а не
+      // отменяет сбор: уже прочитанное окно выгружается как обычно.
+      if (!hydrated) {
+        const busy = await busyNow()
+        if (busy === true) hydrateBusySeen = true
+        const stable = hydrateLast >= 0 && count > 0 && count === hydrateLast
+        const cleared = hydrateBusySeen && busy === false
+        hydrateLast = count
+        if (stable || cleared || now() >= hydrateUntil) hydrated = true
+        else { await pause(POLL_MS); continue }
+      }
+      // Новые стабильные ID — прогресс; окно ожидания при этом закрывается,
+      // как и грейс на верхней границе: сбор продолжается обычным циклом.
+      if (newIds > 0) { stalls = 0; waitUntil = 0; atTopWindow = false; topGraceLeft = 0 }
+      // Окно ожидания после прокрутки: считаем от состояния до advance, чтобы
+      // увидеть и наш собственный подъём (scrollTop уменьшился), и догрузку
+      // webk (окно выросло). Stall начисляется только по истечении окна.
+      if (waitUntil > 0) {
+        const grew = count > waitCount
+        const moved = top !== null && waitTop !== null && top < waitTop
+        // На верхней границе подъём — это наш собственный последний шаг, а не
+        // догрузка: ждём полное окно именно роста окна; его истечение на верху
+        // уходит в грейс-проверку ниже, а не сразу в TG_TOP_REACHED.
+        if (!grew && !(moved && !atTopWindow) && now() < waitUntil) { await pause(POLL_MS); continue }
+        waitUntil = 0
+        if (grew) { stalls = 0; atTopWindow = false; topGraceLeft = 0 }
+        else if (atTopWindow) {
+          // Верх загруженной ленты — ещё не доказанный конец истории: webk
+          // может подгрузить последние сообщения уже после scrollTop=0. Даём
+          // два грейс-окна по ~2 с (перечитывая ленту каждые 400 мс) и только
+          // два пустых подряд закрывают сбор как TG_TOP_REACHED.
+          if (topGraceLeft > 1) {
+            topGraceLeft -= 1
+            waitUntil = now() + TOP_GRACE_MS
+            waitCount = count
+            waitTop = top
+            await pause(POLL_MS)
+            continue
+          }
+          reasons.push('TG_TOP_REACHED')
+          return result(rewound ? 'complete' : 'partial')
+        } else if (moved) stalls = 0
+        else stalls += 1
+      }
+      if (stalls >= STALL_LIMIT) { reasons.push('TG_NO_PROGRESS'); return result(emitted ? 'partial' : 'unknown') }
+      await busyWait()
+      if (cancelled()) return cancelledResult()
+      const advance = await driver.advance()
+      if (cancelled()) return cancelledResult()
+      if (advance && advance.cancelled) return cancelledResult()
+      if (advance && advance.ownerMismatch === true) {
+        reasons.push(advance.code === 'FEED_CONTENT_CHANGED' ? 'TG_FEED_CONTENT_CHANGED' : 'TG_FEED_OWNER_MISMATCH')
+        return result(emitted ? 'partial' : 'error')
+      }
+      if (advance && advance.timeout) { reasons.push('TG_TIMEOUT'); return result(emitted ? 'partial' : 'error') }
+      if (!advance || typeof advance !== 'object') { reasons.push('TG_SCROLL_FAILED'); return result(emitted ? 'partial' : 'error') }
+      // A real upward movement can traverse already-mounted messages before new IDs appear.
+      if (advance.scrolled === true) stalls = 0
+      // atTop: верхняя граница ленты, прокрутка не двигает. Верх не закрывает
+      // сбор сразу — ниже два грейс-окна по ~2 с на возможную подгрузку webk.
+      atTopWindow = advance.atTop === true
+      topGraceLeft = atTopWindow ? TOP_GRACE_TRIES : 0
+      // Окно ожидания на следующий шаг открываем сразу после прокрутки: база —
+      // последнее прочитанное окно.
+      waitUntil = now() + (atTopWindow ? TOP_GRACE_MS : WAIT_MS)
+      waitCount = count
+      waitTop = top
+      await pause(POLL_MS)
+    }
+  } catch (error) {
+    reasons.push('TG_DRIVER_FAILED')
+    return result(emitted ? 'partial' : 'error')
+  }
+}
+/* TG_ALL_HISTORY_ENGINE_END */
+
+// Internal v2 wire: bounded unacknowledged batches, one session per pin.
+// A pending guest JavaScript promise cannot be physically cancelled.
+async function __chatHubTgWaitReady(view, current, budgetMs = 8000) {
+  const deadline = Date.now() + Math.min(18000, Math.max(1, budgetMs))
+  let navigation = 0
+  let failed = false
+  const owner = {}
+  const onStart = () => { navigation += 1 }
+  const onFail = event => { if (!event || event.isMainFrame !== false) failed = true }
+  // Electron can reject isLoading synchronously until the guest is attached.
+  const isIdle = () => { try { return view.isLoading() === false } catch (e) { return false } }
+  try {
+    view.addEventListener('did-start-loading', onStart)
+    view.addEventListener('did-fail-load', onFail)
+    while (current() && !failed && view.isConnected !== false && Date.now() < deadline) {
+      if (typeof view.isLoading !== 'function') return null
+      if ((!view.dataset || view.dataset.loadedSrc) && isIdle()) {
+        let probe = view.__chatHubReadyProbe
+        if (!probe) {
+          probe = { owner, navigation, epoch: view.__chatHubNavigationEpoch, settled: false, value: null }
+          view.__chatHubReadyProbe = probe
+          Promise.resolve().then(() => view.executeJavaScript('document.readyState')).then(
+            value => { probe.value = value; probe.settled = true },
+            () => { probe.settled = true }
+          )
+        }
+        if (probe.settled) {
+          if (view.__chatHubReadyProbe === probe) delete view.__chatHubReadyProbe
+          if (probe.value === 'complete' && current() && !failed && Date.now() < deadline && view.isConnected !== false &&
+              (probe.owner !== owner || probe.navigation === navigation) &&
+              probe.epoch === view.__chatHubNavigationEpoch && isIdle()) return { epoch: probe.epoch }
+        }
+      }
+      const pause = Math.min(150, Math.max(0, deadline - Date.now()))
+      if (pause) await new Promise(resolve => setTimeout(resolve, pause))
+    }
+  } catch (e) {
+    return null
+  } finally {
+    try { view.removeEventListener('did-start-loading', onStart) } catch (e) {}
+    try { view.removeEventListener('did-fail-load', onFail) } catch (e) {}
+  }
+  return null
+}
+
+async function __chatHubTgRefreshAfterNavigation(view, session, current, budgetMs = 8000) {
+  try {
+    if (!current() || session.pendingScroll || (session.navigationRecoveries || 0) >= 2) return false
+    session.navigationRecoveries = (session.navigationRecoveries || 0) + 1
+    const ready = await __chatHubTgWaitReady(view, current, budgetMs)
+    if (!current() || !ready || view.isConnected === false || typeof view.isLoading !== 'function' ||
+        view.isLoading() !== false || view.__chatHubNavigationEpoch !== ready.epoch) return false
+    session.navigationEpoch = ready.epoch
+    return true
+  } catch (e) { return false }
+}
+
+const __chatHubTgRuns = new Map()
+// Параметр запуска: предел уникальных сообщений на чат. Значение по умолчанию
+// задаётся один раз здесь, на границе приёма запроса; скан получает готовое
+// число в engineRequest и ничего не подставляет сам.
+const TG_MESSAGE_LIMIT_DEFAULT = 200
+function __chatHubTgMessageLimit(value) {
+  const raw = typeof value === 'string' && value.trim() ? Number(value) : value
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : TG_MESSAGE_LIMIT_DEFAULT
+}
+// Терпеливое открытие peer: 25 с по умолчанию, настраивается (1..120 с).
+// Бюджет не является доказательством личности: hash+peer проверяются заново,
+// а атомарный identity guard перед чтением остаётся без изменений.
+/* TG_PEER_BUDGET_BEGIN */
+const TG_PEER_READY_BUDGET_DEFAULT = 25000
+function __chatHubTgPeerBudget(value) {
+  const raw = typeof value === 'string' && value.trim() ? Number(value) : value
+  return Number.isSafeInteger(raw) && raw > 0 ? Math.min(120000, Math.max(1000, raw)) : TG_PEER_READY_BUDGET_DEFAULT
+}
+/* TG_PEER_BUDGET_END */
+/* TG_PEER_AWAIT_BEGIN */
+async function __chatHubTgAwaitPeer(options) {
+  const opts = options && typeof options === 'object' ? options : {}
+  const budgetMs = Number.isSafeInteger(opts.budgetMs) && opts.budgetMs > 0 ? opts.budgetMs : TG_PEER_READY_BUDGET_DEFAULT
+  const now = typeof opts.now === 'function' ? opts.now : Date.now
+  const sleep = typeof opts.sleep === 'function' ? opts.sleep : (ms => new Promise(resolve => setTimeout(resolve, ms)))
+  const current = typeof opts.current === 'function' ? opts.current : () => true
+  const probe = typeof opts.probe === 'function' ? opts.probe : null
+  const reopen = typeof opts.reopen === 'function' ? opts.reopen : null
+  if (!probe) return { ok: false, code: 'TG_PEER_NOT_READY', reopens: 0 }
+  const started = now()
+  const deadline = started + budgetMs
+  let reopens = 0
+  let lastReopen = started
+  // Отдельный счётчик «тёплых» переоткрытий: страница показывает coherent
+  // peer прошлого чата, пока hash ещё старый. Это не готовность и не чужой
+  // peer: сначала пробуем переключить строку, identity не ослабляется.
+  let staleReopens = 0
+  let lastStale = started
+  while (current() && now() < deadline) {
+    let value = null
+    try { value = await probe(Math.max(1, deadline - now())) } catch (e) { value = { failed: true } }
+    if (!current()) return { cancelled: true }
+    if (value && value.cancelled) return { cancelled: true }
+    // Только явное совпадение hash и непустой peerId считается готовностью.
+    // timeout/failed/waiting повторяются до бюджета и успехом не являются.
+    if (value && value.hashMatch === true && value.peerId && value.peerOk === true) {
+      return { ok: true, peerId: String(value.peerId), elapsedMs: now() - started, reopens, staleReopens }
+    }
+    // Числовой peer уже равен запрошенному id — личность доказана, даже если
+    // hash страницы отстал. Это не подмена: peerId сверен с целевым hash.
+    if (value && value.peerMatch === true && value.peerId) {
+      return { ok: true, peerId: String(value.peerId), elapsedMs: now() - started, reopens, staleReopens, hashLag: value.hashMatch !== true }
+    }
+    // Coherent старая страница (peer соответствует своему прежнему hash):
+    // тёплое переоткрытие строки вместо ложного identity mismatch.
+    if (value && value.hashMatch === false && value.peerId && value.coherent === true && reopen) {
+      if (staleReopens < 3 && now() - lastStale >= 2500) {
+        staleReopens += 1
+        lastStale = now()
+        try { await reopen() } catch (e) {}
+        if (!current()) return { cancelled: true }
+      }
+      const pause = Math.min(500, Math.max(0, deadline - now()))
+      if (pause) await sleep(pause)
+      continue
+    }
+    if (value && value.hashMatch === false && value.peerId) {
+      return { ok: false, code: 'TG_IDENTITY_MISMATCH', elapsedMs: now() - started, reopens, staleReopens, last: value }
+    }
+    // hash совпал, но peerId не равен числовому ID — это не «ещё грузится»,
+    // а чужое/несогласованное состояние; identity guard не обходим.
+    if (value && value.hashMatch === true && value.peerId && value.peerOk === false) {
+      return { ok: false, code: 'TG_IDENTITY_MISMATCH', elapsedMs: now() - started, reopens, last: value }
+    }
+    // Прогреваем вьюху повторным открытием той же строки по ID, не более 2 раз.
+    if (reopen && reopens < 2 && now() - lastReopen >= 5000) {
+      reopens += 1
+      lastReopen = now()
+      try { await reopen() } catch (e) {}
+      if (!current()) return { cancelled: true }
+      continue
+    }
+    const pause = Math.min(500, Math.max(0, deadline - now()))
+    if (pause) await sleep(pause)
+  }
+  return { ok: false, code: current() ? 'TG_PEER_NOT_READY' : 'TG_CANCELLED', elapsedMs: now() - started, reopens, staleReopens }
+}
+/* TG_PEER_AWAIT_END */
+/* TG_FEED_BIND_V1_BEGIN */
+// Привязка конкретного DOM-узла ленты к peer. webk пересоздаёт pane при
+// перерисовке, поэтому замена узла при том же доказанном владельце — не
+// признак чужого чата. Перепривязка разрешена только когда владелец
+// подтверждён, peer совпадает с сохранённым, а новое окно содержит хотя бы
+// один anchor mid прежней привязки. Всё остальное — fail-closed, как раньше.
+function __chatHubTgFeedBind(saved, owner, node, peer, runId, cutoffMs, wanted, bound) {
+  const want = String(peer == null ? '' : peer)
+  if (!owner || owner.ok !== true) return { ok: false, mismatch: true, code: (owner && owner.code) || 'FEED_OWNER_UNPROVEN' }
+  if (owner.ownerPeer !== want) return { ok: false, mismatch: true, code: 'FEED_OWNER_MISMATCH' }
+  if (bound !== true) return { ok: true, rebind: false, fresh: true }
+  if (!saved || saved.node == null) return { ok: false, failed: true }
+  if (saved.runId !== runId || saved.cutoffMs !== cutoffMs || saved.peer !== want || saved.wanted !== wanted) {
+    return { ok: false, failed: true }
+  }
+  if (saved.node === node) {
+    if (saved.ownerPeer !== owner.ownerPeer || saved.ownerVia !== owner.via) {
+      return { ok: false, mismatch: true, code: 'FEED_OWNER_CHANGED' }
+    }
+    return { ok: true, rebind: false, fresh: false }
+  }
+  return { ok: true, rebind: true, fresh: false }
+}
+
+function __chatHubTgFeedRebind(state, node, owner, messages) {
+  if (!state || !node) return false
+  if (owner && owner.ok === true && owner.ownerPeer !== undefined &&
+      String(owner.ownerPeer) !== String(state.peer)) return false
+  const mids = []
+  for (const item of Array.isArray(messages) ? messages : []) {
+    const mid = item && item.mid ? String(item.mid) : ''
+    if (mid && !mids.includes(mid)) mids.push(mid)
+    if (mids.length >= 20) break
+  }
+  if (!mids.length) return false
+  const anchors = Array.isArray(state.anchorMids) ? state.anchorMids.map(String) : []
+  // Пустой набор anchor — непрерывность не доказана; перепривязка запрещена.
+  if (!anchors.length || !mids.some(mid => anchors.includes(mid))) return false
+  state.node = node
+  if (owner && owner.ok === true) { state.ownerPeer = owner.ownerPeer; state.ownerVia = owner.via }
+  state.anchorMids = mids
+  return true
+}
+/* TG_FEED_BIND_V1_END */
+/* TG_WIRE_BEGIN */
+async function __chatHubTgAllHistoryWire(request) {
+  const chat = Array.isArray(request.chats) && request.chats.length === 1 ? request.chats[0] : null
+  const pinId = chat && String(chat.pinId)
+  const invalid = !chat || request.schemaVersion !== 2 || !Number.isSafeInteger(request.cutoffMs) ||
+    typeof request.runId !== 'string' || !request.runId || !pinId
+  if (invalid) return JSON.stringify({ runId: request.runId || null, error: 'TG_INVALID_REQUEST' })
+  const old = __chatHubTgRuns.get(pinId)
+  if (request.action === 'cancel') {
+    if (old && old.runId === request.runId) old.signal.aborted = true
+    return JSON.stringify({ runId: request.runId, cancelled: true })
+  }
+  if (request.action === 'start') {
+    if (old && old.runId !== request.runId) {
+      old.signal.aborted = true
+      // Do not allow a late queued scroll to move a newer run's view.
+      if (old.pendingScroll) return JSON.stringify({ runId: request.runId, error: 'TG_PREVIOUS_SCROLL_PENDING' })
+    }
+    if (!old || old.runId !== request.runId) {
+      const hash = (String(chat.url || '').match(/#([-@A-Za-z0-9_]+)$/) || [])[1] || ''
+      const pin = (state.cfg.pinned || []).find(item => String(item.id) === pinId)
+      const view = pin && typeof ensurePinView === 'function' ? ensurePinView(pin) : null
+      if (!hash || !view || view.isConnected === false || typeof view.executeJavaScript !== 'function') {
+        return JSON.stringify({ runId: request.runId, error: 'TG_VIEW_NOT_READY' })
+      }
+      const session = { runId: request.runId, cutoffMs: request.cutoffMs, signal: { aborted: false }, queue: [], seq: 0, result: null, pendingScroll: false, peer: '',
+        messageLimit: __chatHubTgMessageLimit(request.messageLimit) }
+      __chatHubTgRuns.set(pinId, session)
+      const current = () => __chatHubTgRuns.get(pinId) === session && !session.signal.aborted
+      let readyBudget = 8000
+      if (pin.url && view.dataset && !view.dataset.loadedSrc) {
+        enqueueLoad(view, pin.url, true)
+        // The current queue head can consume eight seconds before this view starts.
+        readyBudget = 17000
+      }
+      // Stale cached pin view: dataset.loadedSrc already equals the pin URL, so
+      // enqueueLoad() returns without navigating and the page may still show a
+      // previous chat. Probe the real hash once and force exactly one reload
+      // when the view is idle and the hash differs. Identity is not assumed.
+      if (pin.url && view.dataset && view.dataset.loadedSrc && typeof view.executeJavaScript === 'function') {
+        let idle = false
+        try { idle = typeof view.isLoading !== 'function' || view.isLoading() === false } catch (e) { idle = false }
+        if (idle) {
+          let currentHash = null
+          try {
+            const raw = await Promise.race([
+              Promise.resolve(view.executeJavaScript('String((location&&location.hash)||"")')),
+              new Promise(resolve => setTimeout(() => resolve(null), 1500))
+            ])
+            if (typeof raw === 'string') currentHash = raw
+          } catch (e) { currentHash = null }
+          if (typeof currentHash === 'string' && currentHash.toLowerCase() !== '#' + hash.toLowerCase() &&
+              typeof view.loadURL === 'function') {
+            try { view.loadURL(pin.url) } catch (e) {}
+            readyBudget = 17000
+          }
+        }
+      }
+      const ready = await __chatHubTgWaitReady(view, current, readyBudget)
+      if (!current()) return JSON.stringify({ runId: request.runId, cancelled: true })
+      if (!ready) {
+        if (__chatHubTgRuns.get(pinId) === session) __chatHubTgRuns.delete(pinId)
+        return JSON.stringify({ runId: request.runId, error: 'TG_VIEW_NOT_READY' })
+      }
+      session.navigationEpoch = ready.epoch
+      const guest = async (script, scrolling, timeoutMs = 4000) => {
+        if (!current()) return { cancelled: true }
+        const stable = () => {
+          try { return view.isConnected !== false && view.__chatHubNavigationEpoch === session.navigationEpoch && typeof view.isLoading === 'function' && view.isLoading() === false } catch (e) { return false }
+        }
+        if (!stable()) {
+          const refreshed = await __chatHubTgRefreshAfterNavigation(view, session, current)
+          if (!current()) return { cancelled: true }
+          if (!refreshed || !stable()) return { failed: true }
+        }
+        if (scrolling) session.pendingScroll = true
+        let promise
+        try { promise = Promise.resolve(view.executeJavaScript(script)) } catch (e) { promise = Promise.reject(e) }
+        if (scrolling) promise.then(() => { session.pendingScroll = false }, () => { session.pendingScroll = false })
+        let timer
+        const timeout = new Promise(resolve => { timer = setTimeout(() => resolve({ timeout: true }), Math.min(4000, Math.max(1, timeoutMs))) })
+        let value
+        try { value = await Promise.race([promise, timeout]) } catch (e) { value = { failed: true } }
+        clearTimeout(timer)
+        if (!current()) return { cancelled: true }
+        if (!stable()) {
+          if (!scrolling && !(value && value.timeout)) {
+            const refreshed = await __chatHubTgRefreshAfterNavigation(view, session, current, 700)
+            if (!current()) return { cancelled: true }
+            if (refreshed && stable()) return guest(script, false, timeoutMs)
+          }
+          return { failed: true }
+        }
+        if (typeof value === 'string') { try { value = JSON.parse(value) } catch (e) { return { failed: true } } }
+        return value
+      }
+      // One warm reopen: main list first (folder/archive context), then the row
+      // by href or stable data-peer-id. Shared by peer warm-up and owner retry.
+      const reopenRow = async () => {
+        if (typeof __chatHubTgClickAllChats === 'function') {
+          try { await guest('(' + __chatHubTgClickAllChats.toString() + ')()', false, 4000) } catch (e) {}
+          await new Promise(resolve => setTimeout(resolve, 200))
+        }
+        const script = '(' + __chatHubTgClickRow.toString() + ')(' + JSON.stringify(hash) + ',' + JSON.stringify(chat.title || '') + ',12)'
+        await guest(script, false, 4000)
+      }
+      // Patient peer readiness: hash+peer are re-checked, never assumed. The
+      // view is warmed by reopening the same row (by ID) at most twice.
+      const peerProbeScript = '(function(hash){const x=(' + __chatHubTgIdentity.toString() + ')();' +
+        'const h=String(x.hash||"").toLowerCase(),want="#"+String(hash).toLowerCase();' +
+        'const peerId=String(x.peerId||"");const numeric=/^-?[0-9]+$/.test(String(hash));' +
+        'const peerOk=!!peerId&&(!numeric||peerId===String(hash));' +
+        'const peerMatch=!!peerId&&numeric===true&&peerId===String(hash);' +
+        'const coherent=!!peerId&&!!x.hash&&(!numeric||String(x.hash||"").replace(/^#/,"").toLowerCase()===peerId);' +
+        'return {hashMatch:h===want,peerId:peerId,peerOk:peerOk,peerMatch:peerMatch,coherent:coherent,waiting:h===want&&!peerOk}})(' + JSON.stringify(hash) + ')'
+      const peerReady = await __chatHubTgAwaitPeer({
+        budgetMs: __chatHubTgPeerBudget(request.peerReadyMs !== undefined ? request.peerReadyMs
+          : (state && state.cfg ? state.cfg.mcpTgPeerReadyMs : undefined)),
+        current,
+        probe: async remaining => {
+          const probe = await guest(peerProbeScript, false, Math.min(4000, Math.max(1, remaining)))
+          if (!probe) return { failed: true }
+          return probe
+        },
+        reopen: reopenRow
+      })
+      if (peerReady.cancelled) return JSON.stringify({ runId: request.runId, cancelled: true })
+      if (!peerReady.ok) {
+        // Peer не поднялся за бюджет. Для деактивированной базовой группы это
+        // не сбой: сервер подтверждает существование, но открывать нечего.
+        // Проверка read-only и только для TG_PEER_NOT_READY; mismatch и
+        // отмена сюда не попадают.
+        if (peerReady.code === 'TG_PEER_NOT_READY' && typeof __chatHubTgEmptyChatProbe === 'function') {
+          const emptyProbe = await guest('(' + __chatHubTgEmptyChatProbe.toString() + ')(' + JSON.stringify(hash) + ')', false, 4000)
+          if (!current()) return JSON.stringify({ runId: request.runId, cancelled: true })
+          if (emptyProbe && emptyProbe.mismatch === true) {
+            if (__chatHubTgRuns.get(pinId) === session) __chatHubTgRuns.delete(pinId)
+            return JSON.stringify({ runId: request.runId, error: 'TG_IDENTITY_MISMATCH' })
+          }
+          if (emptyProbe && emptyProbe.applicable === true && emptyProbe.found === true && emptyProbe.deactivated === true) {
+            // Пустота доказана серверным getFullChat и либо count=0/пустой
+            // историей, либо отсутствием диалога в локальном списке.
+            const zeroMessages = (emptyProbe.participants === 0 &&
+              (emptyProbe.historyEmpty === true || emptyProbe.topMessageAbsent === true)) || emptyProbe.dialogAbsent === true
+            if (zeroMessages) {
+              if (__chatHubTgRuns.get(pinId) === session) __chatHubTgRuns.delete(pinId)
+              return JSON.stringify({
+                runId: request.runId, cutoffMs: request.cutoffMs,
+                empty: { status: 'ok', count: 0, empty: true, code: 'TG_CHAT_EMPTY_DEACTIVATED', proof: emptyProbe.dialogAbsent === true ? 'dialog_absent' : 'deactivated_empty' }
+              })
+            }
+          }
+          // Ответ getFullChat доказал, что чата нет/он недоступен иначе.
+          if (emptyProbe && emptyProbe.applicable === true && emptyProbe.found === false) {
+            if (__chatHubTgRuns.get(pinId) === session) __chatHubTgRuns.delete(pinId)
+            return JSON.stringify({ runId: request.runId, error: 'TG_CHAT_UNAVAILABLE' })
+          }
+        }
+        if (__chatHubTgRuns.get(pinId) === session) __chatHubTgRuns.delete(pinId)
+        return JSON.stringify({ runId: request.runId, error: peerReady.code })
+      }
+      // A complete document may precede the chat peer; never read until the
+      // exact hash and peer pass the same identity guard used for scrolling.
+      const identityCheck = 'if(document.readyState!=="complete")return {failed:true};const ident=(' + __chatHubTgIdentity.toString() + ')();' +
+        'if(String(ident.hash||"").toLowerCase()!=="#"+wanted.toLowerCase())return {mismatch:true};' +
+        'if(!ident.peerId)return {waiting:true};' +
+        'if((peer&&String(ident.peerId)!==peer)||(/^-?[0-9]+$/.test(wanted)&&String(ident.peerId)!==wanted))return {mismatch:true};'
+/* TG_FEED_OWNER_V1_BEGIN */
+// TG_FEED_OWNER_V1. A laid-out feed may be read only for the peer the DOM ties
+// it to. webk exposes the open chat id on the pane container in some builds and
+// only on the .top .peer-title[data-peer-id] header in others — the same split
+// __chatHubTgVerifyOpen already handles for navigation. Proof order:
+//   1. the feed or an ancestor carries data-peer-id: it must equal the header
+//      peer. A different value is a mismatch, never a silent rebind;
+//   2. .bubble[data-peer-id] inside the feed: every exposed value must match;
+//   3. otherwise the single-pane contract: the nearest common ancestor of the
+//      unique identity header and this feed holds exactly one peer header and
+//      one feed. webk mounts one chat pane per open peer and replaces it on a
+//      switch, so that pane is the ownership unit for header and bubbles;
+//   4. a synthetic document without element links cannot express ownership, so
+//      the legacy selection contract applies there. A real document always has
+//      parentElement/querySelectorAll, so this branch is unreachable live.
+// Every other outcome fails closed: an unproven feed must not look like data.
+      function __chatHubTgFeedOwner(node, wanted) {
+        const want = String(wanted == null ? '' : wanted)
+        if (!node || !want) return { ok: false, code: 'FEED_OWNER_UNPROVEN' }
+        const peerOf = el => {
+          try { return el && typeof el.getAttribute === 'function' ? String(el.getAttribute('data-peer-id') || '') : '' } catch (e) { return '' }
+        }
+        const linked = typeof node.closest === 'function' || !!node.parentElement
+        if (!linked || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+          return { ok: true, via: 'legacy-fixture', ownerPeer: want }
+        }
+        let bubbles = []
+        try { bubbles = typeof node.querySelectorAll === 'function' ? Array.from(node.querySelectorAll('.bubble[data-peer-id]')) : [] } catch (e) { bubbles = [] }
+        const bubblePeers = [...new Set(bubbles.map(peerOf).filter(Boolean))]
+        if (bubblePeers.length > 1) return { ok: false, code: 'FEED_OWNER_MISMATCH', ownerPeer: bubblePeers.join(',') }
+        if (bubblePeers.length === 1 && bubblePeers[0] !== want) return { ok: false, code: 'FEED_OWNER_MISMATCH', ownerPeer: bubblePeers[0] }
+        const bubbleMatch = bubblePeers.length === 1
+        let owner = null
+        if (typeof node.closest === 'function') {
+          try { owner = node.closest('[data-peer-id]') } catch (e) { owner = null }
+        } else {
+          let walk = node.parentElement || null
+          while (walk && !peerOf(walk)) walk = walk.parentElement || null
+          owner = walk
+        }
+        if (owner) {
+          const value = peerOf(owner)
+          if (!value) return { ok: false, code: 'FEED_OWNER_UNPROVEN', ownerPeer: '' }
+          if (value !== want) return { ok: false, code: 'FEED_OWNER_MISMATCH', ownerPeer: value }
+          return { ok: true, via: 'owner-attr', ownerPeer: value }
+        }
+        if (bubbleMatch) return { ok: true, via: 'bubble-attr', ownerPeer: bubblePeers[0] }
+        const headers = []
+        const collect = selector => {
+          let found = []
+          try { found = Array.from(document.querySelectorAll(selector)) } catch (e) { found = [] }
+          for (const el of found) if (!headers.includes(el) && peerOf(el)) headers.push(el)
+        }
+        collect('#column-center .top .peer-title[data-peer-id]')
+        collect('#column-center .topbar .peer-title[data-peer-id]')
+        collect('#column-center .chat-info .peer-title[data-peer-id]')
+        if (!headers.length) return { ok: false, code: 'FEED_OWNER_UNPROVEN' }
+        const headerPeers = [...new Set(headers.map(peerOf))]
+        if (headerPeers.length > 1) return { ok: false, code: 'FEED_OWNER_AMBIGUOUS', ownerPeer: headerPeers.join(',') }
+        if (headerPeers[0] !== want) return { ok: false, code: 'FEED_OWNER_MISMATCH', ownerPeer: headerPeers[0] }
+        const header = headers[0]
+        const nested = (a, b) => a === b ||
+          (a && typeof a.contains === 'function' && a.contains(b)) ||
+          (b && typeof b.contains === 'function' && b.contains(a))
+        if (nested(header, node)) return { ok: false, code: 'FEED_OWNER_UNPROVEN' }
+        let pane = header.parentElement || null
+        while (pane && !(typeof pane.contains === 'function' && pane.contains(node))) pane = pane.parentElement || null
+        if (!pane || (typeof document.body !== 'undefined' && pane === document.body) ||
+            (typeof document.documentElement !== 'undefined' && pane === document.documentElement)) {
+          return { ok: false, code: 'FEED_OWNER_UNPROVEN' }
+        }
+        let paneHeaders = []
+        try { paneHeaders = Array.from(pane.querySelectorAll('.peer-title[data-peer-id]')).filter(peerOf) } catch (e) { paneHeaders = [] }
+        const panePeers = [...new Set(paneHeaders.map(peerOf))]
+        if (panePeers.length !== 1 || panePeers[0] !== want) return { ok: false, code: 'FEED_OWNER_MISMATCH', ownerPeer: panePeers.join(',') }
+        let others = []
+        try { others = Array.from(pane.querySelectorAll('.bubbles-scrollable, .bubbles')).filter(el => el !== node && !nested(el, node)) } catch (e) { others = [] }
+        if (others.length) return { ok: false, code: 'FEED_OWNER_AMBIGUOUS' }
+        return { ok: true, via: 'pane-contract', ownerPeer: want }
+      }
+      /* TG_FEED_OWNER_V1_END */
+      // Persist the concrete DOM node in the guest. The host's bound flag makes
+      // a document replacement fail closed instead of silently binding anew.
+      // The owner proof runs on every call, including the first one, so a pane
+      // that already belongs to another peer is rejected before any read.
+      const feedCheck = 'const node=(' + __chatHubTgSelectFeed.toString() + ')();if(!node)return {failed:true};' +
+        'const owner=(' + __chatHubTgFeedOwner.toString() + ')(node,String(ident.peerId));' +
+        'if(!owner||!owner.ok)return {ownerMismatch:true,ownerCode:(owner&&owner.code)||"FEED_OWNER_UNPROVEN"};' +
+        'const key="__chatHubTgBoundFeedV1";const saved=globalThis[key];const peerNow=String(ident.peerId);' +
+        'const bind=(' + __chatHubTgFeedBind.toString() + ')(saved,owner,node,peerNow,runId,cutoffMs,wanted,bound);' +
+        'if(!bind.ok)return bind.mismatch?{ownerMismatch:true,ownerCode:bind.code||"FEED_OWNER_MISMATCH"}:{failed:true};' +
+        'if(bind.fresh){globalThis[key]={node,runId,cutoffMs,peer:peerNow,wanted,ownerPeer:owner.ownerPeer,ownerVia:owner.via}}' +
+        'const value=(' + __chatHubTgReadWindow.toString() + ')(node);' +
+        'const state=globalThis[key];' +
+        'if(bind.rebind){if(!(' + __chatHubTgFeedRebind.toString() + ')(state,node,owner,value.ok?value.messages:[]))return {failed:true}}' +
+        'if(value.ok&&state&&(!state.anchorMids||!state.anchorMids.length)){const seen=[];for(const item of value.messages){const mid=item&&item.mid?String(item.mid):"";if(mid&&!seen.includes(mid))seen.push(mid);if(seen.length>=20)break}if(seen.length)state.anchorMids=seen}'
+      // Anchor mids are the messages seen when the feed was bound. webk keeps
+      // loaded bubbles in the DOM while scrolling up, so a later read that
+      // contains none of them means the same node now shows different content.
+      // A bounded set tolerates one deleted/pruned bubble without weakening it.
+      const readScript = '((wanted,peer,runId,cutoffMs,scope,bound)=>{' + identityCheck + feedCheck +
+        'if(bound&&state&&state.anchorMids&&state.anchorMids.length&&value.ok&&!value.messages.some(item=>item&&state.anchorMids.includes(String(item.mid))))return {ownerMismatch:true,ownerCode:"FEED_CONTENT_CHANGED"};' +
+        'return {runId,cutoffMs,scope,peer:peerNow,scrollTop:Number(node.scrollTop)||0,messages:value.ok?value.messages:[]}})(' + JSON.stringify(hash) + ','
+      const moveScript = '((wanted,peer,runId,cutoffMs,scope,bound)=>{' + identityCheck + feedCheck +
+        'const before=Number(node.scrollTop)||0;node.scrollTop=before-(Number(node.clientHeight)||0)*0.9;const after=Number(node.scrollTop)||0;if(after===before)node.dispatchEvent(new Event("scroll"));return {runId,cutoffMs,scope,moved:true,scrolled:after<before,atTop:after===0,scrollTop:after,scrollHeight:Number(node.scrollHeight)||0,clientHeight:Number(node.clientHeight)||0}})(' + JSON.stringify(hash) + ','
+      // Переиспользованная вьюха может стоять наверху: перед сбором уходим вниз,
+      // к самым новым сообщениям, и только потом идём вверх.
+      const rewindScript = '((wanted,peer,runId,cutoffMs,scope,bound)=>{' + identityCheck + feedCheck +
+        'const sh=Number(node.scrollHeight)||0,ch=Number(node.clientHeight)||0;node.scrollTop=Math.max(0,sh-ch);const top=Number(node.scrollTop)||0;if(top===0)node.dispatchEvent(new Event("scroll"));return {runId,cutoffMs,scope,rewound:true,scrollTop:top,scrollHeight:sh,clientHeight:ch}})(' + JSON.stringify(hash) + ','
+      const wireArgs = () => JSON.stringify(session.peer) + ',' + JSON.stringify(session.runId) + ',' + JSON.stringify(session.cutoffMs) + ',"all_history",' + JSON.stringify(session.feedBound === true) + ')'
+      // Owner mismatch is often a stale pane, not a foreign chat. One safe retry:
+      // reopen the same row, re-verify hash+peer, reset the feed binding, then
+      // re-read. A second mismatch keeps the error code; identity never relaxes.
+      const retryOwnerOnce = async () => {
+        if (session.ownerRetried === true) return false
+        session.ownerRetried = true
+        session.feedBound = false
+        try { await guest('try{delete globalThis.__chatHubTgBoundFeedV1}catch(e){};true', false, 1500) } catch (e) {}
+        await reopenRow()
+        const deadline = Date.now() + 6000
+        while (current() && Date.now() < deadline) {
+          const probe = await guest(peerProbeScript, false, Math.min(3000, Math.max(1, deadline - Date.now())))
+          if (probe && ((probe.hashMatch === true && probe.peerOk === true) || probe.peerMatch === true)) return true
+          await new Promise(resolve => setTimeout(resolve, 250))
+        }
+        return false
+      }
+      const driver = {
+        async read() {
+          const deadline = Date.now() + 6000
+          while (current() && Date.now() < deadline) {
+            const value = await guest(readScript + wireArgs(), false, Math.max(1, deadline - Date.now()))
+            if (!current()) return { cancelled: true }
+            if (!value || value.timeout || value.cancelled) return value
+            if (value.ownerMismatch) {
+              if (await retryOwnerOnce()) return driver.read()
+              return { ownerMismatch: true, code: value.ownerCode || 'FEED_OWNER_MISMATCH' }
+            }
+            if (value.failed) return null
+            if (value.mismatch) return { identity: '', messages: [] }
+            if (value.waiting) {
+              const pause = Math.min(200, Math.max(0, deadline - Date.now()))
+              if (pause) await new Promise(resolve => setTimeout(resolve, pause))
+              continue
+            }
+            if (value.runId !== session.runId || value.cutoffMs !== session.cutoffMs || value.scope !== 'all_history') return null
+            if (!session.peer) session.peer = String(value.peer || '')
+            session.feedBound = true
+            return { identity: hash, messages: value.messages, scrollTop: value.scrollTop }
+          }
+          return current() ? { timeout: true } : { cancelled: true }
+        },
+        async advance() {
+          const value = await guest(moveScript + wireArgs(), true)
+          if (!value) return null
+          if (value.ownerMismatch) {
+            if (await retryOwnerOnce()) return driver.advance()
+            return { ownerMismatch: true, code: value.ownerCode || 'FEED_OWNER_MISMATCH' }
+          }
+          if (value.failed || value.mismatch || value.waiting) return null
+          if (!value.timeout && !value.cancelled && (value.runId !== session.runId || value.cutoffMs !== session.cutoffMs || value.scope !== 'all_history')) return null
+          return value
+        },
+        // Allow webk's asynchronous history fetch to settle before declaring no progress.
+        delay: () => new Promise(resolve => setTimeout(resolve, 2000)),
+        // Мелкий шаг опроса: окна ожидания считают время сами, а драйвер только
+        // выдерживает паузу между чтениями.
+        wait: ms => new Promise(resolve => setTimeout(resolve, Math.max(0, Number(ms) || 0))),
+        // Ставим ленту вниз, к самым новым. Возвращает ok только при доказанной
+        // привязке к тому же peer; иначе движок не вправе объявлять complete.
+        async rewind() {
+          const value = await guest(rewindScript + wireArgs(), true, 4000)
+          if (!value) return { ok: false, code: 'TG_SCROLL_FAILED' }
+          if (value.cancelled) return { cancelled: true }
+          if (value.timeout) return { ok: false, code: 'TG_TIMEOUT' }
+          if (value.ownerMismatch) {
+            if (await retryOwnerOnce()) return driver.rewind()
+            return { ok: false, ownerMismatch: true, code: value.ownerCode || 'TG_FEED_OWNER_MISMATCH' }
+          }
+          if (value.failed || value.mismatch || value.waiting) return { ok: false, code: 'TG_READ_FAILED' }
+          if (value.runId !== session.runId || value.cutoffMs !== session.cutoffMs || value.scope !== 'all_history') {
+            return { ok: false, code: 'TG_RUN_MISMATCH' }
+          }
+          if (!session.peer) session.peer = String(value.peer || '')
+          session.feedBound = true
+          return { ok: true, scrollTop: value.scrollTop, scrollHeight: value.scrollHeight, clientHeight: value.clientHeight }
+        },
+        // Индикатор загрузки webk. null — селектор не прочитан; это не «занято».
+        busy: async () => {
+          const value = await guest('(' + __chatHubTgFeedBusy.toString() + ')()', false, 2000)
+          if (!value || typeof value.busy !== 'boolean') return null
+          return value.busy
+        }
+      }
+      const engineRequest = { schemaVersion: 2, scope: 'all_history', cutoffMs: request.cutoffMs, runId: request.runId, chatKey: hash, signal: session.signal,
+        messageLimit: session.messageLimit }
+      Promise.resolve(__chatHubTgAllHistoryEngine(engineRequest, driver, async batch => {
+        while (current() && session.queue.length >= 2) await new Promise(resolve => setTimeout(resolve, 50))
+        if (current()) session.queue.push({ seq: ++session.seq, messages: batch })
+      })).then(value => { session.result = value }, () => {
+        session.result = { acquisition: 'error', reasons: ['TG_ENGINE_FAILED'], eof: { proven: false }, snapshot: { proven: false } }
+      })
+    }
+  }
+  const session = __chatHubTgRuns.get(pinId)
+  if (!session || session.runId !== request.runId || session.cutoffMs !== request.cutoffMs) return JSON.stringify({ runId: request.runId, error: 'TG_RUN_MISMATCH' })
+  if (Number.isSafeInteger(request.ack) && session.queue.length && session.queue[0].seq === request.ack) session.queue.shift()
+  if (session.queue.length) return JSON.stringify({ runId: session.runId, cutoffMs: session.cutoffMs, batch: session.queue[0] })
+  if (session.result) return JSON.stringify({ runId: session.runId, cutoffMs: session.cutoffMs, result: session.result })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  return JSON.stringify({ runId: session.runId, cutoffMs: session.cutoffMs, pending: true })
+}
+/* TG_WIRE_END */
 
 async function __chatHubCollectTelegramHistory(requestJson) {
   const report = { chats: [], restored: false, notes: [] }
@@ -6258,16 +9163,43 @@ async function __chatHubCollectTelegramHistory(requestJson) {
     const value = typeof requestJson === 'string' ? JSON.parse(requestJson) : requestJson
     request = value && typeof value === 'object' ? value : null
   } catch (e) { request = null }
+  if (request && request.scope === 'all_history') return __chatHubTgAllHistoryWire(request)
   const list = request && Array.isArray(request.chats) ? request.chats : []
-  const timeoutMs = Math.min(20000, Math.max(2000, Number(request && request.timeoutMs) || 12000))
-  const push = (chat, status, code, messages, detail, coverage) => report.chats.push({
-    pinId: chat && chat.pinId !== undefined ? chat.pinId : null,
-    status,
-    code: code || null,
-    coverage: coverage || 'window',
-    messages: Array.isArray(messages) ? messages : [],
-    ...(detail && typeof detail === 'object' ? { detail } : {})
-  })
+  const chatTimeoutMs = Math.min(60000, Math.max(2000, Number(request && request.chatTimeoutMs) || 30000))
+  const progressStats = { done: 0, ok: 0, skipped: 0, errors: 0 }
+  const notifyProgress = (chat, status) => {
+    progressStats.done += 1
+    if (status === 'ok') progressStats.ok += 1
+    else if (status === 'skipped') progressStats.skipped += 1
+    else progressStats.errors += 1
+    try {
+      // Host-level batching isolates one executeJavaScript call per pin and
+      // publishes the aggregate counter from main. Do not emit a misleading
+      // 1/1 guest event in that mode.
+      if (request && request.hostBatch === true) return
+      if (typeof window !== 'undefined' && window.hub && typeof window.hub.mcpPrefetchProgress === 'function') {
+        const pending = window.hub.mcpPrefetchProgress({
+          service: 'tg', pinId: chat && chat.pinId !== undefined ? String(chat.pinId) : '',
+          done: progressStats.done, total: list.length, ok: progressStats.ok,
+          skipped: progressStats.skipped, errors: progressStats.errors,
+          current: String(chat && chat.title != null ? chat.title : '').trim()
+        })
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+      }
+    } catch (e) {}
+  }
+  const push = async (chat, status, code, messages, detail, coverage) => {
+    const entry = {
+      pinId: chat && chat.pinId !== undefined ? chat.pinId : null,
+      status,
+      code: code || null,
+      coverage: coverage || 'window',
+      messages: Array.isArray(messages) ? messages : [],
+      ...(detail && typeof detail === 'object' ? { detail } : {})
+    }
+    report.chats.push(entry)
+    notifyProgress(chat, status)
+  }
 
   // Префлайт: webk иногда остаётся пустым скелетом — строк списка нет, hash
   // не открывает чат. Раньше в этом состоянии каждый пин получал
@@ -6282,7 +9214,7 @@ async function __chatHubCollectTelegramHistory(requestJson) {
   const withTimeout = (promise, ms, code) => new Promise(resolve => {
     let settled = false
     const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value) }
-    const timer = setTimeout(() => finish({ ok: false, code: code || 'TG_VIEW_FROZEN' }), Math.max(1000, Number(ms) || 5000))
+    const timer = setTimeout(() => finish({ ok: false, code: code || 'TG_VIEW_FROZEN' }), Math.max(1, Number(ms) || 5000))
     Promise.resolve(promise).then(value => finish(value), () => finish({ ok: false, code: code || 'TG_VIEW_FROZEN' }))
   })
   const probe = async view => {
@@ -6309,7 +9241,7 @@ async function __chatHubCollectTelegramHistory(requestJson) {
       ? checked.map(item => item.source + ': rows=' + (Number(item.info.rows) || 0) + ', ready=' + String(item.info.readyState || '?')).join('; ')
       : 'нет доступных вьюх'
     const code = onTelegram.length ? 'TG_VIEW_NOT_READY' : 'TG_VIEW_MISSING'
-    for (const chat of list) push(chat, 'error', code)
+    for (const chat of list) await push(chat, 'error', code)
     report.notes.push('TG: ' + code + ' — ' + detail)
     return JSON.stringify(report)
   }
@@ -6318,10 +9250,15 @@ async function __chatHubCollectTelegramHistory(requestJson) {
   report.notes.push('TG: рабочий webview — ' + chosen.source + ', строк ' + (Number(info.rows) || 0) +
     ', ready=' + String(info.readyState || '?') + ', bubbles=' + (Number(info.bubbles) || 0))
   const call = (fn, ...args) => wv.executeJavaScript('(' + fn.toString() + ')(' + args.map(arg => JSON.stringify(arg)).join(', ') + ')')
-  const json = async (promise, ms) => {
+  let chatDeadline = 0
+  const remainingChatMs = () => Math.max(0, chatDeadline - Date.now())
+  const chatTimeout = phase => ({ ok: false, code: 'TG_CHAT_TIMEOUT', detail: { phase } })
+  const json = async (promise, ms, phase = 'guest') => {
+    const remaining = remainingChatMs()
+    if (remaining <= 0) return chatTimeout(phase)
     try {
-      const value = await withTimeout(promise, ms || 8000, 'TG_VIEW_FROZEN')
-      if (value && value.ok === false && value.code === 'TG_VIEW_FROZEN') return value
+      const value = await withTimeout(promise, Math.min(Number(ms) || 8000, remaining), 'TG_VIEW_FROZEN')
+      if (value && value.ok === false && value.code === 'TG_VIEW_FROZEN' && remainingChatMs() <= 0) return chatTimeout(phase)
       return typeof value === 'string' ? JSON.parse(value) : value
     } catch (e) { return null }
   }
@@ -6331,12 +9268,13 @@ async function __chatHubCollectTelegramHistory(requestJson) {
 
   let diagSent = false
   for (const chat of list) {
+    chatDeadline = Date.now() + chatTimeoutMs
     const hash = (String(chat && chat.url || '').match(/#([-@A-Za-z0-9_]+)/) || [])[1] || ''
-    if (!hash) { push(chat, 'error', 'BAD_CHAT_ID'); continue }
+    if (!hash) { await push(chat, 'error', 'BAD_CHAT_ID'); continue }
     const pin = (state.cfg.pinned || []).find(item => String(item.id) === String(chat.pinId))
-    if (!pin) { push(chat, 'error', 'TG_PIN_MISSING'); continue }
+    if (!pin) { await push(chat, 'error', 'TG_PIN_MISSING'); continue }
     const wv = typeof ensurePinView === 'function' ? ensurePinView(pin) : null
-    if (!wv) { push(chat, 'error', 'TG_VIEW_MISSING'); continue }
+    if (!wv) { await push(chat, 'error', 'TG_VIEW_MISSING'); continue }
     // executeJavaScript бросает синхронно до dom-ready: сначала ждём событие,
     // а вызовы делаем через evalView, чтобы синхронный брос не ушёл в main.
     const evalView = (view, script) => {
@@ -6344,27 +9282,50 @@ async function __chatHubCollectTelegramHistory(requestJson) {
     }
     let ready = wv.__chatHubDomReady === true
     if (!ready) {
-      ready = await new Promise(resolve => {
-        let done = false
-        const finish = value => { if (done) return; done = true; resolve(value) }
-        try {
-          wv.addEventListener('dom-ready', () => { wv.__chatHubDomReady = true; finish(true) }, { once: true })
-          setTimeout(() => finish(false), 8000)
-        } catch (e) { finish(false) }
-      })
+      const waitMs = Math.min(8000, remainingChatMs())
+      if (waitMs > 0) {
+        ready = await new Promise(resolve => {
+          let done = false
+          let timer = null
+          const onReady = () => { wv.__chatHubDomReady = true; finish(true) }
+          const finish = value => {
+            if (done) return
+            done = true
+            if (timer) clearTimeout(timer)
+            try {
+              if (typeof wv.removeEventListener === 'function') wv.removeEventListener('dom-ready', onReady)
+            } catch (e) {}
+            resolve(value)
+          }
+          try {
+            wv.addEventListener('dom-ready', onReady, { once: true })
+            timer = setTimeout(() => finish(false), waitMs)
+          } catch (e) { finish(false) }
+        })
+      }
     }
-    if (!ready) { push(chat, 'error', 'TG_VIEW_NOT_READY'); continue }
+    if (!ready) {
+      const code = remainingChatMs() <= 0 ? 'TG_CHAT_TIMEOUT' : 'TG_VIEW_NOT_READY'
+      await push(chat, 'error', code, [], code === 'TG_CHAT_TIMEOUT' ? { phase: 'dom-ready' } : null)
+      continue
+    }
     let read = null
-    const started = Date.now()
-    while (Date.now() - started < 25000) {
-      read = await json(evalView(wv, '(' + __chatHubTgReadWindow.toString() + ')()'), 4000)
+    while (remainingChatMs() > 0) {
+      read = await json(evalView(wv, '(' + __chatHubTgReadWindow.toString() + ')()'), 4000, 'read')
       if (read && read.ok === true) break
-      await new Promise(resolve => setTimeout(resolve, 700))
+      if (read && read.code === 'NO_MESSAGES' || read && read.code === 'TG_CHAT_TIMEOUT') break
+      const pause = Math.min(700, remainingChatMs())
+      if (pause <= 0) break
+      await new Promise(resolve => setTimeout(resolve, pause))
     }
     // Пустое окно за период — не ошибка: чат просто пропускается, как у MM/MAX.
     if (!read || read.ok !== true) {
-      if (read && read.code === 'NO_MESSAGES') { push(chat, 'skipped', 'no_messages'); continue }
-      push(chat, 'error', 'TG_VIEW_NOT_READY')
+      if (read && read.code === 'NO_MESSAGES') { await push(chat, 'skipped', 'no_messages'); continue }
+      if (read && read.code === 'TG_CHAT_TIMEOUT' || remainingChatMs() <= 0) {
+        await push(chat, 'error', 'TG_CHAT_TIMEOUT', [], { phase: 'read' })
+        continue
+      }
+      await push(chat, 'error', 'TG_VIEW_NOT_READY')
       continue
     }
     const chatId = hash
@@ -6386,30 +9347,46 @@ async function __chatHubCollectTelegramHistory(requestJson) {
     }
     let coverage = 'window'
     let steps = 1
-    let metrics = await json(evalView(wv, '(' + __chatHubTgFeedMetrics.toString() + ')()'), 4000)
+    let chatTimedOut = false
+    let timeoutPhase = 'metrics'
+    let metrics = await json(evalView(wv, '(' + __chatHubTgFeedMetrics.toString() + ')()'), 4000, 'metrics')
+    if (metrics && metrics.code === 'TG_CHAT_TIMEOUT') {
+      chatTimedOut = true
+    }
     if (metrics && metrics.ok === true) {
       let reserve = Number(metrics.reserve) || 0
       const oldest = oldestOf(collected)
       coverage = reserve <= 4 || (oldest !== null && windowStartMs !== null && oldest <= windowStartMs) ? 'full' : 'window'
-      while (coverage !== 'full' && steps < 60) {
+      while (coverage !== 'full' && steps < 60 && remainingChatMs() > 0) {
         const top = Math.max(0, (Number(metrics.scrollTop) || 0) - (Number(metrics.clientHeight) || 0) * 0.9)
-        await json(evalView(wv, '(' + __chatHubTgScrollFeedTo.toString() + ')(' + top + ')'), 4000)
-        await new Promise(resolve => setTimeout(resolve, 400))
-        const next = await json(evalView(wv, '(' + __chatHubTgReadWindow.toString() + ')()'), 4000)
-        if (!next || next.ok !== true) break
+        const moved = await json(evalView(wv, '(' + __chatHubTgScrollFeedTo.toString() + ')(' + top + ')'), 4000, 'scroll')
+        if (moved && moved.code === 'TG_CHAT_TIMEOUT') { chatTimedOut = true; timeoutPhase = 'scroll'; break }
+        const pause = Math.min(400, remainingChatMs())
+        if (pause <= 0) { chatTimedOut = true; timeoutPhase = 'scroll'; break }
+        await new Promise(resolve => setTimeout(resolve, pause))
+        const next = await json(evalView(wv, '(' + __chatHubTgReadWindow.toString() + ')()'), 4000, 'scroll')
+        if (!next || next.ok !== true) {
+          if (next && next.code === 'TG_CHAT_TIMEOUT') { chatTimedOut = true; timeoutPhase = 'scroll' }
+          break
+        }
         for (const item of next.messages) {
           const key = item.mid || (item.date + '|' + item.time + '|' + item.author + '|' + item.text.slice(0, 80))
           if (!seen.has(key)) { seen.add(key); collected.push(item) }
         }
         steps += 1
-        metrics = await json(evalView(wv, '(' + __chatHubTgFeedMetrics.toString() + ')()'), 4000)
-        if (!metrics || metrics.ok !== true) break
+        metrics = await json(evalView(wv, '(' + __chatHubTgFeedMetrics.toString() + ')()'), 4000, 'scroll')
+        if (!metrics || metrics.ok !== true) {
+          if (metrics && metrics.code === 'TG_CHAT_TIMEOUT') { chatTimedOut = true; timeoutPhase = 'scroll' }
+          break
+        }
         reserve = Number(metrics.reserve) || 0
         const oldestNow = oldestOf(collected)
         if (reserve <= 4 || (oldestNow !== null && windowStartMs !== null && oldestNow <= windowStartMs)) coverage = 'full'
       }
       if (steps >= 60 && coverage !== 'full') coverage = 'truncated'
     }
+    if (remainingChatMs() <= 0) { chatTimedOut = true; timeoutPhase = timeoutPhase || 'guest' }
+    if (chatTimedOut && coverage !== 'full') coverage = collected.length ? 'truncated' : 'window'
     if (coverage === 'full' || coverage === 'truncated') {
       report.notes.push('TG: ' + String(chat && chat.title || hash) + ' — собрано ' + collected.length +
         ' сообщений, шагов ' + steps + ', покрытие: ' + coverage)
@@ -6446,7 +9423,11 @@ async function __chatHubCollectTelegramHistory(requestJson) {
         ', ts=' + withTs + '/' + messages.length + ', даты: ' + (dates || '—'))
       diagSent = true
     }
-    push(chat, messages.length ? 'ok' : 'skipped', messages.length ? null : 'NO_MESSAGES', messages, null, coverage)
+    if (chatTimedOut) {
+      await push(chat, 'error', 'TG_CHAT_TIMEOUT', messages, { phase: timeoutPhase }, coverage)
+      continue
+    }
+    await push(chat, messages.length ? 'ok' : 'skipped', messages.length ? null : 'NO_MESSAGES', messages, null, coverage)
   }
 
   try {
@@ -6460,7 +9441,7 @@ async function __chatHubCollectTelegramHistory(requestJson) {
 
 if (typeof window !== 'undefined') window.__chatHubCollectTelegramHistory = __chatHubCollectTelegramHistory
 
-async function __chatHubMaxUnread(favs, allowScroll) {
+async function __chatHubMaxUnread(favs, allowScroll, options) {
   const avatarBudget = { attempts: 0 }
   // MAX currently exposes only a virtual data-index, not immutable chat ID.
   // Keep no-href coverage until a verified adapter exists, but do not collapse
@@ -6519,11 +9500,18 @@ async function __chatHubMaxUnread(favs, allowScroll) {
   }
   const collect = () => {
     return Array.from(document.querySelectorAll('aside div.item')).filter(visible).map(r => {
-      const name = (r.querySelector('span.name') || r.querySelector('h3.title'))?.textContent.trim() || ''
+      // Классы внутри строки MAX меняются между сборками (svelte-хэши), поэтому
+      // кроме span.name/h3.title читаем и обычный текст строки: первая строка —
+      // имя чата, последняя метка вида ЧЧ:ММ — время, число во второй строке — непрочитанные.
+      const rawName = (r.querySelector('span.name') || r.querySelector('h3.title'))?.textContent.trim() || ''
+      const lines = String(r.innerText || '').split('\n').map(x => x.trim()).filter(Boolean)
+      const name = rawName || (lines[0] || '').slice(0, 80)
       let token = rowTokens.get(r)
       if (!token) { token = ++nextRowToken; rowTokens.set(r, token) }
       const preview = String(r.querySelector('span.text.svelte-q2jdqb')?.textContent || '').trim()
+        || lines.slice(1).filter(x => !/^\d{1,3}$/.test(x) && !/^\d{1,2}:\d{2}$/.test(x)).join(' ').slice(0, 120)
       const time = String(r.querySelector('.meta')?.textContent || '').trim()
+        || (lines.slice().reverse().find(x => /^\d{1,2}:\d{2}$/.test(x)) || '')
       const indicator = Array.from(r.querySelectorAll('.indicator')).map(x => String(x.textContent || '').trim()).join('\u0001')
       // A virtual DOM element may be recycled for a different row. Keep an
       // unchanged physical observation stable, but retain a new element or
@@ -6535,11 +9523,17 @@ async function __chatHubMaxUnread(favs, allowScroll) {
   // has no immutable row ID, so virtual recycled rows cannot be aggregated.
   const observedCandidates = collect().map(r => r.el)
   const items = (await __chatHubScanRows(collect, '.scrollable.scrollListScrollable', 'max',
-    allowScroll && favs.some(f => f.needAvatar || f.needUnread))).map(r => r.el)
+    allowScroll && favs.some(f => f.needAvatar || f.needUnread),
+    (options && options.scanMode) || 'full',
+    Number(options && options.sweepSteps) || 0,
+    Number(options && options.sweepBudgetMs) || 0,
+    Number(options && options.sweepStepMs) || 0)).map(r => r.el)
   const out = []
   const nameOf = item => {
     const el = item.querySelector('span.name') || item.querySelector('h3.title')
-    return el ? el.textContent.trim() : ''
+    if (el) return el.textContent.trim()
+    const lines = String(item.innerText || '').split('\n').map(x => x.trim()).filter(Boolean)
+    return (lines[0] || '').slice(0, 80)
   }
   // Сопоставление строки списка с пином. Локальная подпись может быть
   // переименована («Саша Тестовый»), а в MAX чат называется «Саша»:
@@ -6585,10 +9579,17 @@ async function __chatHubMaxUnread(favs, allowScroll) {
   // Only a plain safe integer proves an exact unread count. A rounded or
   // otherwise malformed indicator is an unknown observation, never read=0.
   const countOf = item => {
-    const badges = Array.from(item.querySelectorAll('.indicator'))
+    // Счётчик непрочитанных в разных сборках MAX лежит в .indicator либо
+    // в .counter (у него число часто только в aria-label).
+    const badges = Array.from(item.querySelectorAll('.indicator, .counter'))
     if (!badges.length) return 0
     for (const badge of badges) {
-      const text = String(badge.textContent || '').trim()
+      let text = String(badge.textContent || '').trim()
+      if (!text) {
+        const label = String((badge.getAttribute && badge.getAttribute('aria-label')) || '')
+        const digits = label.match(/\d+/)
+        text = digits ? digits[0] : ''
+      }
       if (!text) continue
       if (!/^\d+$/.test(text)) return null
       const count = Number(text)
@@ -6630,7 +9631,7 @@ async function __chatHubMaxUnread(favs, allowScroll) {
     }
     // текст последнего сообщения — именно span.text.svelte-q2jdqb;
     // числовые бейджи непрочитанных живут в других классах (text--20/indicator)
-    const prevEl = idx >= 0 ? (items[idx].querySelector('span.text.svelte-q2jdqb') || null) : null
+    const prevEl = idx >= 0 ? (items[idx].querySelector('span.text') || items[idx].querySelector('span.text.svelte-q2jdqb') || null) : null
     let preview = prevEl ? String(prevEl.textContent || '') : ''
     // MAX: у групп есть отдельный span.author («Илья М:»), у части строк
     // автор вшит в начало текста. Формируем единое «Автор: текст».
@@ -6809,7 +9810,9 @@ async function applyColumnTweaks(wv, p, attempt) {
   attempt = attempt || 0
   const svc = state.cfg.services.find(s => s.id === p.serviceId)
   if (!svc) return
-  const css = String((state.cfg.columnCss || {})[svc.id] || '').trim()
+  // columnCss сервиса + (для Телемоста) скрытие глобального рельса Яндекса:
+  // один вызов __chatHubApplyCss держит оба правила в одном интервале/наблюдателе.
+  const css = columnCssForService(svc.id, (state.cfg.columnCss || {})[svc.id])
   if (css) {
     // webview.insertCSS в Electron не доходит до гостевой страницы, а <style>-тег
     // проигрывает собственным стилям SPA — применяем правила как inline-стили
@@ -6862,6 +9865,10 @@ async function applyColumnTweaks(wv, p, attempt) {
 // её жизнь не привязана к жизни панели.
 let mcpExportRun = { running: false, startedAt: 0, progress: [], progressRepeat: null, report: null }
 let mcpProgressOff = null
+// Интервал живого счётчика времени выгрузки: один на запуск, снимается по
+// завершении/отмене/пересборке панели.
+let mcpRunTicker = null
+let mcpQaControlRefresh = null
 
 function normalizeMcpDepth(value) {
   const parsed = typeof value === 'number' ? value : parseInt(value, 10)
@@ -6872,6 +9879,149 @@ function normalizeMcpDepth(value) {
 function mcpDepthText(value) {
   return normalizeMcpDepth(value) + ' дн.'
 }
+
+/* MCP_CHAT_LIMIT_BEGIN */
+// Лимит сообщений на чат для выгрузки: один и тот же ключ конфига
+// (mcpExportChatMessageLimit) читают бегунок настроек и сборка запроса запуска.
+// Диапазон и шаг зафиксированы контрактом.
+const MCP_CHAT_MESSAGE_LIMIT_MIN = 10
+const MCP_CHAT_MESSAGE_LIMIT_MAX = 1000
+const MCP_CHAT_MESSAGE_LIMIT_STEP = 10
+const MCP_CHAT_MESSAGE_LIMIT_DEFAULT = 200
+const MCP_CHAT_MESSAGE_LIMIT_SAVED = 'Лимит сохранён'
+const MCP_CHAT_MESSAGE_LIMIT_UNSAVED = 'Не удалось сохранить лимит — оставлено прежнее значение'
+
+// Недопустимое значение (0, 5000, NaN, мусорная строка) не попадает ни в
+// конфиг, ни в запрос: возвращаем прежнее допустимое, иначе 200.
+function normalizeMcpChatMessageLimit(value, fallback = MCP_CHAT_MESSAGE_LIMIT_DEFAULT) {
+  const basis = Number.isSafeInteger(fallback) &&
+    fallback >= MCP_CHAT_MESSAGE_LIMIT_MIN && fallback <= MCP_CHAT_MESSAGE_LIMIT_MAX
+    ? fallback : MCP_CHAT_MESSAGE_LIMIT_DEFAULT
+  const raw = typeof value === 'string' && value.trim() ? Number(value) : value
+  if (!Number.isSafeInteger(raw)) return basis
+  if (raw < MCP_CHAT_MESSAGE_LIMIT_MIN || raw > MCP_CHAT_MESSAGE_LIMIT_MAX) return basis
+  return raw
+}
+
+// Число, которое уйдёт в ближайшую выгрузку: читается из конфига в момент
+// запуска, поэтому новое значение работает без перезапуска.
+function mcpChatExportLimit(cfg) {
+  return normalizeMcpChatMessageLimit(cfg && cfg.mcpExportChatMessageLimit)
+}
+
+// Тело запроса выгрузки. Лимит есть всегда; режим одного чата добавляет свои
+// поля и не меняет контракт лимита. Режим 'pins' — повтор только упавших чатов.
+// Список нормализуется здесь: только строки, без дублей, не больше 500.
+function normalizeMcpPinIds(value) {
+  const ids = []
+  const seen = new Set()
+  for (const item of Array.isArray(value) ? value : []) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+    if (ids.length >= 500) break
+  }
+  return ids
+}
+
+function mcpChatExportRequest(cfg, qa = null) {
+  const request = { chatMessageLimit: mcpChatExportLimit(cfg) }
+  const opts = qa && typeof qa === 'object' ? qa : null
+  if (opts && opts.mode === 'one-tg' && opts.pinId) {
+    request.mode = 'one-tg'
+    request.pinId = String(opts.pinId)
+  } else if (opts && opts.mode === 'pins') {
+    // Режим остаётся явным даже при пустом списке: main вернёт безопасный
+    // PINS_EMPTY и не превратит повтор в общий ALL-прогон.
+    request.mode = 'pins'
+    request.pinIds = normalizeMcpPinIds(opts.pinIds)
+  }
+  return request
+}
+
+// Строка настроек выгрузки: подпись, бегунок 10..1000 шагом 10, живое число и
+// короткий безопасный статус. Сохранение оптимистичное: значение применяется к
+// следующей выгрузке сразу, а при ошибке записи бегунок и конфиг возвращаются к
+// прежнему значению — UI не обещает того, что не сохранилось.
+function mcpChatLimitControl(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {}
+  const el = typeof opts.el === 'function' ? opts.el : mcpEl
+  const apply = typeof opts.apply === 'function' ? opts.apply : () => {}
+  const save = typeof opts.save === 'function' ? opts.save : null
+  let committed = normalizeMcpChatMessageLimit(opts.value)
+  const label = el('label', {
+    class: 'mcp-label',
+    text: 'Лимит сообщений на чат',
+    attrs: { for: 'mcp-chat-message-limit' }
+  })
+  const input = el('input', {
+    id: 'mcp-chat-message-limit',
+    class: 'mcp-range',
+    type: 'range',
+    min: String(MCP_CHAT_MESSAGE_LIMIT_MIN),
+    max: String(MCP_CHAT_MESSAGE_LIMIT_MAX),
+    step: String(MCP_CHAT_MESSAGE_LIMIT_STEP),
+    value: String(committed),
+    attrs: {
+      'aria-label': 'Лимит сообщений на чат',
+      'aria-valuemin': String(MCP_CHAT_MESSAGE_LIMIT_MIN),
+      'aria-valuemax': String(MCP_CHAT_MESSAGE_LIMIT_MAX)
+    }
+  })
+  const valueLabel = el('span', {
+    id: 'mcp-chat-message-limit-value',
+    class: 'mcp-depth-label',
+    text: String(committed),
+    attrs: { 'aria-live': 'polite' }
+  })
+  const status = el('span', {
+    id: 'mcp-chat-message-limit-status',
+    class: 'mcp-run-hint',
+    text: '',
+    attrs: { role: 'status', 'aria-live': 'polite' }
+  })
+  const row = el('div', { class: 'mcp-row mcp-depth' }, [label, input, valueLabel, status])
+  // Перетаскивание показывает кандидата, но конфиг не трогает.
+  const show = value => {
+    input.value = String(value)
+    valueLabel.textContent = String(value)
+  }
+  input.oninput = () => {
+    show(normalizeMcpChatMessageLimit(input.value, committed))
+    status.textContent = ''
+  }
+  input.onchange = () => {
+    const next = normalizeMcpChatMessageLimit(input.value, committed)
+    if (next === committed) { show(next); return }
+    const previous = committed
+    committed = next
+    show(next)
+    status.textContent = ''
+    // Применяем сразу: следующая выгрузка уже возьмёт новое число.
+    apply(next)
+    let result
+    try { result = typeof save === 'function' ? save(next) : null } catch (error) { result = null }
+    if (result === null || result === undefined) {
+      committed = previous
+      show(previous)
+      apply(previous)
+      status.textContent = MCP_CHAT_MESSAGE_LIMIT_UNSAVED
+      return
+    }
+    Promise.resolve(result).then(() => {
+      status.textContent = MCP_CHAT_MESSAGE_LIMIT_SAVED
+    }, () => {
+      committed = previous
+      show(previous)
+      apply(previous)
+      status.textContent = MCP_CHAT_MESSAGE_LIMIT_UNSAVED
+    })
+  }
+  return { row, input, valueLabel, status }
+}
+/* MCP_CHAT_LIMIT_END */
 
 function mcpShortText(value) {
   const raw = value && typeof value.message === 'string' ? value.message : String(value || '')
@@ -6901,6 +10051,8 @@ function mcpErrorExplanation(code) {
     case 'EXPORT_DIR_FORBIDDEN': return 'Эта папка внутри профиля ChatHub или путь не абсолютный. Выберите другую папку.'
     case 'NO_PROJECTS': return 'В избранном нет чатов с заполненным проектом.'
     case 'EXPORT_BUSY': return 'Выгрузка уже идёт. Дождитесь окончания или отмените её.'
+    case 'PINS_EMPTY': return 'Не выбрано ни одного чата для повторной выгрузки.'
+    case 'PINS_NOT_FOUND': return 'Выбранные чаты больше не входят в план выгрузки — обновите избранное или запустите полную выгрузку.'
     case 'EXPORT_CANCELLED': return 'Выгрузка отменена.'
     case 'EXPORT_TIMEOUT': return 'Выгрузка не уложилась в 10 минут и была остановлена.'
     case 'BRIDGE_MISSING': return 'В этой сборке нет моста выгрузки. Нужна полная сборка ChatHub.'
@@ -7003,8 +10155,8 @@ function mcpChatStatusText(status) {
 }
 
 function mcpCoverageText(coverage) {
-  if (coverage === 'full') return 'полное'
-  if (coverage === 'truncated') return 'усечено'
+  if (coverage === 'full') return 'полное по данным источника'
+  if (coverage === 'truncated') return 'неполное или не подтверждено'
   if (coverage === 'window') return 'окно'
   return coverage ? String(coverage) : '—'
 }
@@ -7093,7 +10245,7 @@ function mcpReportLines(report) {
     if (code || message) extraErrors.push('Ошибка: ' + [code, message].filter(Boolean).join(' — '))
   }
 
-  const messages = files.reduce((sum, file) => sum + (Number.isFinite(file && file.count) ? file.count : 0), 0)
+  const messages = chats.reduce((sum, chat) => sum + (Number.isFinite(chat && chat.count) ? chat.count : 0), 0)
   const lines = []
   if (!files.length) {
     // Файлов ноль — провал; причина обязана быть видна, иначе «повторите» ничего
@@ -7105,6 +10257,8 @@ function mcpReportLines(report) {
     lines.push(reasonCode
       ? 'Выгрузка не выполнена: ' + reasonCode + ' — ' + reason
       : 'Выгрузка не выполнена. ' + reason)
+  } else if (report.truncated === true && !problemChats.length && !extraErrors.length && !meaningfulSkips.length) {
+    lines.push('Файлов ' + files.length + ', сообщений ' + messages + '; полнота истории не подтверждена.')
   } else if (problemChats.length || extraErrors.length || meaningfulSkips.length) {
     lines.push('Выгружено частично: файлов ' + files.length + ', сообщений ' + messages +
       '; проблемных чатов ' + problemChats.length)
@@ -7180,8 +10334,14 @@ function mcpReportLines(report) {
       if (noDate > 0) undated += noDate
       if (chat && (chat.coverage === 'truncated' || chat.coverage === 'window')) incomplete = true
       const reason = chat && (chat.status === 'error' || chat.status === 'skipped') ? reasonOf(chat) : ''
+      const codes = Array.isArray(chat && chat.reasons) ? chat.reasons.filter(code => typeof code === 'string' && /^[A-Z_]{1,40}$/.test(code)).slice(0, 12) : []
       lines.push('• ' + service + ' — ' + status + code + coverage + count +
-        (noDate > 0 ? ', без даты: ' + noDate : '') + (reason ? ' — ' + reason : ''))
+        (noDate > 0 ? ', без даты: ' + noDate : '') + (codes.length ? ', причины: ' + codes.join(', ') : '') + (reason ? ' — ' + reason : ''))
+      const dims = chat && chat.dimensions && typeof chat.dimensions === 'object' ? chat.dimensions : null
+      if (dims) {
+        const value = key => ['complete', 'unknown', 'partial', 'error', 'cancelled'].includes(dims[key]) ? dims[key] : 'unknown'
+        lines.push('  Треды: ' + value('threads') + '; вложения: ' + value('attachments') + '; неподдерживаемые типы: ' + value('unsupportedTypes'))
+      }
     }
   }
   // Строки сборщика MAX (сессия, рабочий webview, «собрано …», трасса
@@ -7227,7 +10387,8 @@ function mcpReportLines(report) {
     }
   }
   if (undated > 0) lines.push('Сообщений без даты: ' + undated + '. Они сохранены, но их время неизвестно.')
-  if (incomplete) lines.push('Покрытие неполное: часть истории не поместилась в окно коннектора, глубина выгрузки не гарантирована.')
+  if (files.length && chats.some(chat => chat && chat.service === 'tg')) lines.push('Telegram: файлы изображений не выгружаются; обнаруженное фото без текста отмечается в MD.')
+  if (incomplete) lines.push('Полнота истории не подтверждена или выгрузка прервана; сведения о тредах, вложениях и типах проверяйте в отчёте.')
   // Окно MAX могло быть закрыто или сеанс завершён: один совет на весь отчёт,
   // а не повтор человеческой строки на каждый чат.
   const maxWindowDown = chats.some(chat => chat && chat.service === 'max' &&
@@ -7241,12 +10402,393 @@ function mcpReportLines(report) {
   return lines
 }
 
+// ---------------------------------------------------------------------------
+// Вердикт выгрузки: короткий ответ на вопрос «выгрузилось или нет» до того, как
+// пользователь начнёт читать длинный отчёт. Классификация кодов:
+//   error   — статус error или частичное чтение источника (TG_READ_FAILED,
+//             YDX_TEXT_MISSING): красный вердикт, чат попадает в повтор;
+//   warning — чтение прервано без сбоя (TG_NO_PROGRESS, TG_ID_VERSION_CONFLICT,
+//             SOURCE_PARTIAL): жёлтый вердикт, чат тоже попадает в повтор;
+//   info    — лимит сообщений пользователя и proof-пометки (CHAT_MESSAGE_LIMIT,
+//             TG_MESSAGE_LIMIT, MAX_*_UNPROVEN, EOF_UNCONFIRMED и подобные):
+//             цвет вердикта не меняют и в повтор не попадают.
+// ---------------------------------------------------------------------------
+function mcpProblemSeverity(code) {
+  const value = code === null || code === undefined ? '' : String(code)
+  if (value === 'TG_READ_FAILED' || value === 'YDX_TEXT_MISSING') return 'error'
+  if (value === 'TG_NO_PROGRESS' || value === 'TG_ID_VERSION_CONFLICT' || value === 'SOURCE_PARTIAL') return 'warning'
+  return 'info'
+}
+
+// Проблемные чаты отчёта: ошибка статуса или частичное чтение. Порядок исходный,
+// причины не перечисляем — только сервис, название и код.
+function mcpReportProblemChats(report) {
+  const chats = report && Array.isArray(report.chats) ? report.chats : []
+  const entries = []
+  for (const chat of chats) {
+    if (!chat || typeof chat !== 'object') continue
+    const code = chat.code === null || chat.code === undefined ? '' : String(chat.code)
+    let severity = mcpProblemSeverity(code)
+    if (chat.status === 'error') severity = 'error'
+    if (severity === 'info') continue
+    entries.push({
+      pinId: chat.pinId === null || chat.pinId === undefined ? '' : String(chat.pinId),
+      service: chat.service ? String(chat.service) : '',
+      title: typeof chat.title === 'string' ? chat.title.trim() : '',
+      code,
+      severity
+    })
+  }
+  return entries
+}
+
+// Чат считается успешным, только если он прочитан целиком: status=ok и код не
+// относится к частичным/ошибочным. Одна функция для сводки и для мёржа повтора.
+function mcpChatIsOk(chat) {
+  return !!chat && chat.status === 'ok' && mcpProblemSeverity(chat.code) === 'info'
+}
+
+// Повторная выгрузка продолжает предыдущий отчёт, а не начинает с нуля:
+// записи по retry-pinId заменяются новыми, остальные чаты сохраняются, файлы
+// добавляются без дублей (повторный файл того же пути заменяет метаданные).
+// Вердикт и список проблем считаются уже по смёрженному отчёту.
+function mergeRetryReport(baseReport, retryReport, pinIds) {
+  const base = baseReport && typeof baseReport === 'object' ? baseReport : {}
+  const retry = retryReport && typeof retryReport === 'object' ? retryReport : {}
+  const ids = normalizeMcpPinIds(pinIds)
+  const idSet = new Set(ids)
+  const oldChats = Array.isArray(base.chats) ? base.chats : []
+  const newChats = Array.isArray(retry.chats) ? retry.chats : []
+  const pinOf = chat => chat && chat.pinId !== null && chat.pinId !== undefined ? String(chat.pinId) : ''
+
+  // По одному актуальному результату на retry-pinId (последний в отчёте).
+  const replacement = new Map()
+  for (const chat of newChats) {
+    const id = pinOf(chat)
+    if (id && idSet.has(id)) replacement.set(id, chat)
+  }
+  const mergedChats = []
+  const seenPins = new Set()
+  for (const chat of oldChats) {
+    const id = pinOf(chat)
+    if (id && idSet.has(id)) {
+      if (seenPins.has(id)) continue
+      seenPins.add(id)
+      mergedChats.push(replacement.has(id) ? replacement.get(id) : chat)
+    } else {
+      mergedChats.push(chat)
+    }
+  }
+  // Новые записи, которых не было в базе (или retry-пин без базовой записи).
+  for (const chat of newChats) {
+    const id = pinOf(chat)
+    if (id && seenPins.has(id)) continue
+    if (id) seenPins.add(id)
+    mergedChats.push(chat)
+  }
+
+  const files = []
+  const fileIndex = new Map()
+  const addFile = file => {
+    const key = file && typeof file.path === 'string' && file.path ? file.path : ''
+    if (!key) { files.push(file); return }
+    if (fileIndex.has(key)) files[fileIndex.get(key)] = file
+    else { fileIndex.set(key, files.length); files.push(file) }
+  }
+  for (const file of Array.isArray(base.files) ? base.files : []) addFile(file)
+  for (const file of Array.isArray(retry.files) ? retry.files : []) addFile(file)
+
+  const mergeItems = (left, right) => {
+    const out = []
+    const seen = new Set()
+    for (const item of [...left, ...right]) {
+      const key = typeof item === 'string' ? item : JSON.stringify(item)
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(item)
+    }
+    return out
+  }
+  const baseProblems = mcpReportProblemChats(base)
+  // Старые error-записи повторяемых проблемных чатов не должны пережить успешный
+  // повтор: иначе mcpReportExtraErrors снова покрасит вердикт. Снимаем ровно
+  // столько записей по коду, сколько проблемных чатов заменяем.
+  const staleByCode = new Map()
+  for (const item of baseProblems) {
+    if (!item.pinId || !idSet.has(item.pinId)) continue
+    const code = item.code || ''
+    staleByCode.set(code, (staleByCode.get(code) || 0) + 1)
+  }
+  const baseErrors = (Array.isArray(base.errors) ? base.errors : []).filter(error => {
+    const code = error && error.code ? String(error.code) : ''
+    const left = staleByCode.get(code) || 0
+    if (left > 0) { staleByCode.set(code, left - 1); return false }
+    return true
+  })
+  let errors = mergeItems(baseErrors, Array.isArray(retry.errors) ? retry.errors : [])
+  const retryChats = Array.isArray(retry.chats) ? retry.chats : []
+  const retryFiles = Array.isArray(retry.files) ? retry.files : []
+  // Повтор не дал ни чатов, ни файлов и вернул верхнеуровневую ошибку: сохраняем
+  // базу и честно показываем причину, а не выдаём её за успешное продолжение.
+  if (!retryChats.length && !retryFiles.length && retry.ok === false && (retry.code || retry.message)) {
+    errors = mergeItems(errors, [{ code: retry.code || 'EXPORT_FAILED', message: retry.message || '' }])
+  }
+
+  const merged = Object.assign({}, base, retry, {
+    chats: mergedChats,
+    files,
+    errors,
+    warnings: mergeItems(Array.isArray(base.warnings) ? base.warnings : [], Array.isArray(retry.warnings) ? retry.warnings : []),
+    notes: mergeItems(Array.isArray(base.notes) ? base.notes : [], Array.isArray(retry.notes) ? retry.notes : []),
+    ok: files.length > 0 && !mergedChats.some(chat => chat && chat.status === 'error') && errors.length === 0,
+    truncated: errors.length > 0 || mergedChats.length === 0 ||
+      mergedChats.some(chat => chat && chat.complete !== true)
+  })
+  // Machine-readable requested-проекция: тоже заменяем записи повторённых
+  // pinId, чтобы полный отчёт не терял остальные чаты.
+  if (Array.isArray(base.requested) || Array.isArray(retry.requested)) {
+    const left = Array.isArray(base.requested) ? base.requested : []
+    const right = Array.isArray(retry.requested) ? retry.requested : []
+    const reqReplacement = new Map()
+    for (const item of right) {
+      const id = pinOf(item)
+      if (id && idSet.has(id)) reqReplacement.set(id, item)
+    }
+    const requested = []
+    const reqSeen = new Set()
+    for (const item of left) {
+      const id = pinOf(item)
+      if (id && idSet.has(id)) {
+        if (reqSeen.has(id)) continue
+        reqSeen.add(id)
+        requested.push(reqReplacement.has(id) ? reqReplacement.get(id) : item)
+      } else {
+        requested.push(item)
+      }
+    }
+    for (const item of right) {
+      const id = pinOf(item)
+      if (id && reqSeen.has(id)) continue
+      if (id) reqSeen.add(id)
+      requested.push(item)
+    }
+    merged.requested = requested
+  }
+  const mergedProblems = mcpReportProblemChats(merged)
+  merged.retryMerge = {
+    baseChats: oldChats.length,
+    baseOk: oldChats.filter(mcpChatIsOk).length,
+    baseProblems: baseProblems.length,
+    retried: ids.length,
+    mergedChats: mergedChats.length,
+    mergedOk: mergedChats.filter(mcpChatIsOk).length,
+    mergedProblems: mergedProblems.length
+  }
+  return merged
+}
+
+function mcpRetryMergeNote(report) {
+  const meta = report && report.retryMerge && typeof report.retryMerge === 'object' ? report.retryMerge : null
+  if (!meta) return ''
+  const baseChats = Number.isFinite(meta.baseChats) ? meta.baseChats : 0
+  const retried = Number.isFinite(meta.retried) ? meta.retried : 0
+  const ok = Number.isFinite(meta.mergedOk) ? meta.mergedOk : 0
+  const problems = Number.isFinite(meta.mergedProblems) ? meta.mergedProblems : 0
+  return 'Повторная выгрузка: было ' + baseChats + ', добили ' + retried + ' → ' + ok + ' ок / ' + problems + ' проблем.'
+}
+
+// Ошибки отчёта без своего чата (например, запись файла). Ошибка, уже показанная
+// строкой проблемного чата, второй раз не считается.
+function mcpReportExtraErrors(report) {
+  const errors = report && Array.isArray(report.errors) ? report.errors : []
+  const seen = new Map()
+  for (const item of mcpReportProblemChats(report)) {
+    seen.set(item.code, (seen.get(item.code) || 0) + 1)
+  }
+  const extra = []
+  for (const error of errors) {
+    const code = error && error.code ? String(error.code) : ''
+    const left = seen.get(code) || 0
+    if (left > 0) { seen.set(code, left - 1); continue }
+    const message = error && error.message ? String(error.message) : ''
+    if (code || message) extra.push({ code, message })
+  }
+  return extra
+}
+
+// «CODE × N» одной строкой: короткое пояснение к вердикту и к блоку проблем.
+function mcpCodeTally(entries) {
+  const counts = new Map()
+  for (const entry of entries) {
+    const code = entry && entry.code ? String(entry.code) : 'ошибка'
+    counts.set(code, (counts.get(code) || 0) + 1)
+  }
+  const parts = []
+  for (const [code, count] of counts) parts.push(code + ' × ' + count)
+  return parts.join(' · ')
+}
+
+// Лимит сообщений на чат, если он известен из отчёта (все ограниченные чаты
+// делят одно значение; разные значения в одном прогоне не схлопываем).
+function mcpReportLimitValue(report) {
+  const chats = report && Array.isArray(report.chats) ? report.chats : []
+  const limits = []
+  for (const chat of chats) {
+    if (!chat || chat.limited !== true) continue
+    if (Number.isFinite(chat.messageLimit) && chat.messageLimit > 0) limits.push(chat.messageLimit)
+  }
+  if (!limits.length) {
+    return Number.isFinite(report && report.messageLimit) && report.messageLimit > 0 ? report.messageLimit : 0
+  }
+  const unique = [...new Set(limits)]
+  return unique.length === 1 ? unique[0] : 0
+}
+
+function mcpReportMessages(report) {
+  const chats = report && Array.isArray(report.chats) ? report.chats : []
+  return chats.reduce((sum, chat) => sum + (Number.isFinite(chat && chat.count) ? chat.count : 0), 0)
+}
+
+// Proof-пометки: не влияют на цвет вердикта, но честно перечисляются одной
+// строкой (полнота истории, непроверенные поля и т.п.).
+function mcpIsProofCode(code) {
+  const value = code === null || code === undefined ? '' : String(code)
+  if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(value)) return false
+  if (value === 'CHAT_MESSAGE_LIMIT' || value === 'TG_MESSAGE_LIMIT') return false
+  if (/_UNPROVEN$/.test(value) || /_UNVERIFIED$/.test(value) || /_UNCONFIRMED$/.test(value)) return true
+  return value === 'MAX_UNSUPPORTED_FIELDS' || value === 'MAX_TIMESTAMP_UNCERTAIN' || value === 'TRUSTED_PROVENANCE_MISSING'
+}
+
+function mcpReportProofNote(report) {
+  const chats = report && Array.isArray(report.chats) ? report.chats : []
+  const entries = []
+  for (const chat of chats) {
+    if (!chat || typeof chat !== 'object') continue
+    if (mcpIsProofCode(chat.code)) entries.push({ code: String(chat.code) })
+    for (const code of Array.isArray(chat.reasons) ? chat.reasons : []) {
+      if (mcpIsProofCode(code)) entries.push({ code: String(code) })
+    }
+  }
+  for (const warning of Array.isArray(report && report.warnings) ? report.warnings : []) {
+    if (warning && mcpIsProofCode(warning.code)) entries.push({ code: String(warning.code) })
+  }
+  if (!entries.length) return ''
+  return 'Пометки (не ошибки): ' + mcpCodeTally(entries)
+}
+
+// INFO-строка про лимит: показывается отдельно от проблем и не считается ошибкой.
+function mcpReportLimitInfo(report) {
+  const chats = report && Array.isArray(report.chats) ? report.chats : []
+  const limited = chats.filter(chat => chat && chat.limited === true)
+  if (!limited.length) return ''
+  const limit = mcpReportLimitValue(report)
+  const omitted = limited.reduce((sum, chat) => sum + (Number.isFinite(chat && chat.omitted) ? chat.omitted : 0), 0)
+  return 'Лимит сообщений' + (limit ? ' ' + limit + ' на чат' : ' пользователя') + ': ограничено чатов ' +
+    limited.length + (omitted > 0 ? ', не вошло сообщений ' + omitted : '') + '. Это не ошибка.'
+}
+
+// Уровень вердикта и его текст. report.ok сам по себе не годится: мост ставит
+// ok:false при любой ошибке чата, даже когда файлы записаны.
+function mcpReportVerdict(report) {
+  if (!report || typeof report !== 'object') {
+    return { level: 'error', text: 'Отчёт не получен.', note: '' }
+  }
+  const files = Array.isArray(report.files) ? report.files : []
+  const chats = Array.isArray(report.chats) ? report.chats : []
+  const problems = mcpReportProblemChats(report)
+  const severe = problems.filter(item => item.severity === 'error')
+  const warnings = problems.filter(item => item.severity === 'warning')
+  const extra = mcpReportExtraErrors(report)
+  const topCode = typeof report.code === 'string' ? report.code : ''
+  const total = chats.length || (problems.length + extra.length)
+  // Длительность известна после завершения прогона (report.durationMs): суффикс
+  // добавляется в конец любого вердикта, прежний текст не меняется.
+  const spent = Number.isFinite(report.durationMs) && report.durationMs >= 0
+    ? ' · заняло ' + mcpFormatDuration(report.durationMs)
+    : ''
+
+  // Мост или renderer упал до отчёта: данных нет вовсе.
+  if (report.ok === false && !files.length && !chats.length && !problems.length && !extra.length) {
+    const message = typeof report.message === 'string' && report.message.trim() ? report.message.trim() : ''
+    return { level: 'error', text: 'Выгрузка не выполнена: ' + (message || topCode || 'нет данных отчёта.') + spent, note: '' }
+  }
+
+  if (severe.length || extra.length) {
+    return {
+      level: 'error',
+      text: 'Выгрузка с ошибками/частичными: ' + (severe.length + extra.length) + ' из ' + total + spent,
+      note: mcpCodeTally(problems) ? 'Коды: ' + mcpCodeTally(problems) : ''
+    }
+  }
+
+  if (warnings.length) {
+    return {
+      level: 'warn',
+      text: 'Выгружено с замечаниями: ' + files.length + ' файлов; ' + warnings.length + ' чатов частично' + spent,
+      note: 'Коды: ' + mcpCodeTally(warnings)
+    }
+  }
+
+  if (!files.length) {
+    return {
+      level: 'warn',
+      text: 'Выгружено 0 файлов: ' + (chats.length ? 'все чаты пропущены' : 'чатов в отчёте нет') + spent,
+      note: ''
+    }
+  }
+
+  // Мост сам пометил отчёт неполным, хотя проблемных чатов нет: зелёным не врём.
+  if (report.ok === false) {
+    return {
+      level: 'warn',
+      text: 'Выгружено с замечаниями: ' + files.length + ' файлов; отчёт помечен как неполный' + spent,
+      note: ''
+    }
+  }
+
+  const limit = mcpReportLimitValue(report)
+  return {
+    level: 'ok',
+    text: 'Выгружено полностью: ' + files.length + ' файлов, ' + mcpReportMessages(report) + ' сообщений' +
+      (limit ? ' (в пределах лимита ' + limit + ' сообщений на чат)' : '') + spent,
+    note: mcpReportProofNote(report)
+  }
+}
+
+// Компактная сводка под вердиктом: файлы, сообщения и успешные чаты по сервисам.
+function mcpReportSummaryLine(report) {
+  if (!report || typeof report !== 'object') return ''
+  const files = Array.isArray(report.files) ? report.files : []
+  const chats = Array.isArray(report.chats) ? report.chats : []
+  const stats = new Map()
+  let skipped = 0
+  for (const chat of chats) {
+    const service = chat && chat.service ? String(chat.service) : 'unknown'
+    if (!stats.has(service)) stats.set(service, { total: 0, ok: 0 })
+    const stat = stats.get(service)
+    stat.total += 1
+    // «ок» — только полностью прочитанный чат: частичное чтение сюда не идёт.
+    if (mcpChatIsOk(chat)) stat.ok += 1
+    if (chat && chat.status === 'skipped') skipped += 1
+  }
+  const parts = ['Файлов: ' + files.length, 'Сообщений: ' + mcpReportMessages(report)]
+  for (const [service, stat] of stats) parts.push(mcpServiceName(service) + ' ' + stat.ok + '/' + stat.total + ' ок')
+  if (skipped) parts.push('Пропущено: ' + skipped)
+  return parts.join(' · ')
+}
+
 // Строка прогресса: только служебные поля события, без текста переписок.
 function mcpProgressLine(event) {
   if (!event || typeof event !== 'object') return ''
   const service = mcpServiceName(event.service)
   const code = event.code ? ' (' + event.code + ')' : ''
   switch (event.event) {
+    case 'prefetch_progress': {
+      const safe = value => Number.isSafeInteger(value) && value >= 0 ? value : 0
+      const current = typeof event.current === 'string' ? event.current.replace(/\s+/g, ' ').trim().slice(0, 120) : ''
+      return service + ': ' + safe(event.done) + '/' + safe(event.total) + ' · ок ' + safe(event.ok) +
+        ' · пропущено ' + safe(event.skipped) + ' · ошибок ' + safe(event.errors) + ' · сейчас: ' + (current || '—')
+    }
     case 'chat_started': return service + ': читаю чат…'
     case 'chat_done': return service + ': готово, сообщений ' + (Number.isFinite(event.count) ? event.count : 0)
     case 'chat_skipped': return service + ': пропущен' + code
@@ -7302,6 +10844,7 @@ function mcpProgressAppend(line) {
   if (!node) return
   node.appendChild(mcpEl('li', { class: 'mcp-progress-line', text: line }))
   while (node.children.length > 300) node.removeChild(node.children[0])
+  mcpProgressSync()
 }
 
 // Счётчик серии обновляет последнюю строку журнала и её живой узел, но только
@@ -7311,6 +10854,110 @@ function mcpProgressReplaceLast(previous, next) {
   const node = mcpPanelNode('mcp-progress')
   const last = node && node.lastElementChild ? node.lastElementChild : null
   if (last && String(last.textContent || '') === previous) last.textContent = next
+}
+
+// Длительность прогона одной функцией: «MM:SS» для живого счётчика и
+// «X мин Y с»/«Y с» для итогового вердикта, чтобы форматы не расходились.
+function mcpFormatDuration(ms, mode) {
+  const value = Number.isFinite(ms) && ms > 0 ? ms : 0
+  const whole = mode === 'clock' ? Math.floor(value / 1000) : Math.round(value / 1000)
+  if (mode === 'clock') {
+    const minutes = Math.floor(whole / 60)
+    return String(minutes).padStart(2, '0') + ':' + String(whole % 60).padStart(2, '0')
+  }
+  if (whole < 60) return whole + ' с'
+  return Math.floor(whole / 60) + ' мин ' + String(whole % 60).padStart(2, '0') + ' с'
+}
+
+// Краткая строка текущего шага: во время прогона показываем ровно одну строку,
+// весь журнал живёт в свёрнутом <details>. Счётчик времени идёт от startedAt.
+function mcpRunningStatusLine(run) {
+  const source = run && Array.isArray(run.progress) ? run.progress : []
+  let last = ''
+  for (let i = source.length - 1; i >= 0; i--) {
+    const line = typeof source[i] === 'string' ? source[i].trim() : ''
+    if (line) { last = line; break }
+  }
+  const clipped = last.length > 160 ? last.slice(0, 157) + '…' : last
+  const startedAt = run && Number.isFinite(run.startedAt) && run.startedAt > 0 ? run.startedAt : 0
+  if (!startedAt) return 'Выгрузка идёт…' + (clipped ? ' ' + clipped : '')
+  const clock = ' ' + mcpFormatDuration(Date.now() - startedAt, 'clock')
+  return 'Выгрузка идёт…' + clock + (clipped ? ' · ' + clipped : '')
+}
+
+// Живой счётчик: интервал обновляет только текст уже нарисованной строки
+// статуса. Снимается по завершении, отмене (строка заменяется отчётом) и при
+// пересборке панели — старый интервал не переживает свой узел.
+function mcpRunTickerStop() {
+  if (mcpRunTicker === null) return
+  try { if (typeof clearInterval === 'function') clearInterval(mcpRunTicker) } catch (e) {}
+  mcpRunTicker = null
+}
+
+function mcpRunTickerStart(run) {
+  mcpRunTickerStop()
+  const source = run && typeof run === 'object' ? run : (typeof mcpExportRun === 'object' && mcpExportRun ? mcpExportRun : null)
+  if (!source || source.running !== true) return
+  if (typeof setInterval !== 'function') return
+  if (!Number.isFinite(source.startedAt) || source.startedAt <= 0) return
+  mcpRunTicker = setInterval(() => {
+    const live = typeof mcpExportRun === 'object' && mcpExportRun ? mcpExportRun : source
+    const status = mcpPanelNode('mcp-run-status')
+    if (!status || live.running !== true) { mcpRunTickerStop(); return }
+    status.textContent = mcpRunningStatusLine(live)
+  }, 1000)
+}
+
+// Сводка журнала прогресса: живёт в summary свёрнутого блока, чтобы счётчик
+// строк был виден без раскрытия.
+function mcpProgressSync() {
+  const summary = mcpPanelNode('mcp-progress-summary')
+  const run = mcpExportRun && typeof mcpExportRun === 'object' ? mcpExportRun : null
+  const count = run && Array.isArray(run.progress) ? run.progress.length : 0
+  if (summary) summary.textContent = 'Полный лог прогресса (' + count + ')'
+  const status = mcpPanelNode('mcp-run-status')
+  if (status && run && run.running === true) status.textContent = mcpRunningStatusLine(run)
+}
+
+// Свёрнутый блок журнала прогресса: один видимый summary, строки — внутри.
+function mcpProgressBlock(run) {
+  const progress = run && Array.isArray(run.progress) ? run.progress : []
+  const details = mcpEl('details', { id: 'mcp-progress-details', class: 'mcp-progress-details' })
+  details.appendChild(mcpEl('summary', {
+    id: 'mcp-progress-summary',
+    class: 'mcp-progress-summary',
+    text: 'Полный лог прогресса (' + progress.length + ')'
+  }))
+  const list = mcpEl('ul', { id: 'mcp-progress', class: 'mcp-progress', attrs: { 'aria-live': 'polite' } })
+  for (const line of progress) list.appendChild(mcpEl('li', { class: 'mcp-progress-line', text: String(line) }))
+  details.appendChild(list)
+  return details
+}
+
+// Старт нового прогона: журнал очищается, свёрнутый блок снова виден.
+// keep=true — повторная выгрузка: старые строки и счётчики остаются, сверху
+// добавляется строка «Повторная выгрузка: K чатов…».
+function mcpProgressReset(keep) {
+  const details = mcpPanelNode('mcp-progress-details')
+  if (details) details.hidden = false
+  const node = mcpPanelNode('mcp-progress')
+  if (node && keep !== true) node.textContent = ''
+  mcpProgressSync()
+}
+
+// Во время прогона в области отчёта — только одна строка статуса; полный журнал
+// лежит в свёрнутом блоке прогресса панели.
+function renderMcpRunning(host, run) {
+  if (!host) return
+  host.textContent = ''
+  host.appendChild(mcpEl('div', {
+    id: 'mcp-run-status',
+    class: 'mcp-run-status',
+    text: mcpRunningStatusLine(run),
+    attrs: { 'aria-live': 'polite' }
+  }))
+  // Пересборка панели: старый интервал снимается, новый стартует от startedAt.
+  if (typeof mcpRunTickerStart === 'function') mcpRunTickerStart(run)
 }
 
 // Журнал прогресса с схлопыванием подряд идущих одинаковых подписей диагностики.
@@ -7358,6 +11005,10 @@ function mcpExportSubscribe() {
   if (mcpProgressOff) return
   if (!window.hub || typeof window.hub.onMcpProgress !== 'function') return
   mcpProgressOff = window.hub.onMcpProgress(event => {
+    if (event && event.event === 'export_started' && mcpExportRun.running && !mcpExportRun.runId && typeof event.runId === 'string') {
+      mcpExportRun.runId = event.runId
+      return
+    }
     // Строка считается с учётом схлопывания серии stderr; повтор серии ничего
     // не добавляет в журнал, только обновляет счётчик уже записанной строки.
     mcpProgressPush(event)
@@ -7370,6 +11021,162 @@ function mcpExportUnsubscribe() {
   mcpProgressOff = null
 }
 
+// Повторная выгрузка (mode='pins') продолжает предыдущий отчёт: база остаётся
+// в mcpExportRun, прогресс не обнуляется, сверху добавляется строка о повторе.
+// Обычный запуск (ALL, one-tg, пустой mode) по-прежнему начинает с чистого листа.
+function isMcpRetryRequest(request) {
+  return !!(request && request.mode === 'pins' && Array.isArray(request.pinIds))
+}
+
+// Пины, входящие в scope ближайшего прогона выгрузки. Повтор трогает только
+// перечисленные pinIds; один чат — только его пин; обычный запуск — все пины
+// избранного (выгрузка ALL идёт по всем сервисам).
+function mcpExportScopePinIds(request) {
+  const req = request && typeof request === 'object' ? request : {}
+  if (req.mode === 'pins') return normalizeMcpPinIds(req.pinIds)
+  if (req.mode === 'one-tg') {
+    const id = typeof req.pinId === 'string' ? req.pinId.trim() : ''
+    return id ? [id] : []
+  }
+  const pins = typeof state !== 'undefined' && state && state.cfg && Array.isArray(state.cfg.pinned)
+    ? state.cfg.pinned : []
+  const ids = []
+  const seen = new Set()
+  for (const pin of pins) {
+    const id = pin && typeof pin.id === 'string' ? pin.id.trim() : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids
+}
+
+// webk держит scrollable.loadedAll.top внутри вьюхи: после первого прохода
+// история «догружена до верха», и второй прогон на той же вьюхе читает меньше
+// сообщений (живой замер 43→26). Поэтому перед каждым прогоном пересоздаём
+// pin-вьюхи в scope: активную достаточно reload(), остальные уничтожаем —
+// следующее открытие поднимет их заново. Сервисные вьюхи (svcViews) не трогаем:
+// они обслуживают коллекторы непрочитанных и не участвуют в выгрузке истории.
+function mcpFreshExportViews(request) {
+  if (typeof state === 'undefined' || !state) return 0
+  const views = state.pinViews && typeof state.pinViews === 'object' ? state.pinViews : null
+  const ids = mcpExportScopePinIds(request)
+  if (!views || !ids.length) return 0
+  let reset = 0
+  for (const pid of ids) {
+    const wv = views[pid]
+    if (!wv) continue
+    try {
+      if (pid === state.activePinId) {
+        if (typeof wv.reload === 'function') wv.reload()
+      } else if (typeof destroyPinView === 'function') {
+        destroyPinView(pid, wv)
+      } else {
+        delete views[pid]
+      }
+      reset++
+    } catch (e) {}
+  }
+  return reset
+}
+
+function mcpPrepareExportRun(run, request) {
+  const target = run && typeof run === 'object' ? run : {}
+  const retry = isMcpRetryRequest(request)
+  // Повторный prepare во время уже идущего прогона не должен ни запускать
+  // второй экспорт, ни гробить вьюхи, которые этот прогон ещё читает.
+  const wasRunning = target.running === true
+  if (!wasRunning && typeof mcpFreshExportViews === 'function') {
+    try { mcpFreshExportViews(request) } catch (e) {}
+  }
+  const base = retry && target.report && typeof target.report === 'object' ? target.report : null
+  const keptProgress = retry && Array.isArray(target.progress) ? target.progress.slice() : []
+  target.running = true
+  target.startedAt = Date.now()
+  target.progress = keptProgress
+  target.progressRepeat = retry ? target.progressRepeat : null
+  target.report = retry ? base : null
+  target.retryBase = base
+  target.retry = retry
+  target.runId = null
+  let line = ''
+  if (retry && base) {
+    const baseChats = Array.isArray(base.chats) ? base.chats : []
+    const baseOk = baseChats.filter(mcpChatIsOk).length
+    const baseProblems = mcpReportProblemChats(base).length
+    const ids = normalizeMcpPinIds(request && request.pinIds)
+    line = 'Повторная выгрузка: ' + ids.length + ' чатов… (было: ' + baseChats.length + ' чатов, ' +
+      baseOk + ' ок / ' + baseProblems + ' проблем)'
+    target.progress.push(line)
+  }
+  return { retry, base, line }
+}
+
+// Единый запуск выгрузки для основной кнопки и для повтора ошибок: состояние,
+// подписка и отрисовка отчёта живут в одном месте. Запрос уже содержит лимит,
+// а для повтора — mode='pins' и pinIds.
+async function mcpRunExportRequest(exportRequest) {
+  if (!exportRequest || mcpExportRun.running === true) return null
+  const prepared = mcpPrepareExportRun(mcpExportRun, exportRequest)
+  // Одна подписка на запуск; панель может пересоздаваться сколько угодно.
+  mcpExportSubscribe()
+  mcpSyncRunControls()
+  // Повтор не стирает журнал предыдущего прогона — только добавляет свою строку.
+  mcpProgressReset(prepared.retry)
+  if (prepared.line) mcpProgressAppend(prepared.line)
+  mcpRenderRunResult()
+  let report
+  try {
+    report = await window.hub.mcpExport(exportRequest)
+  } catch (error) {
+    const code = error && typeof error.code === 'string' && error.code ? error.code : 'EXPORT_FAILED'
+    report = { ok: false, code, message: mcpShortText(error) }
+  }
+  try {
+    if (prepared.retry && prepared.base) {
+      let merged
+      try {
+        merged = mergeRetryReport(prepared.base, report, exportRequest.pinIds)
+      } catch (e) {
+        // Мёрж не должен терять уже полученную базу: показываем её, а не пустоту.
+        merged = prepared.base
+      }
+      report = merged
+      const note = mcpRetryMergeNote(merged)
+      if (note) {
+        mcpProgressRemember(note)
+        mcpProgressAppend(note)
+      }
+    }
+  } finally {
+    // Успех, ошибка и отмена завершают запуск одинаково: состояние сбрасывается,
+    // подписка и живой счётчик снимаются, живые кнопки и отчёт обновляются.
+    // Длительность считается от старта этого запуска: у повтора она своя.
+    const startedAt = Number.isFinite(mcpExportRun.startedAt) && mcpExportRun.startedAt > 0
+      ? mcpExportRun.startedAt : 0
+    if (report && typeof report === 'object' && startedAt) {
+      try { report.durationMs = Math.max(0, Date.now() - startedAt) } catch (e) {}
+    }
+    mcpExportRun.report = report
+    mcpExportRun.running = false
+    mcpExportRun.retryBase = null
+    if (typeof mcpRunTickerStop === 'function') mcpRunTickerStop()
+    mcpExportUnsubscribe()
+    mcpSyncRunControls()
+    mcpRenderRunResult()
+  }
+  return report
+}
+
+// Повтор только перечисленных pinId (упавшие чаты). Пустой список не запускает
+// ничего: полный ALL вместо повтора недопустим.
+async function mcpRetryFailedPins(pinIds) {
+  if (mcpExportRun.running === true) return null
+  const ids = normalizeMcpPinIds(pinIds)
+  if (!ids.length) return null
+  return mcpRunExportRequest(mcpChatExportRequest(state.cfg, { mode: 'pins', pinIds: ids }))
+}
+
 // Кнопки панели и подсказка всегда отражают текущее состояние запуска.
 function mcpApplyRunControls(runBtn, cancelBtn, runHint) {
   if (!runBtn) return
@@ -7379,6 +11186,10 @@ function mcpApplyRunControls(runBtn, cancelBtn, runHint) {
   runBtn.title = running
     ? 'Выгрузка идёт…'
     : (reason ? 'Выгрузка недоступна: ' + reason : 'Собрать Markdown-файлы по проектам из избранного')
+  // Повтор ошибок доступен только когда в отчёте есть привязанные к чатам ошибки
+  // и никакая выгрузка не идёт.
+  const retryBtn = mcpPanelNode('mcp-retry-errors')
+  if (retryBtn) retryBtn.disabled = running || retryBtn.dataset.hasPins !== '1'
   // Подсказка обновляется вместе с кнопкой: причина всегда на виду.
   if (runHint && typeof mcpRunHintText === 'function') runHint.textContent = mcpRunHintText(state.cfg)
   if (cancelBtn) {
@@ -7398,6 +11209,7 @@ function mcpSyncRunControls() {
     mcpPanelNode('mcp-cancel'),
     mcpPanelNode('mcp-run-hint')
   )
+  if (typeof mcpQaControlRefresh === 'function') mcpQaControlRefresh()
 }
 
 // Отчёт и статус рисуем только если панель есть в документе; иначе состояние
@@ -7405,8 +11217,14 @@ function mcpSyncRunControls() {
 function mcpRenderRunResult() {
   const report = mcpPanelNode('mcp-report')
   if (!report) return
+  // Во время любого прогона (включая повтор поверх прошлого отчёта) в области
+  // отчёта живёт одна строка статуса со счётчиком; отчёт вернётся по завершении.
+  if (mcpExportRun.running) {
+    renderMcpRunning(report, mcpExportRun)
+    return
+  }
+  if (typeof mcpRunTickerStop === 'function') mcpRunTickerStop()
   if (mcpExportRun.report) renderMcpReport(report, mcpExportRun.report)
-  else if (mcpExportRun.running) setMcpReport(report, ['Выгрузка идёт…'])
 }
 
 // Диагностика MCP в одноимённой вкладке настроек: коннекторы, папка/глубина
@@ -7419,11 +11237,10 @@ function renderMcpDiagnostics(sec) {
     ? state.cfg.mcpExportDir.trim()
     : 'не выбрана'
   lines.push('Папка выгрузки: ' + dir)
-  lines.push('Глубина выгрузки: ' + normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays) + ' дн.')
+  // Full-history attempt: source limitations and incomplete results are reported.
   const run = mcpExportRun || { running: false, report: null }
   if (run.report) {
-    const report = mcpReportLines(run.report)
-    lines.push('Последняя выгрузка: ' + report.slice(0, 2).join(' | '))
+    lines.push('Последняя выгрузка: ' + mcpReportVerdict(run.report).text)
   } else {
     lines.push('Выгрузка в этой сессии ещё не запускалась')
   }
@@ -7477,7 +11294,6 @@ function renderMcpSettings(host) {
   if (previous && previous.tagName === 'H3') previous.textContent = 'Выгрузка чатов'
   else host.before(mcpEl('h3', { text: 'Выгрузка чатов' }))
   const dir = state.cfg && typeof state.cfg.mcpExportDir === 'string' ? state.cfg.mcpExportDir : ''
-  const depth = normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays)
 
   const dirLabel = mcpEl('label', { class: 'mcp-label', text: 'Папка выгрузки', attrs: { for: 'mcp-export-dir' } })
   const dirInput = mcpEl('input', {
@@ -7508,19 +11324,16 @@ function renderMcpSettings(host) {
   })
   const dirRow = mcpEl('div', { class: 'mcp-row' }, [dirLabel, dirInput, chooseBtn, openBtn])
 
-  const depthLabel = mcpEl('label', { class: 'mcp-label', text: 'Глубина выгрузки', attrs: { for: 'mcp-depth' } })
-  const depthInput = mcpEl('input', {
-    id: 'mcp-depth',
-    class: 'mcp-range',
-    type: 'range',
-    min: '1',
-    max: '30',
-    step: '1',
-    value: String(depth),
-    attrs: { 'aria-valuetext': mcpDepthText(depth) }
+  const historyNote = mcpEl('div', { text: 'Цель — вся доступная история до начала запуска. Проектные MD сохраняются частями по чатам с общим номером запуска. Ограничения источников могут сократить выгрузку; проверяйте отчёт.' })
+
+  // Бегунок лимита сообщений на чат: значение живёт в конфиге рядом с
+  // mcpExportAll и попадает в каждый запуск выгрузки.
+  const chatLimit = mcpChatLimitControl({
+    el: mcpEl,
+    value: state.cfg && state.cfg.mcpExportChatMessageLimit,
+    apply: value => { if (state.cfg) state.cfg.mcpExportChatMessageLimit = value },
+    save: () => saveConfig(state.cfg)
   })
-  const depthValue = mcpEl('span', { id: 'mcp-depth-label', class: 'mcp-depth-label', text: mcpDepthText(depth) })
-  const depthRow = mcpEl('div', { class: 'mcp-depth' }, [depthLabel, depthInput, depthValue])
 
   const cards = mcpEl('div', { class: 'mcp-cards' })
   for (const [service, title] of [['mm', 'Mattermost'], ['max', 'MAX'], ['tg', 'Telegram'], ['ydx', 'Яндекс Телемост']]) {
@@ -7569,23 +11382,25 @@ function renderMcpSettings(host) {
   })
   const cancelBtn = mcpEl('button', { id: 'mcp-cancel', class: 'btn', type: 'button', text: 'Отменить', hidden: true })
   const runRow = mcpEl('div', { class: 'mcp-run' }, [runBtn, runHint, cancelBtn])
-  const progress = mcpEl('ul', { id: 'mcp-progress', class: 'mcp-progress', attrs: { 'aria-live': 'polite' } })
   const report = mcpEl('div', { id: 'mcp-report', class: 'mcp-report', attrs: { role: 'status', 'aria-live': 'polite' } })
 
   // Восстанавливаем сохранённый запуск: панель могла быть пересоздана посреди
   // выгрузки или уже после её завершения. Данные берём из модульного состояния,
   // а не из прежнего DOM.
   const run = mcpExportRun || { running: false, progress: [], report: null }
-  for (const line of Array.isArray(run.progress) ? run.progress : []) {
-    progress.appendChild(mcpEl('li', { class: 'mcp-progress-line', text: String(line) }))
-  }
-  if (run.report) renderMcpReport(report, run.report)
-  else if (run.running) setMcpReport(report, ['Выгрузка идёт…'])
+  // Полный журнал прогресса — свёрнутый блок: во время прогона сверху видна одна
+  // строка статуса, все строки открываются по клику.
+  const progressBlock = mcpProgressBlock(run)
+  if (!Array.isArray(run.progress) || !run.progress.length) progressBlock.hidden = true
+  // Живой прогон важнее прошлого отчёта: во время повтора показываем строку
+  // статуса со счётчиком, а смёрженный отчёт — по завершении.
+  if (run.running) renderMcpRunning(report, run)
+  else if (run.report) renderMcpReport(report, run.report)
   mcpApplyRunControls(runBtn, cancelBtn, runHint)
 
   host.appendChild(mcpEl('fieldset', { class: 'setting-group mcp-settings', dataset: { settingGroup: 'mcp' } }, [
     mcpEl('legend', { text: 'Выгрузка в Markdown' }),
-    dirRow, depthRow, cards, exportAllRow, runRow, progress, report
+    dirRow, historyNote, chatLimit.row, cards, exportAllRow, runRow, report, progressBlock
   ]))
 }
 
@@ -7597,8 +11412,108 @@ function setMcpReport(host, lines) {
   }
 }
 
+// Компактный список проблемных чатов и кнопка повтора под отчётом. В список
+// входят ошибки статуса и частичные чтения; лимит сообщений и proof-пометки
+// остаются в INFO-строке и полном отчёте. Кнопка несёт только pinId проблемных
+// чатов и неактивна, пока идёт любой запуск.
+function mcpAppendRetryErrors(host, report) {
+  const problems = mcpReportProblemChats(report)
+  if (!host || !problems.length) return null
+  const ids = []
+  const seen = new Set()
+  for (const entry of problems) {
+    if (!entry.pinId || seen.has(entry.pinId)) continue
+    seen.add(entry.pinId)
+    ids.push(entry.pinId)
+  }
+  const block = mcpEl('div', { id: 'mcp-retry-errors-block', class: 'mcp-retry' })
+  block.appendChild(mcpEl('div', {
+    class: 'mcp-report-line mcp-retry-title',
+    text: 'Проблемные чаты (' + problems.length + '):'
+  }))
+  for (const entry of problems) {
+    const title = entry.title ? '«' + entry.title + '»' : 'без названия'
+    // «ошибка» — статус error, «частично» — чат прочитан не полностью.
+    const partial = entry.severity === 'warning' || entry.code === 'TG_READ_FAILED' || entry.code === 'YDX_TEXT_MISSING'
+    block.appendChild(mcpEl('div', {
+      class: 'mcp-report-line mcp-retry-line',
+      text: '• ' + mcpServiceName(entry.service) + ' — ' + title + ' — ' + (partial ? 'частично' : 'ошибка') +
+        ' — ' + (entry.code || 'ошибка')
+    }))
+  }
+  const retryBtn = mcpEl('button', {
+    id: 'mcp-retry-errors',
+    class: 'btn mcp-retry-btn',
+    type: 'button',
+    text: 'Повторить проблемные (' + problems.length + ')',
+    disabled: mcpExportRun.running === true || ids.length === 0,
+    dataset: { hasPins: ids.length ? '1' : '0' },
+    title: ids.length ? 'Повторно выгрузить только проблемные чаты' : 'Нет привязки к чату для повтора'
+  })
+  retryBtn.onclick = async () => {
+    if (retryBtn.disabled) return
+    retryBtn.disabled = true
+    await mcpRetryFailedPins(ids)
+  }
+  block.appendChild(retryBtn)
+  host.appendChild(block)
+  return block
+}
+
+// Отчёт: сверху вердикт, под ним компактная сводка, проблемы и только потом —
+// полный отчёт в свёрнутом <details>. Длинные причины и заметки сборщика
+// остаются внизу и не мешают главному ответу «выгрузилось или нет».
 function renderMcpReport(host, report) {
-  setMcpReport(host, mcpReportLines(report))
+  if (!host) return
+  host.textContent = ''
+  const verdict = mcpReportVerdict(report)
+  host.appendChild(mcpEl('div', {
+    id: 'mcp-verdict',
+    class: 'mcp-verdict mcp-verdict-' + verdict.level,
+    text: verdict.text,
+    attrs: { style: mcpVerdictStyle(verdict.level) }
+  }))
+  if (verdict.note) {
+    host.appendChild(mcpEl('div', {
+      id: 'mcp-verdict-note',
+      class: 'mcp-verdict-note',
+      text: verdict.note
+    }))
+  }
+  const retryNote = mcpRetryMergeNote(report)
+  if (retryNote) {
+    host.appendChild(mcpEl('div', {
+      id: 'mcp-retry-merge-note',
+      class: 'mcp-retry-merge-note',
+      text: retryNote
+    }))
+  }
+  const summary = mcpReportSummaryLine(report)
+  if (summary) host.appendChild(mcpEl('div', { id: 'mcp-summary', class: 'mcp-summary', text: summary }))
+  // Лимит сообщений — INFO-строка: это не ошибка и не замечание.
+  const limitInfo = mcpReportLimitInfo(report)
+  if (limitInfo) host.appendChild(mcpEl('div', { id: 'mcp-limit-info', class: 'mcp-limit-info', text: limitInfo }))
+  mcpAppendRetryErrors(host, report)
+  const details = mcpEl('details', { id: 'mcp-report-details', class: 'mcp-report-details' })
+  details.appendChild(mcpEl('summary', {
+    id: 'mcp-report-summary',
+    class: 'mcp-report-summary',
+    text: 'Полный отчёт'
+  }))
+  const body = mcpEl('div', { id: 'mcp-report-full', class: 'mcp-report-full' })
+  for (const line of mcpReportLines(report)) {
+    body.appendChild(mcpEl('div', { class: 'mcp-report-line', text: String(line) }))
+  }
+  details.appendChild(body)
+  host.appendChild(details)
+}
+
+// Мягкая рамка вердикта: цвет задаётся уровнем, остальное наследуется от панели.
+function mcpVerdictStyle(level) {
+  const base = 'padding:6px 10px;border-radius:6px;border-left:4px solid;font-weight:600;font-size:14px;line-height:1.35;'
+  if (level === 'ok') return base + 'border-color:#2e7d32;background:#e8f5e9;color:#1b5e20;'
+  if (level === 'warn') return base + 'border-color:#f9a825;background:#fff8e1;color:#7a5c00;'
+  return base + 'border-color:#c62828;background:#fdecea;color:#8e1b1b;'
 }
 
 function refreshMcpConnectorStatuses(root) {
@@ -7638,20 +11553,14 @@ function initMcpSettings(sec) {
   const dirInput = root.querySelector('#mcp-export-dir')
   const chooseBtn = root.querySelector('#mcp-choose-dir')
   const openBtn = root.querySelector('#mcp-open-dir')
-  const depthInput = root.querySelector('#mcp-depth')
-  const depthLabel = root.querySelector('#mcp-depth-label')
   const runBtn = root.querySelector('#mcp-export-run')
   const runHint = root.querySelector('#mcp-run-hint')
   const cancelBtn = root.querySelector('#mcp-cancel')
   const progress = root.querySelector('#mcp-progress')
   const report = root.querySelector('#mcp-report')
-  if (!dirInput || !chooseBtn || !depthInput || !runBtn) return
+  if (!dirInput || !chooseBtn || !runBtn) return
 
   dirInput.value = state.cfg && typeof state.cfg.mcpExportDir === 'string' ? state.cfg.mcpExportDir : ''
-  const depth = normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays)
-  depthInput.value = String(depth)
-  if (depthLabel) depthLabel.textContent = mcpDepthText(depth)
-  depthInput.setAttribute('aria-valuetext', mcpDepthText(depth))
   // Кнопка «Открыть папку» активна только при непустом пути: остальное решает
   // main (существование каталога и запрет на профиль).
   const syncOpenDir = () => {
@@ -7662,27 +11571,69 @@ function initMcpSettings(sec) {
 
   // Пересборка панели не трогает подписку запуска: она живёт в модульной
   // переменной и снимается только по завершении выгрузки.
-  const updateRun = () => mcpApplyRunControls(runBtn, cancelBtn, runHint)
+  let qaScope = null, qaSelect = null, qaPlanOk = false, qaEpoch = 0
+  const updateRun = () => {
+    mcpApplyRunControls(runBtn, cancelBtn, runHint)
+    if (!qaScope) return
+    qaScope.disabled = mcpExportRun.running || state.cfg.mcpExportAll === true
+    qaSelect.disabled = mcpExportRun.running || !qaScope.checked
+    if (exportAllInput) exportAllInput.disabled = mcpExportRun.running || qaScope.checked
+    if (qaScope.checked) runBtn.disabled = mcpExportRun.running || !qaPlanOk || !String(state.cfg.mcpExportDir || '').trim()
+  }
   // Режим «все чаты»: хранится в конфиге, влияет на доступность кнопки и на manifest.
   const exportAllInput = root.querySelector('#mcp-export-all')
   if (exportAllInput) {
     exportAllInput.checked = state.cfg.mcpExportAll === true
     exportAllInput.onchange = () => {
+      if (qaScope && qaScope.checked && exportAllInput.checked) { exportAllInput.checked = false; return }
       state.cfg.mcpExportAll = exportAllInput.checked === true
       saveConfig(state.cfg).catch(() => {})
       updateRun()
     }
   }
 
-  // Ползунок пишет только целое число дней; сохранение идёт через общий фасад.
-  depthInput.oninput = () => {
-    const value = normalizeMcpDepth(depthInput.value)
-    depthInput.value = String(value)
-    state.cfg.mcpExportDepthDays = value
-    if (depthLabel) depthLabel.textContent = mcpDepthText(value)
-    depthInput.setAttribute('aria-valuetext', mcpDepthText(value))
-    saveConfig(state.cfg).catch(() => {})
+  // Temporary DEV-only control: the selected pin is explicit and previewed by main.
+  const qaBox = document.createElement('div')
+  qaBox.id = 'qa-visible-tg-scope'
+  qaBox.style.cssText = 'border:2px solid #b87900;padding:10px;margin:8px 0'
+  const qaLabel = document.createElement('label')
+  qaScope = document.createElement('input')
+  qaScope.type = 'checkbox'
+  qaScope.id = 'qa-one-tg'
+  qaLabel.append(qaScope, document.createTextNode(' DEV: только один выбранный Telegram-чат (не ALL) '))
+  qaSelect = document.createElement('select')
+  qaSelect.id = 'qa-one-tg-select'
+  qaSelect.setAttribute('aria-label', 'Выбранный избранный Telegram-чат')
+  for (const pin of (state.cfg.pinned || []).filter(p => p && p.serviceId === 'tg')) {
+    const option = document.createElement('option')
+    option.value = String(pin.id)
+    option.textContent = String(pin.title || 'Telegram')
+    qaSelect.appendChild(option)
   }
+  const qaStatus = document.createElement('div')
+  qaStatus.id = 'qa-one-tg-plan'
+  qaStatus.setAttribute('role', 'status')
+  qaStatus.textContent = 'Чтобы выбрать один чат, сначала снимите ALL.'
+  qaBox.append(qaLabel, qaSelect, qaStatus)
+  // DEV single-chat controls are detached after verification; normal export uses ALL.
+  // Keeping the unchecked control local preserves the shared button-state logic.
+  const qaPreview = async () => {
+    const version = ++qaEpoch
+    qaPlanOk = false
+    if (!qaScope.checked) { qaStatus.textContent = 'DEV-режим одного чата выключен.'; updateRun(); return }
+    if (state.cfg.mcpExportAll === true || !qaSelect.value) { qaStatus.textContent = 'Выбор недопустим: ALL должен быть выключен.'; updateRun(); return }
+    qaStatus.textContent = 'Проверка плана…'
+    updateRun()
+    let plan
+    try { plan = await window.hub.mcpQaTgPlan({ mode: 'one-tg', pinId: qaSelect.value }) } catch { plan = null }
+    if (version !== qaEpoch || !qaScope.checked) return
+    qaPlanOk = !!plan && plan.ok === true && plan.total === 1 && plan.counts && plan.counts.tg === 1 && plan.counts.mm === 0 && plan.counts.max === 0 && plan.counts.ydx === 0
+    qaStatus.textContent = qaPlanOk ? 'План: Telegram 1; Mattermost 0; MAX 0; Яндекс 0.' : 'План не подтверждён. Запуск запрещён.'
+    updateRun()
+  }
+  qaScope.onchange = qaPreview
+  qaSelect.onchange = qaPreview
+  mcpQaControlRefresh = updateRun
 
   chooseBtn.onclick = async () => {
     if (chooseBtn.disabled) return
@@ -7725,37 +11676,19 @@ function initMcpSettings(sec) {
 
   runBtn.onclick = async () => {
     if (runBtn.disabled) return
-    const reason = mcpExportBlockedReason(state.cfg)
+    const qaEnabled = !!qaScope && qaScope.checked === true
+    if (qaEnabled && (!qaPlanOk || state.cfg.mcpExportAll !== false || !qaSelect.value)) return
+    const reason = qaEnabled ? (String(state.cfg.mcpExportDir || '').trim() ? '' : 'Не выбран каталог') : mcpExportBlockedReason(state.cfg)
     if (reason) {
       setMcpReport(report, ['Выгрузка недоступна: ' + reason + '.'])
       updateRun()
       return
     }
-    // Состояние запуска — в модуле: пересборка панели его не обнулит.
-    mcpExportRun.running = true
-    mcpExportRun.startedAt = Date.now()
-    mcpExportRun.progress = []
-    mcpExportRun.progressRepeat = null
-    mcpExportRun.report = null
-    // Одна подписка на запуск; панель может пересоздаваться сколько угодно.
-    mcpExportSubscribe()
-    updateRun()
-    if (progress) progress.textContent = ''
-    mcpRenderRunResult()
-    try {
-      // Ни путей, ни списка чатов: manifest собирает main из своего конфига.
-      mcpExportRun.report = await window.hub.mcpExport()
-    } catch (error) {
-      const code = error && typeof error.code === 'string' && error.code ? error.code : 'EXPORT_FAILED'
-      mcpExportRun.report = { ok: false, code, message: mcpShortText(error) }
-    } finally {
-      mcpExportRun.running = false
-      // Успех, ошибка и отмена завершают запуск одинаково: подписка снимается,
-      // живые кнопки и отчёт обновляются, если панель есть в документе.
-      mcpExportUnsubscribe()
-      mcpSyncRunControls()
-      mcpRenderRunResult()
-    }
+    // Ни путей, ни списка чатов: manifest собирает main из своего конфига.
+    // Лимит сообщений на чат — часть контракта запуска: renderer передаёт
+    // chatMessageLimit, хост превращает его в messageLimit для TG-wire.
+    const exportRequest = mcpChatExportRequest(state.cfg, qaEnabled ? { mode: 'one-tg', pinId: qaSelect.value } : null)
+    await mcpRunExportRequest(exportRequest)
   }
 
   if (cancelBtn) {
@@ -7763,7 +11696,8 @@ function initMcpSettings(sec) {
       if (cancelBtn.disabled) return
       cancelBtn.disabled = true
       try {
-        await window.hub.mcpCancel()
+        if (!mcpExportRun.runId) { setMcpReport(report, ['Ожидаем идентификатор запуска для отмены.']); return }
+        await window.hub.mcpCancel(mcpExportRun.runId)
         setMcpReport(report, ['Отмена запрошена…'])
       } catch (error) {
         setMcpReport(report, ['Не удалось отменить выгрузку: ' + mcpShortText(error)])
@@ -7792,6 +11726,8 @@ function initMcpSettings(sec) {
       button.onclick = async () => {
         if (button.disabled) return
         button.disabled = true
+        const details = root.querySelector('#mcp-progress-details')
+        if (details) { details.hidden = false; details.open = true }
         try {
           const result = await method(service)
           if (progress) {
@@ -7835,7 +11771,8 @@ function initSettingsTabs(sec) {
     ['Память', 'memory', 'Память'],
     ['Избранное', 'favorites', 'Избранное'],
     ['Выгрузка чатов', 'mcp', 'Выгрузка чатов'],
-    ['Диагностика', 'diagnostics', 'Диагностика']
+    ['Диагностика', 'diagnostics', 'Диагностика'],
+    ['О программе', 'about', 'О программе']
   ]
   const headings = Array.from(settings.children).filter(el => el.tagName === 'H3')
   const panes = []
@@ -7887,27 +11824,6 @@ function initSettingsTabs(sec) {
 function buildSettings(sec) {
   sec.innerHTML = `
     <div class="settings">
-      <div class="about-box">
-        <div class="about-title">ChatHub <span id="about-version"></span></div>
-        <p class="hint">Все рабочие мессенджеры в одном окне — Mattermost, Telegram, MAX и Яндекс Телемост —
-        плюс сборная вкладка «★» с избранными чатами из всех мессенджеров сразу.</p>
-        <details>
-          <summary>Как пользоваться</summary>
-          <ul class="about-list">
-            <li>Вкладки сверху — мессенджеры. Войти достаточно один раз (Telegram и MAX — по QR-коду).</li>
-            <li>«↻ К исходной странице» на вкладке мессенджера возвращает к его начальному адресу.
-            Если этот адрес уже открыт, страница перезагружается. Стрелка ↻ в открытом чате
-            «★ Сборной» возвращает к сохранённому адресу этого чата.</li>
-            <li>«⭐ В избранное» на вкладке мессенджера добавляет открытый чат в сборную вкладку.</li>
-            <li>«★ Сборная»: избранные чаты слева, переписка справа. 📌 — закрепить наверху,
-            ↗ — открыть на вкладке мессенджера, ✕ — убрать из избранного.</li>
-            <li>Счётчики на вкладках: всего непрочитанных и @упоминания; на «★ Сборной» — суммы по избранным чатам. Число с «+» означает нижнюю границу: в виртуальном списке могут быть непрочитанные ниже текущей области.</li>
-            <li>🔍 «Найти чат…» — поиск по избранным; список сортируется по времени последнего сообщения.</li>
-            <li>В меню ⋮ у чата выберите «Добавить комментарий», чтобы сохранить локальную подпись в скобках. По этой подписи тоже работает поиск.</li>
-            <li>В портативной сборке данные входа и настройки хранятся в папке <code>data</code> рядом с <code>ChatHub.exe</code>.</li>
-          </ul>
-        </details>
-      </div>
       <h2>⚙ Настройки</h2>
       <p class="hint">Файл конфигурации: <code id="cfg-path"></code></p>
 
@@ -8006,6 +11922,12 @@ function buildSettings(sec) {
       <p class="hint">Пороги: 1,5 ГиБ для одной вкладки мессенджера или 3 ГиБ для всего ChatHub. Видимый мессенджер не перезапускается. Фоновый может перезагружаться несколько секунд, а неотправленный черновик может быть потерян. Сборщик автоматически переподключится, и обновление избранного продолжится. Изменение вступит в силу после «Сохранить и перезапустить».</p>
 
       <h3>Избранное</h3>
+      <fieldset class="setting-group" data-setting-group="priority-polling">
+        <legend>Обновление избранного</legend>
+        <label><input type="checkbox" id="priority-polling-enabled"> Чаще опрашивать активные чаты</label>
+        <label>Число активных чатов: <input type="number" id="priority-polling-count" min="1" max="500" step="1"></label>
+        <p class="hint">Самые активные чаты из всех мессенджеров проверяются каждые 5 секунд; остальные — по очереди примерно за 5 минут. Если настройка выключена, проверяются все чаты.</p>
+      </fieldset>
       <div id="pin-rows"></div>
 
       <div id="mcp-rows"></div>
@@ -8036,8 +11958,49 @@ function buildSettings(sec) {
         <button class="btn primary" id="save-settings">💾 Сохранить и перезапустить</button>
         <button class="btn danger" id="reset-pins">Очистить избранное</button>
       </div>
+      <h3>О программе</h3>
+      <div class="about-box">
+        <div class="about-title">ChatHub <span id="about-version"></span></div>
+        <p class="hint">Все рабочие мессенджеры в одном окне — Mattermost, Telegram, MAX и Яндекс Телемост —
+        плюс сборная вкладка «★» с избранными чатами из всех мессенджеров сразу.</p>
+        <details>
+          <summary>Как пользоваться</summary>
+          <ul class="about-list">
+            <li>Вкладки сверху — мессенджеры. Войти достаточно один раз (Telegram и MAX — по QR-коду).</li>
+            <li>«↻ К исходной странице» на вкладке мессенджера возвращает к его начальному адресу.
+            Если этот адрес уже открыт, страница перезагружается. Стрелка ↻ в открытом чате
+            «★ Сборной» возвращает к сохранённому адресу этого чата.</li>
+            <li>«⭐ В избранное» на вкладке мессенджера добавляет открытый чат в сборную вкладку.</li>
+            <li>«★ Сборная»: избранные чаты слева, переписка справа. 📌 — закрепить наверху,
+            ↗ — открыть на вкладке мессенджера, ✕ — убрать из избранного.</li>
+            <li>Счётчики на вкладках: всего непрочитанных и @упоминания; на «★ Сборной» — суммы по избранным чатам. Число с «+» означает нижнюю границу: в виртуальном списке могут быть непрочитанные ниже текущей области.</li>
+            <li>🔍 «Найти чат…» — поиск по избранным; список сортируется по времени последнего сообщения.</li>
+            <li>В меню ⋮ у чата выберите «Добавить комментарий», чтобы сохранить локальную подпись в скобках. По этой подписи тоже работает поиск.</li>
+            <li>В портативной сборке данные входа и настройки хранятся в папке <code>data</code> рядом с <code>ChatHub.exe</code>.</li>
+          </ul>
+        </details>
+      </div>
     </div>`
 
+  const priorityEnabled = sec.querySelector('#priority-polling-enabled')
+  const priorityCount = sec.querySelector('#priority-polling-count')
+  if (priorityEnabled && priorityCount) {
+    priorityEnabled.checked = state.cfg.priorityPollingEnabled === true
+    priorityCount.value = String(Number.isInteger(state.cfg.priorityPollingCount) ? state.cfg.priorityPollingCount : 50)
+    priorityEnabled.onchange = () => {
+      state.cfg.priorityPollingEnabled = priorityEnabled.checked
+      saveConfig(state.cfg).catch(() => {})
+    }
+    priorityCount.onchange = () => {
+      const value = Number(priorityCount.value)
+      if (!Number.isInteger(value) || value < 1 || value > 500) {
+        priorityCount.value = String(state.cfg.priorityPollingCount || 50)
+        return
+      }
+      state.cfg.priorityPollingCount = value
+      saveConfig(state.cfg).catch(() => {})
+    }
+  }
   const maxStatus = sec.querySelector('#max-session-status')
   if (maxStatus && typeof maxSessionDiagnosticText === 'function') maxStatus.textContent = maxSessionDiagnosticText()
   // «Состояние сеансов»: журнал общий, поэтому блок строится при каждом
@@ -8386,10 +12349,16 @@ function renderPinRows(host) {
         const result = await window.hub.favoritesExport()
         if (result && result.ok === true) {
           const count = Number.isFinite(result.count) ? result.count : 0
-          toast('Список избранного: ' + count + ' чатов → ' + result.path)
+          let text = 'Список избранного: ' + count + ' чатов → ' + result.path
+          if (result.readback === 'failed') text += '; файл записан, но проверка чтением не удалась'
+          if (result.warning && result.warning.code === 'EXPORT_RECOVERY_CLEANUP_FAILED') {
+            text += '; возможно остался recovery: ' + result.warning.recoveryPath
+          }
+          toast(text)
         } else {
           const code = result && typeof result.code === 'string' ? result.code : ''
-          toast(favoritesExportErrorText(code))
+          const detail = result && typeof result.detail === 'string' ? result.detail : ''
+          toast(favoritesExportErrorText(code) + (detail ? ': ' + detail : ''))
         }
       } catch (error) {
         toast('Не удалось выгрузить список избранного')

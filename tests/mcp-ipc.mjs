@@ -157,6 +157,10 @@ function fixture(t, options = {}) {
   }
 
   const timers = []
+  const testSetTimeout = options.timerScale
+    ? (fn, ms) => setTimeout(fn, Number(ms) >= 60000 ? ms : Math.min(Number(ms) || 0, options.timerScale))
+    : (fn, ms) => { timers.push({ fn, ms }); return timers.length }
+  const testClearTimeout = options.timerScale ? clearTimeout : () => {}
   const context = vm.createContext({
     require(name) {
       if (name === 'electron') return electron
@@ -169,8 +173,8 @@ function fixture(t, options = {}) {
     __dirname: appDir,
     __filename: path.join(appDir, 'main.js'),
     console: { error() {}, warn() {}, log() {} },
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
-    clearTimeout() {},
+    setTimeout: testSetTimeout,
+    clearTimeout: testClearTimeout,
     setImmediate,
     URL
   })
@@ -221,7 +225,7 @@ function fixture(t, options = {}) {
 const basePinned = [
   { id: 'p1', serviceId: 'mm', url: MM_URL, title: 'Общий канал', mcpProject: '14544, 15999' },
   { id: 'p2', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/other', title: 'Без проекта', mcpProject: '' },
-  { id: 'p3', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: 'bad-project' }
+  { id: 'p3', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: '<bad>' }
 ]
 
 function exportConfig(exportDir, extra = {}) {
@@ -236,13 +240,58 @@ const report = {
 
 test('mcp IPC: чужой sender получает отказ на всех четырёх каналах', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-foreign')) })
-  for (const channel of ['mcp:choose-dir', 'mcp:open-dir', 'mcp:connector-status', 'mcp:export', 'mcp:cancel']) {
+  for (const channel of ['mcp:choose-dir', 'mcp:open-dir', 'mcp:connector-status', 'mcp:export', 'mcp:cancel', 'mcp:prefetch-progress']) {
     const { error, value } = await f.callAs(channel, f.foreignEvent, 'mm')
     assert.ok(error, channel + ' должен отказать чужому sender')
     assert.match(String(error.message), /Unauthorized IPC sender/)
     assert.equal(value, undefined)
   }
   assert.equal(f.spawns.length, 0)
+})
+
+test('mcp prefetch progress: только активный shell экспорт принимает счётчик и после отмены закрывает поток', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-prefetch-progress')
+  fs.mkdirSync(exportDir, { recursive: true })
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, {
+    config: exportConfig(exportDir, {
+      pinned: [{ id: 'pmax', serviceId: 'max', url: MAX_URL, title: 'Безопасное имя', mcpProject: '14544' }]
+    })
+  })
+  const sender = {
+    getType: () => 'window',
+    getURL: () => f.shellUrl,
+    mainFrame: f.shellEvent.senderFrame,
+    executeJavaScript: () => new Promise(() => {})
+  }
+  const event = { sender, senderFrame: f.shellEvent.senderFrame }
+  const pending = f.callAs('mcp:export', event)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const accepted = await f.callAs('mcp:prefetch-progress', f.shellEvent, {
+    service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0, current: 'подмена не используется'
+  })
+  assert.equal(accepted.error, undefined)
+  assert.equal(accepted.value, true)
+  assert.equal(f.progress.length, 1)
+  assert.deepEqual(plain(f.progress[0].payload), {
+    event: 'prefetch_progress', service: 'max', done: 1, total: 1,
+    ok: 1, skipped: 0, errors: 0, current: 'Безопасное имя'
+  })
+  const childFrame = { url: f.shellUrl }
+  const sameUrlSubframe = { sender: f.shellEvent.sender, senderFrame: childFrame }
+  const denied = await f.callAs('mcp:prefetch-progress', sameUrlSubframe, {
+    service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0
+  })
+  assert.ok(denied.error)
+  assert.match(String(denied.error.message), /Unauthorized IPC sender/)
+  assert.equal(await f.invoke('mcp:cancel'), true)
+  const result = await pending
+  assert.equal(result.value.code, 'EXPORT_CANCELLED')
+  const after = await f.callAs('mcp:prefetch-progress', f.shellEvent, {
+    service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0
+  })
+  assert.equal(after.value, false)
+  assert.equal(f.progress.length, 1)
 })
 
 test('mcpExport: пустой или пробельный exportDir даёт EXPORT_DIR_MISSING без spawn', async t => {
@@ -262,7 +311,7 @@ test('mcpExport: без пинов с проектом возвращает NO_P
       services: [],
       pinned: [
         { id: 'p2', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/other', title: 'Без проекта', mcpProject: '' },
-        { id: 'p3', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: 'bad-project' }
+        { id: 'p3', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: '<bad>' }
       ]
     }
   })
@@ -582,18 +631,19 @@ test('preload: мост отдаёт четыре метода и прогрес
   })
   assert.equal(exposed.key, 'hub')
   const hub = exposed.api
-  for (const name of ['mcpChooseDir', 'mcpConnectorStatus', 'mcpConnectorInstall', 'mcpConnectorConnect', 'mcpProbe', 'mcpExport', 'mcpCancel', 'onMcpProgress']) {
+  for (const name of ['mcpChooseDir', 'mcpConnectorStatus', 'mcpConnectorInstall', 'mcpConnectorConnect', 'mcpProbe', 'mcpExport', 'mcpCancel', 'mcpPrefetchProgress', 'onMcpProgress']) {
     assert.equal(typeof hub[name], 'function', 'preload не отдаёт ' + name)
   }
   hub.mcpExport()
   hub.mcpCancel()
+  hub.mcpPrefetchProgress({ service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 })
   hub.mcpConnectorStatus('mm')
   hub.mcpConnectorInstall('mm')
   hub.mcpConnectorConnect('max')
   hub.mcpProbe('mm')
   hub.mcpChooseDir()
   assert.deepEqual(invoked, [
-    ['mcp:export'], ['mcp:cancel'], ['mcp:connector-status', 'mm'],
+    ['mcp:export'], ['mcp:cancel'], ['mcp:prefetch-progress', { service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }], ['mcp:connector-status', 'mm'],
     ['mcp:connector-install', 'mm'], ['mcp:connector-connect', 'max'], ['mcp:probe', 'mm'],
     ['mcp:choose-dir']
   ])
@@ -633,6 +683,7 @@ test('preload: каждый метод моста вызывает ровно с
     mcpProbe: ['mcp:probe', 'ydx'],
     mcpExport: ['mcp:export', undefined],
     mcpCancel: ['mcp:cancel', undefined],
+    mcpPrefetchProgress: ['mcp:prefetch-progress', { service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }],
     favoritesExport: ['favorites:export', undefined]
   }
   const listeners = new Map()
@@ -992,7 +1043,90 @@ test('mcpExport: падение сбора MAX не мешает MM и даёт 
   await pending
 })
 
-// --- YANDEX-ADAPTER: токен Яндекса идёт только через env моста ---
+test('mcpExport: host-level MAX watchdog releases a hung pin, advances progress, and bridges every result', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-max-host-boundary')
+  const pins = [
+    { id: 'pmax1', serviceId: 'max', url: 'https://web.max.ru/1', title: 'Зависший MAX', mcpProject: '14544' },
+    { id: 'pmax2', serviceId: 'max', url: 'https://web.max.ru/2', title: 'Следующий MAX', mcpProject: '14544' }
+  ]
+  const f = fixture(t, { timerScale: 20, config: exportConfig(exportDir, { pinned: pins }) })
+  const calls = []
+  f.shellEvent.sender.executeJavaScript = code => {
+    calls.push(code)
+    const request = JSON.parse(code.slice(code.indexOf('(') + 1, code.lastIndexOf(')')))
+    assert.equal(request.chats.length, 1, 'host boundary must issue one renderer call per MAX pin')
+    if (request.chats[0].pinId === 'pmax1') return new Promise(() => {})
+    return maxPrefetchedPayload('pmax2', [], { coverage: 'window' })
+  }
+  const pending = f.invoke('mcp:export')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(calls.length, 2, 'the second pin must run after the first host call times out')
+  assert.equal(f.progress.length, 2)
+  assert.deepEqual(f.progress.map(item => plain(item.payload)), [
+    { event: 'prefetch_progress', service: 'max', pinId: 'pmax1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший MAX' },
+    { event: 'prefetch_progress', service: 'max', pinId: 'pmax2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: 'Следующий MAX' }
+  ])
+  const args = f.spawns[0].args
+  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
+  const first = manifest.chats.find(item => item.pinId === 'pmax1')
+  const second = manifest.chats.find(item => item.pinId === 'pmax2')
+  assert.equal(first.prefetched.status, 'error')
+  assert.equal(first.prefetched.code, 'MAX_CHAT_TIMEOUT')
+  assert.equal(first.prefetched.coverage, 'window')
+  assert.equal(first.prefetched.detail.phase, 'host_execute')
+  assert.equal(second.prefetched.status, 'ok')
+  assert.equal(second.prefetched.coverage, 'window')
+  assert.ok(manifest.maxNotes.some(note => note.includes('Зависший MAX') && note.includes('host_execute')))
+  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  const result = await pending
+  assert.equal(result.ok, true)
+})
+
+test('mcpExport: host-level Telegram watchdog isolates pins, aggregates progress once, and bridges both results', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-tg-host-boundary')
+  const pins = [
+    { id: 'ptg1', serviceId: 'tg', url: 'https://web.telegram.org/k/#-1001', title: 'Зависший Telegram', mcpProject: '14544' },
+    { id: 'ptg2', serviceId: 'tg', url: 'https://web.telegram.org/k/#-1002', title: 'Следующий Telegram', mcpProject: '14544' }
+  ]
+  const f = fixture(t, { timerScale: 20, config: exportConfig(exportDir, { pinned: pins }) })
+  const calls = []
+  f.shellEvent.sender.executeJavaScript = code => {
+    calls.push(code)
+    const request = JSON.parse(code.slice(code.indexOf('(') + 1, code.lastIndexOf(')')))
+    assert.equal(request.chats.length, 1, 'host boundary must issue one renderer call per Telegram pin')
+    assert.equal(request.hostBatch, true)
+    assert.equal(Number.isFinite(request.windowStartMs), true)
+    assert.equal(request.chatTimeoutMs, 30000)
+    if (request.chats[0].pinId === 'ptg1') return new Promise(() => {})
+    return JSON.stringify({
+      chats: [{ pinId: 'ptg2', status: 'ok', code: null, coverage: 'truncated', messages: [] }],
+      notes: ['TG: глубина не подтверждена']
+    })
+  }
+  const pending = f.invoke('mcp:export')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(calls.length, 2, 'the second Telegram pin must start after the first host call times out')
+  assert.equal(f.spawns.length, 1, 'the bridge starts only after all Telegram pins have outcomes')
+  assert.deepEqual(f.progress.map(item => plain(item.payload)), [
+    { event: 'prefetch_progress', service: 'tg', pinId: 'ptg1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший Telegram' },
+    { event: 'prefetch_progress', service: 'tg', pinId: 'ptg2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: 'Следующий Telegram' }
+  ])
+  const args = f.spawns[0].args
+  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
+  const first = manifest.chats.find(item => item.pinId === 'ptg1')
+  const second = manifest.chats.find(item => item.pinId === 'ptg2')
+  assert.deepEqual(first.prefetched, {
+    messages: [], coverage: 'window', status: 'error', code: 'TG_CHAT_TIMEOUT',
+    detail: { phase: 'host_execute' }
+  })
+  assert.deepEqual(second.prefetched, {
+    messages: [], coverage: 'truncated', status: 'ok', code: null
+  })
+  assert.deepEqual(manifest.maxNotes, ['TG: глубина не подтверждена', 'TG: пин «Зависший Telegram»: TG_CHAT_TIMEOUT (phase host_execute)'])
+  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  assert.equal((await pending).ok, true)
+})
+
 
 const YDX_URL = 'https://telemost.yandex.ru/chats/0%2F11%2Faaaaaaaa-1111-4111-8111-111111111111'
 const YDX_TOKEN = 'yandex-oauth-token-secret-123'
@@ -1128,7 +1262,7 @@ test('mcpExport: SWITCH_TIMEOUT доносит expected/actual окна до pre
   f.shellEvent.sender.executeJavaScript = async () => JSON.stringify({
     chats: [{
       pinId: 'pmax', status: 'error', code: 'SWITCH_TIMEOUT', coverage: 'window', messages: [],
-      detail: { expected: 'MAX чат', actual: 'Другой чат' }
+      detail: { expected: 'MAX чат', actual: 'Другой чат', phase: 'switch' }
     }],
     restored: false
   })
@@ -1139,7 +1273,7 @@ test('mcpExport: SWITCH_TIMEOUT доносит expected/actual окна до pre
   const maxChat = manifest.chats.find(item => item.pinId === 'pmax')
   assert.equal(maxChat.prefetched.status, 'error')
   assert.equal(maxChat.prefetched.code, 'SWITCH_TIMEOUT')
-  assert.deepEqual(maxChat.prefetched.detail, { expected: 'MAX чат', actual: 'Другой чат' })
+  assert.deepEqual(maxChat.prefetched.detail, { expected: 'MAX чат', actual: 'Другой чат', phase: 'switch' })
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
   await pending
 })

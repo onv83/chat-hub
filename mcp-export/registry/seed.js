@@ -16,7 +16,7 @@ const CONNECTORS = Object.freeze({
   mm: Object.freeze({
     dir: 'astra-mattermost-dc-mcp',
     exe: 'astra-mattermost-mcp.exe',
-    tools: Object.freeze(['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel'])
+    tools: Object.freeze(['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel', 'mmchat_history_range', 'mmchat_day_summary'])
   }),
   max: Object.freeze({
     dir: 'max-mcp-b22-runtime',

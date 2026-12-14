@@ -8,15 +8,13 @@ const INITIALIZE_PARAMS = {
   clientInfo: { name: 'chathub-bridge', version: '1.0.0' }
 }
 const STDERR_LIMIT = 8192
-const STDOUT_LIMIT = 1024 * 1024
+const STDOUT_LIMIT = 8 * 1024 * 1024
 
 function makeError(code, message) {
   const error = new Error(`${code}: ${message}`)
   error.code = code
   return error
 }
-
-const TOOL_ERROR_LIMIT = 500
 
 // Склеенные части type=text из content MCP.
 function textParts(content) {
@@ -35,8 +33,7 @@ function unwrapToolResult(result) {
     throw makeError('TOOL_RESULT_EMPTY', 'инструмент вернул пустой результат')
   }
   if (result.isError === true) {
-    const text = textParts(result.content).trim()
-    throw makeError('TOOL_ERROR', (text || 'инструмент вернул ошибку').slice(0, TOOL_ERROR_LIMIT))
+    throw makeError('TOOL_ERROR', 'инструмент вернул ошибку')
   }
   if (result.structuredContent && typeof result.structuredContent === 'object') {
     return result.structuredContent
@@ -47,7 +44,7 @@ function unwrapToolResult(result) {
     try {
       parsed = JSON.parse(text)
     } catch {
-      throw makeError('TOOL_RESULT_INVALID', `ответ инструмента не JSON: ${text.slice(0, 200)}`)
+      throw makeError('TOOL_RESULT_INVALID', 'ответ инструмента не JSON')
     }
     // Скаляры не считаем данными инструмента: адаптерам нужен объект/массив.
     if (parsed === null || typeof parsed !== 'object') {
@@ -88,6 +85,29 @@ function redact(text, env) {
   return result
 }
 
+// Apply the bound to each JSON-RPC line, not to a chunk that can contain
+// multiple complete lines. Keep an incomplete tail until its delimiter arrives.
+function consumeStdout(state, chunk, limit, onLine, onOverflow) {
+  let offset = 0
+  while (offset < chunk.length) {
+    const newline = chunk.indexOf('\n', offset)
+    const end = newline < 0 ? chunk.length : newline
+    const part = chunk.slice(offset, end)
+    if (state.buffer.length + part.length > limit) {
+      state.buffer = ''
+      onOverflow()
+      return false
+    }
+    state.buffer += part
+    if (newline < 0) break
+    const line = state.buffer.replace(/\r$/, '')
+    state.buffer = ''
+    if (onLine(line) === false) return false
+    offset = newline + 1
+  }
+  return true
+}
+
 function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStderr } = {}) {
   const child = spawn(command, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -99,7 +119,7 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
   const pending = new Map()
   const safeEnv = env || {}
   let nextId = 1
-  let stdoutBuffer = ''
+  const stdoutState = { buffer: '' }
   let stderrBuffer = ''
   let stderrTail = ''
   let terminal = null
@@ -108,11 +128,13 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
   let closed = false
   let exitInfo = null
 
-  function failAll(code, message) {
-    if (!terminal) terminal = { code, message }
+  function failAll(code, message, extra) {
+    if (!terminal) terminal = { code, message, ...(extra || {}) }
     for (const [, entry] of pending) {
       clearTimeout(entry.timer)
-      entry.reject(makeError(code, message))
+      const error = makeError(code, message)
+      if (extra) Object.assign(error, extra)
+      entry.reject(error)
     }
     pending.clear()
   }
@@ -134,8 +156,8 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
     try { child.kill() } catch {}
   }
 
-  function protocolError(reason) {
-    failAll('PROTOCOL_ERROR', reason)
+  function protocolError(reason, extra) {
+    failAll('PROTOCOL_ERROR', reason, extra)
     killTree()
   }
 
@@ -178,19 +200,10 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
   child.stderr.setEncoding('utf8')
 
   child.stdout.on('data', chunk => {
-    stdoutBuffer += chunk
-    if (stdoutBuffer.length > STDOUT_LIMIT) {
-      protocolError('stdout превысил лимит без перевода строки')
-      return
-    }
-    let index = stdoutBuffer.indexOf('\n')
-    while (index >= 0) {
-      const line = stdoutBuffer.slice(0, index).replace(/\r$/, '')
-      stdoutBuffer = stdoutBuffer.slice(index + 1)
+    consumeStdout(stdoutState, chunk, STDOUT_LIMIT, line => {
       handleLine(line)
-      if (terminal && terminal.code === 'PROTOCOL_ERROR') return
-      index = stdoutBuffer.indexOf('\n')
-    }
+      return !(terminal && terminal.code === 'PROTOCOL_ERROR')
+    }, () => protocolError('stdout превысил лимит без перевода строки', { limitExceeded: true, responseLimitBytes: STDOUT_LIMIT }))
   })
 
   child.stderr.on('data', chunk => {
@@ -245,7 +258,16 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
   })
 
   function rpc(method, params) {
-    if (terminal) return Promise.reject(makeError(terminal.code, terminal.message))
+    if (terminal) {
+      // Carry the size-limit marker so adapters can classify the failure instead
+      // of treating every overflow as an opaque protocol error.
+      const error = makeError(terminal.code, terminal.message)
+      if (terminal.limitExceeded === true) {
+        error.limitExceeded = true
+        error.responseLimitBytes = terminal.responseLimitBytes
+      }
+      return Promise.reject(error)
+    }
     if (exitInfo) return Promise.reject(makeError('CONNECTOR_EXIT', 'коннектор уже завершился'))
     return new Promise((resolve, reject) => {
       const id = nextId
@@ -353,4 +375,4 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
   }
 }
 
-module.exports = { createClient, redact, safeBaseEnv, unwrapToolResult }
+module.exports = { createClient, redact, safeBaseEnv, unwrapToolResult, consumeStdout }

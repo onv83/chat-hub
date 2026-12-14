@@ -266,11 +266,32 @@ test('active highlight: real dark/light CSS preserves selection through hover an
       buildSettings(sec);
       return { tabs:[...sec.querySelectorAll('.settings-tab')].map(x=>x.dataset.settingsTab), visible:[...sec.querySelectorAll('.settings-pane:not(.hidden)')].map(x=>x.dataset.settingsPane) };
     })()`)
-    assert.deepEqual(settings.tabs, ['view','theme','services','chat-style','zoom','memory','favorites','diagnostics'])
+    assert.deepEqual(settings.tabs, ['view','theme','services','chat-style','zoom','memory','favorites','diagnostics','about'])
     assert.deepEqual(settings.visible, ['view'])
     const settingsAfterClick = await evaluate(`(() => { document.querySelector('.settings-tab[data-settings-tab="memory"]').click(); return { visible:[...document.querySelectorAll('.settings-pane:not(.hidden)')].map(x=>x.dataset.settingsPane), active:[...document.querySelectorAll('.settings-tab.active')].map(x=>x.dataset.settingsTab) } })()`)
     assert.deepEqual(settingsAfterClick.visible, ['memory'])
     assert.deepEqual(settingsAfterClick.active, ['memory'])
+    await t.test('priority polling settings persist toggle and count with explanatory copy', async () => {
+      const result = await evaluate(`(async () => {
+        const sec=window.__settingsSec; buildSettings(sec);
+        sec.querySelector('[data-settings-tab="favorites"]').click();
+        const toggle=sec.querySelector('#priority-polling-enabled');
+        const count=sec.querySelector('#priority-polling-count');
+        if (!toggle || !count) return null;
+        const before={enabled:toggle.checked,count:count.value,text:toggle.closest('fieldset').textContent};
+        toggle.checked=true; toggle.dispatchEvent(new Event('change',{bubbles:true}));
+        count.value='23'; count.dispatchEvent(new Event('change',{bubbles:true}));
+        await new Promise(resolve=>setTimeout(resolve,10));
+        buildSettings(sec);
+        return {before,enabled:sec.querySelector('#priority-polling-enabled').checked,count:sec.querySelector('#priority-polling-count').value};
+      })()`)
+      assert.ok(result)
+      assert.equal(result.before.enabled, false)
+      assert.equal(result.before.count, '50')
+      assert.match(result.before.text, /остальные/i)
+      assert.equal(result.enabled, true)
+      assert.equal(result.count, '23')
+    })
     await t.test('comment visibility redraws a hidden annotation immediately when enabled', async () => {
       const visibility = await evaluate(`(() => {
         const sec=window.__settingsSec;

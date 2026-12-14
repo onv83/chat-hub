@@ -17,8 +17,12 @@ contextBridge.exposeInMainWorld('hub', {
   mcpConnectorInstall: (service) => ipcRenderer.invoke('mcp:connector-install', service),
   mcpConnectorConnect: (service) => ipcRenderer.invoke('mcp:connector-connect', service),
   mcpProbe: (service) => ipcRenderer.invoke('mcp:probe', service),
-  mcpExport: () => ipcRenderer.invoke('mcp:export'),
-  mcpCancel: () => ipcRenderer.invoke('mcp:cancel'),
+  mcpExport: (scope) => scope === undefined ? ipcRenderer.invoke('mcp:export') : ipcRenderer.invoke('mcp:export', scope),
+  mcpQaTgPlan: (scope) => ipcRenderer.invoke('mcp:qa-tg-plan', scope),
+  mcpCancel: (runId) => runId === undefined ? ipcRenderer.invoke('mcp:cancel') : ipcRenderer.invoke('mcp:cancel', runId),
+  // Встроенный TG/MAX-префетч сообщает только служебные счётчики; main
+  // дополнительно проверяет shell sender и активный экспорт.
+  mcpPrefetchProgress: (payload) => ipcRenderer.invoke('mcp:prefetch-progress', payload),
   // «Избранное» → Markdown: только локальный список, аргументы не принимаются
   favoritesExport: () => ipcRenderer.invoke('favorites:export'),
   onMcpProgress: (cb) => {

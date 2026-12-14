@@ -9,6 +9,77 @@ function extract(name) {
   const end = source.slice(start + 1).search(/\n(?:async )?function /)
   return source.slice(start, end < 0 ? undefined : start + 1 + end)
 }
+test('priority polling ranks globally by confirmed activity with stable tie breakers', () => {
+  const state = { cfg: { priorityPollingCount: 2, pinned: [
+    { id: 'a', serviceId: 'mm' }, { id: 'b', serviceId: 'tg', priority: true },
+    { id: 'c', serviceId: 'max' }, { id: 'unknown', serviceId: 'mm', priority: true }
+  ] }, lastMsgAt: { a: 10, b: 10, c: 20 }, rankAct: {} }
+  const ctx = vm.createContext({ state })
+  vm.runInContext(extract('priorityPins'), ctx)
+  assert.deepEqual(Array.from(ctx.priorityPins(100).fast), ['c', 'b'])
+  assert.deepEqual(Array.from(ctx.priorityPins(100).slow), ['a', 'unknown'])
+})
+test('priority unknown and invalid timestamps remain slow even when global fast capacity is unused', () => {
+  const state = { cfg: { priorityPollingCount: 50, pinned: [
+    { id: 'known', serviceId: 'mm' }, { id: 'unknown', serviceId: 'tg' },
+    { id: 'zero', serviceId: 'max' }, { id: 'invalid', serviceId: 'ydx' }
+  ] }, lastMsgAt: { known: 100, zero: 0, invalid: Infinity }, rankAct: {} }
+  const ctx = vm.createContext({ state })
+  vm.runInContext(extract('priorityPins'), ctx)
+  assert.deepEqual(Array.from(ctx.priorityPins(100).fast), ['known'])
+  assert.deepEqual(Array.from(ctx.priorityPins(100).slow), ['unknown', 'zero', 'invalid'])
+})
+test('priority ranking promotes and demotes when confirmed activity changes', () => {
+  const state = { cfg: { priorityPollingCount: 1, pinned: [{ id: 'a' }, { id: 'b' }] }, lastMsgAt: { a: 10, b: 5 }, rankAct: {} }
+  const ctx = vm.createContext({ state })
+  vm.runInContext(extract('priorityPins'), ctx)
+  assert.deepEqual(Array.from(ctx.priorityPins(100).fast), ['a'])
+  state.lastMsgAt.b = 11
+  assert.deepEqual(Array.from(ctx.priorityPins(100).fast), ['b'])
+  state.lastMsgAt.a = 12
+  assert.deepEqual(Array.from(ctx.priorityPins(100).fast), ['a'])
+})
+test('priority slow batch schedules each pin within sixty ticks and waits until due', () => {
+  const state = { cfg: { pinned: Array.from({ length: 121 }, (_, i) => ({ id: String(i), serviceId: 'tg' })) } }
+  const ctx = vm.createContext({ state })
+  vm.runInContext(extract('slowBatch'), ctx)
+  const seen = new Set()
+  for (let tick = 0; tick < 60; tick++) {
+    for (const id of ctx.slowBatch('tg', state.cfg.pinned.map(p => p.id), tick * 5000)) {
+      assert.equal(seen.has(id), false)
+      seen.add(id)
+      state.prioritySlowAttempt.tg.set(id, tick * 5000)
+    }
+  }
+  assert.equal(seen.size, 121)
+})
+test('ADR pin-view must single-flight different keys', async () => {
+  const h = harness(['max']); h.state.cfg.priorityPollingEnabled = true
+  const pin = h.view('pin'); h.state.pinViews.p = pin
+  const held = deferred(); let second = 0
+  const first = h.ctx.unreadGuestCall(pin, 'a', () => held.promise); first.catch(() => {})
+  await flush()
+  await assert.rejects(h.ctx.unreadGuestCall(pin, 'b', () => { second++; return 1 }))
+  assert.equal(second, 0); held.resolve(); await first
+})
+
+test('ADR loading event alone does not release physical operation', async () => {
+  const h = harness(['max']); h.state.cfg.priorityPollingEnabled = true
+  const view = h.state.svcViews.max; const held = deferred(); let second = 0
+  const first = h.ctx.unreadGuestCall(view, 'a', () => held.promise); first.catch(() => {})
+  await flush(); view.emit('did-start-loading')
+  await assert.rejects(h.ctx.unreadGuestCall(view, 'b', () => { second++; return 1 }))
+  assert.equal(second, 0); held.resolve(); await first.catch(() => {})
+})
+
+test('ADR MM unknown visibility must never reload', async () => {
+  const h = harness(['mm']); h.state.cfg.priorityPollingEnabled = true
+  const view = h.state.svcViews.mm
+  h.ctx.unreadGuestCall(view, 'mm:posts', () => new Promise(() => {})); await h.tick(61000)
+  assert.equal(h.ctx.recoverStaleMmGuest(view, 'mm:posts'), false)
+  assert.equal(h.reloads.mm, undefined)
+})
+
 const flush = async () => { for (let i = 0; i < 35; i++) await Promise.resolve() }
 const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b }); return { promise, resolve, reject } }
 function harness(ids = ['mm', 'max']) {
@@ -27,12 +98,12 @@ function harness(ids = ['mm', 'max']) {
   for (const id of ids) { state.svcViews[id] = view(id); replies[id] = () => Promise.resolve(result(id, 2)) }
   const ctx = vm.createContext({ state, Date: class extends Date { static now() { return now } }, console,
     setTimeout(fn, delay) { const id = ++sequence; timers.set(id, { fn, at: now + delay }); return id }, clearTimeout(id) { timers.delete(id) },
-    favoritesOf: id => state.cfg.pinned.filter(p => p.serviceId === id), svcViewFor: id => state.svcViews[id],
+    favoritesOf: (id, ids) => state.cfg.pinned.filter(p => p.serviceId === id && (ids === undefined || ids.includes(p.id))), svcViewFor: id => state.svcViews[id],
     document: { querySelector() { return null } }, updateBadge2: (...args) => badges.push(args), updateBadge: (...args) => badges.push(args),
     sortFavoritesByActivity() {}, scheduleActSave() {}, mmTabCounts: async () => {}, mmLastPosts: async () => {},
     __chatHubGrabAvatar: function () {}, formatMaxPreview: function () {}, tgSearchResolve: async () => null,
     UNREAD_EXTRACTORS: Object.fromEntries(ids.map(id => [id, function () {}])) })
-  for (const name of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','recoverStaleMmGuest','pollUnread','pollUnreadService','refreshUnreadPresentation','refreshSelectedUnread','queueSelectedUnread','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','mmTabCounts','mmLastPosts','fmtChatWhen','mergeLastMessageTime','restorePreviewAuthor']) {
+  for (const name of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','recoverStaleMmGuest','priorityPins','slowBatch','recoverPriorityGuest','pollUnread','pollUnreadService','refreshUnreadPresentation','refreshSelectedUnread','queueSelectedUnread','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','mmTabCounts','mmLastPosts','fmtChatWhen','mergeLastMessageTime','restorePreviewAuthor']) {
     if (name.startsWith('mm')) continue
     vm.runInContext(extract(name), ctx)
   }
@@ -85,8 +156,212 @@ test('Telegram search merge preserves a partial service lower bound', async () =
 
 function result(id, count) { return JSON.stringify({ favs: [{ id, count, mentions: 0, found: true }], svcTotals: { total: count, mentions: 0 } }) }
 
+test('priority polling invokes only selected fast and due slow favourites', async () => {
+  const h = harness(['tg'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  h.state.cfg.pinned = Array.from({ length: 4 }, (_, i) => ({ id: 'p' + i, serviceId: 'tg', url: 'https://fixture.invalid/#-' + i }))
+  h.state.lastMsgAt.p0 = 100
+  let captured
+  h.ctx.pollUnreadService = async (svc, job, ids) => { captured = ids }
+  await h.ctx.pollUnread()
+  assert.deepEqual(Array.from(captured), ['p0', 'p1'])
+})
+
+test('priority scoped favourites do not leak other pins to extractor', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  h.state.cfg.pinned = Array.from({ length: 4 }, (_, i) => ({ id: 'p' + i, serviceId: 'max', url: 'https://fixture.invalid/' + i }))
+  h.state.lastMsgAt.p0 = 100
+  let source = ''
+  h.state.svcViews.max.executeJavaScript = async js => { source = js; return JSON.stringify({ favs: [] }) }
+  await h.ctx.pollUnread()
+  assert.match(source, /"id":"p0"/)
+  assert.match(source, /"id":"p1"/)
+  assert.doesNotMatch(source, /"id":"p2"/)
+})
+
+test('priority slow attempt advances only after actual guest invocation', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  h.state.cfg.pinned = Array.from({ length: 3 }, (_, i) => ({ id: 'p' + i, serviceId: 'max', url: 'https://fixture.invalid/' + i }))
+  h.state.lastMsgAt.p0 = 100
+  await h.ctx.pollUnread()
+  assert.equal(h.state.prioritySlowAttempt.max.has('p1'), true)
+  assert.equal(h.state.prioritySlowAttempt.max.has('p2'), false)
+})
+
+test('MM scoped metadata executes only requested favourite routes', async () => {
+  const h = harness(['mm']); h.loadMM()
+  h.state.cfg.pinned = [
+    { id: 'one', serviceId: 'mm', url: 'https://fixture.invalid/alpha/channels/room' },
+    { id: 'two', serviceId: 'mm', url: 'https://fixture.invalid/alpha/channels/other' }
+  ]
+  mmFixture(h)
+  await h.ctx.mmLastPosts(['one'])
+  assert.ok(h.state.mmPinCounts?.one)
+  assert.equal(h.state.mmPinCounts?.two, undefined)
+})
+
+test('priority polling recovers a stale hidden service view once per cooldown', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.ctx.document.querySelector = () => ({ classList: { contains: () => false } })
+  h.ctx.unreadGuestCall(h.state.svcViews.max, 'extract', () => new Promise(() => {}))
+  await h.tick(61000)
+  await h.ctx.pollUnread()
+  await h.ctx.pollUnread()
+  assert.equal(h.reloads.max, 1)
+})
+
+test('priority polling never reloads a visible service pane', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.ctx.document.querySelector = () => ({ classList: { contains: () => true } })
+  h.ctx.unreadGuestCall(h.state.svcViews.max, 'extract', () => new Promise(() => {}))
+  await h.tick(61000)
+  await h.ctx.pollUnread()
+  assert.equal(h.reloads.max, undefined)
+})
+
+test('priority timeout is retried only after hidden recovery finishes', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.ctx.document.querySelector = () => ({ classList: { contains: () => false } })
+  const view = h.state.svcViews.max
+  h.state.prioritySlowAttempt = { max: new Map([['slow', 100000]]) }
+  h.ctx.unreadGuestCall(view, 'extract', () => new Promise(() => {}))
+  const pending = h.ctx.unreadViewState(view).pending.get('extract')
+  pending.slowIds = ['slow']
+  await h.tick(61000)
+  assert.equal(h.ctx.recoverPriorityGuest('max', 161000), true)
+  assert.equal(h.state.prioritySlowAttempt.max.has('slow'), true)
+  view.emit('did-finish-load')
+  assert.equal(h.state.prioritySlowAttempt.max.has('slow'), false)
+})
+
+test('priority fast lane requests unread even when a recent snapshot exists', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  h.state.unreadTotals.max = { c: 1, m: 0 }
+  h.state.unreadTotalsAt.max = 99000
+  let source = ''
+  h.state.svcViews.max.executeJavaScript = async js => { source = js; return result('max', 1) }
+  await h.ctx.pollUnread()
+  assert.match(source, /"needUnread":true/)
+})
+
+test('MM stale recovery never reloads an active pin view', async () => {
+  const h = harness(['mm'])
+  const view = h.state.svcViews.mm
+  h.state.pinViews.mm = view
+  h.ctx.unreadGuestCall(view, 'mm:posts', () => new Promise(() => {}))
+  await h.tick(61000)
+  assert.equal(h.ctx.recoverStaleMmGuest(view, 'mm:posts'), false)
+  assert.equal(h.reloads.mm, undefined)
+})
+
+test('priority polling prevents physical overlap across task keys on one service view', async () => {
+  const h = harness(['mm'])
+  h.state.cfg.priorityPollingEnabled = true
+  const held = deferred()
+  let calls = 0
+  h.ctx.unreadGuestCall(h.state.svcViews.mm, 'mm:totals', () => held.promise)
+  await flush()
+  await assert.rejects(h.ctx.unreadGuestCall(h.state.svcViews.mm, 'mm:posts', () => { calls++; return 1 }))
+  assert.equal(calls, 0)
+  held.resolve()
+})
+
+test('priority fast lane cannot starve slow real guest attempts over sixty ticks', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  h.state.cfg.pinned = Array.from({ length: 121 }, (_, i) => ({ id: 'p' + i, serviceId: 'max', url: 'https://fixture.invalid/' + i }))
+  h.state.lastMsgAt.p0 = 100
+  const seen = new Set()
+  h.state.svcViews.max.executeJavaScript = async script => {
+    for (const match of script.matchAll(/"id":"(p\d+)"/g)) seen.add(match[1])
+    return JSON.stringify({ favs: [] })
+  }
+  for (let i = 0; i < 60; i++) { await h.ctx.pollUnread(); await h.tick(5000) }
+  assert.equal(seen.size, 121)
+})
+
+test('disabling priority polling returns to legacy full-sweep input', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  h.state.cfg.pinned = Array.from({ length: 4 }, (_, i) => ({ id: 'p' + i, serviceId: 'max', url: 'https://fixture.invalid/' + i }))
+  h.state.lastMsgAt.p0 = 100
+  const scripts = []
+  h.state.svcViews.max.executeJavaScript = async js => { scripts.push(js); return JSON.stringify({ favs: [] }) }
+  await h.ctx.pollUnread()
+  h.state.cfg.priorityPollingEnabled = false
+  await h.ctx.pollUnread()
+  assert.doesNotMatch(scripts[0], /"id":"p3"/)
+  assert.match(scripts[1], /"id":"p3"/)
+})
+
+test('priority scheduler isolates a failed service while another still runs', async () => {
+  const h = harness(['max', 'tg'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  const ran = []
+  h.ctx.pollUnreadService = async svc => { ran.push(svc.id); if (svc.id === 'max') throw Error('fixture failure') }
+  await h.ctx.pollUnread()
+  assert.deepEqual(ran.sort(), ['max', 'tg'])
+})
+
+test('priority scheduler applies activity promotion and count changes on the next tick', async () => {
+  const h = harness(['max', 'tg'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.state.cfg.priorityPollingCount = 1
+  h.state.cfg.pinned = [
+    { id: 'm', serviceId: 'max', url: 'https://fixture.invalid/m' },
+    { id: 't', serviceId: 'tg', url: 'https://fixture.invalid/t' },
+    { id: 'u', serviceId: 'tg', url: 'https://fixture.invalid/u' }
+  ]
+  h.state.lastMsgAt = { m: 20, t: 10, u: 5 }
+  h.state.prioritySlowAttempt = { max: new Map([['m', 100000]]), tg: new Map([['t', 100000], ['u', 100000]]) }
+  const scope = {}
+  h.ctx.pollUnreadService = async (svc, job, ids) => { scope[svc.id] = Array.from(ids) }
+  await h.ctx.pollUnread()
+  assert.deepEqual(scope.max, ['m'])
+  assert.deepEqual(scope.tg, [])
+  h.state.lastMsgAt.t = 30
+  await h.ctx.pollUnread()
+  assert.deepEqual(scope.max, [])
+  assert.deepEqual(scope.tg, ['t'])
+  h.state.cfg.priorityPollingCount = 2
+  await h.ctx.pollUnread()
+  assert.deepEqual(scope.tg, ['t'])
+  assert.deepEqual(scope.max, ['m'])
+})
+
+test('priority hidden recovery retries after a failed reload and cooldown', async () => {
+  const h = harness(['max'])
+  h.state.cfg.priorityPollingEnabled = true
+  h.ctx.document.querySelector = () => ({ classList: { contains: () => false } })
+  const view = h.state.svcViews.max
+  h.state.prioritySlowAttempt = { max: new Map([['slow', 100000]]) }
+  h.ctx.unreadGuestCall(view, 'extract', () => new Promise(() => {}))
+  h.ctx.unreadViewState(view).pending.get('extract').slowIds = ['slow']
+  await h.tick(61000)
+  assert.equal(h.ctx.recoverPriorityGuest('max', 161000), true)
+  view.emit('did-fail-load')
+  assert.equal(h.ctx.recoverPriorityGuest('max', 162000), false)
+  assert.equal(h.ctx.recoverPriorityGuest('max', 221001), true)
+  view.emit('did-finish-load')
+  assert.equal(h.state.prioritySlowAttempt.max.has('slow'), false)
+  assert.equal(h.reloads.max, 2)
+})
+
 // Synthetic HTTP only: execute the production-generated guest, never an account.
-function mmFixture(h, override = () => undefined, delayMs = 0) {
+function mmFixture(h, override = () => undefined, delayMs = 0, metrics = null) {
   const requests = []
   const channel = { id: 'chan', team_id: 'team', type: 'O', name: 'room', last_post_at: 1000 }
   const defaults = {
@@ -102,7 +377,12 @@ function mmFixture(h, override = () => undefined, delayMs = 0) {
   }
   const guest = vm.createContext({ URL, location: { origin: 'https://fixture.invalid' }, fetch: async (url, opts) => {
     requests.push(url)
-    if (delayMs) await new Promise(resolve => globalThis.setTimeout(resolve, delayMs))
+    if (metrics && /\/channels\/(?:c\d+)\/(?:posts|unread)/.test(url)) {
+      metrics.active++
+      metrics.max = Math.max(metrics.max, metrics.active)
+      await new Promise(resolve => globalThis.setTimeout(resolve, delayMs || 5))
+      metrics.active--
+    } else if (delayMs) await new Promise(resolve => globalThis.setTimeout(resolve, delayMs))
     assert.ok(!opts?.method || opts.method === 'GET', 'metadata requests must be read-only')
     let data = override(url)
     if (data === undefined) data = defaults[url]
@@ -115,6 +395,23 @@ function mmFixture(h, override = () => undefined, delayMs = 0) {
   h.state.cfg.pinned[0].url = 'https://fixture.invalid/alpha/channels/room'
   return requests
 }
+
+test('MM scoped metadata preserves pin order and caps actual concurrent jobs at eight', async () => {
+  const h = harness(['mm']); h.loadMM()
+  const channels = Array.from({ length: 12 }, (_, i) => ({ id: 'c' + i, team_id: 'team', type: 'O', name: 'room' + i, last_post_at: 1000 }))
+  h.state.cfg.pinned = channels.map((c, i) => ({ id: 'p' + i, serviceId: 'mm', url: 'https://fixture.invalid/alpha/channels/' + c.name }))
+  const metrics = { active: 0, max: 0 }
+  mmFixture(h, url => {
+    if (url === '/api/v4/users/self/channels') return channels
+    if (/\/posts\?per_page=1$/.test(url)) return { order: [], posts: {} }
+    const match = /\/channels\/(c\d+)\/unread$/.exec(url)
+    if (match) return { team_id: 'team', channel_id: match[1], msg_count: 1, mention_count: 0 }
+  }, 5, metrics)
+  h.state.cfg.pinned[0].url = 'https://fixture.invalid/alpha/channels/room0'
+  await h.ctx.mmLastPosts(h.state.cfg.pinned.map(p => p.id))
+  assert.ok(metrics.max > 1 && metrics.max <= 8)
+  assert.deepEqual(Object.keys(h.state.mmPinCounts), h.state.cfg.pinned.map(p => p.id))
+})
 
 test('MM exact last_post_at refines an imprecise same-day noon placeholder', async () => {
   const h = harness(['mm']); h.loadMM()

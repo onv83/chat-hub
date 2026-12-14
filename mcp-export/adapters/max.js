@@ -76,7 +76,11 @@ function toMessage(source, chatKey, item) {
 module.exports = async function adapt(target, ctx) {
   const rawChat = typeof target.chatId === 'string' ? target.chatId.trim() : ''
   if (!rawChat) throw fail('BAD_CHAT_ID', 'Некорректный идентификатор чата MAX.')
-  const limit = Number.isFinite(ctx && ctx.limit) ? ctx.limit : 200
+  // Единый предел чата из моста: коннектор читает не больше N сообщений,
+  // поэтому лишнее окно не собирается. Без предела — прежнее поведение.
+  const limit = Number.isSafeInteger(ctx && ctx.chatMessageLimit) && ctx.chatMessageLimit > 0
+    ? Math.min(ctx.chatMessageLimit, 10000)
+    : (Number.isFinite(ctx && ctx.limit) ? ctx.limit : 200)
 
   let result
   try {

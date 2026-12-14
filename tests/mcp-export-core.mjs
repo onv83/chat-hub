@@ -48,13 +48,25 @@ test('Проекты нормализуются с сохранением пор
   assert.deepEqual(parseProjects('14544, 15955').projects, ['14544', '15955'])
 })
 
-test('Нечисловые и слишком длинные проекты попадают в rejected', () => {
+test('Буквенные и смешанные проекты нормализуются вместе с числовыми', () => {
   const { parseProjects } = core('projects')
-  assert.deepEqual(parseProjects(' НЭСК   Портал,14544,12345678901,НЭСК Портал,14 544, 0'), {
-    projects: ['14544', '0'],
-    rejected: ['НЭСК Портал', '12345678901', '14 544']
+  assert.deepEqual(parseProjects(' ткачева , НЭСК   Портал-ЮГ , 9421,9422,9423 '), {
+    projects: ['ткачева', 'НЭСК Портал-ЮГ', '9421', '9422', '9423'],
+    rejected: []
+  })
+  assert.deepEqual(parseProjects('12345678901,14 544, 0'), {
+    projects: ['14 544', '0'],
+    rejected: ['12345678901']
   })
   assert.deepEqual(parseProjects('1234567890').projects, ['1234567890'])
+})
+
+test('Опасные для имени файла метки попадают в rejected', () => {
+  const { parseProjects } = core('projects')
+  assert.deepEqual(parseProjects('ткачева,<bad>,a/b,a\\\\b,..,CON,https://example.test/x,\u0000project'), {
+    projects: ['ткачева'],
+    rejected: ['<bad>', 'a/b', 'a\\\\b', '..', 'CON', 'https://example.test/x', '\u0000project']
+  })
 })
 
 test('Числовое mcpProject преобразуется в строку', () => {
@@ -136,7 +148,7 @@ test('Манифест содержит только привязанные ча
     { id: 'p1', serviceId: 'mm', title: 'Общий', url: 'https://mm.example.test/team/channels/general', mcpProject: '14544, 15955' },
     { id: 'empty', serviceId: 'max', url: 'https://web.max.ru/2', mcpProject: '  ' },
     { id: 'absent', serviceId: 'max', url: 'https://web.max.ru/3' },
-    { id: 'bad', serviceId: 'max', title: 'Личный', url: 'https://web.max.ru/4', mcpProject: 'НЭСК' }
+    { id: 'bad', serviceId: 'max', title: 'Личный', url: 'https://web.max.ru/4', mcpProject: '<bad>' }
   ]
   const result = buildManifest(pins, {
     exportDir: 'C:/exports',
@@ -159,6 +171,29 @@ test('Манифест содержит только привязанные ча
   assert.equal(result.skipped[0].code, 'bad_project')
 })
 
+test('Текстовая метка MAX проходит манифест, группировку и имя файла', () => {
+  const { buildManifest, groupByProject } = core('plan')
+  const { fileName } = core('markdown')
+  const result = buildManifest([
+    { id: 'text', serviceId: 'max', title: 'Ткачева', url: 'https://web.max.ru/-81388753948039', mcpProject: '  ткачева  ' }
+  ], {
+    exportDir: 'C:/exports',
+    depthDays: 7,
+    now: new Date('2026-12-03T12:00:00+07:00')
+  })
+  assert.deepEqual(result.chats[0].projects, ['ткачева'])
+  assert.deepEqual(result.skipped, [])
+  const groups = groupByProject(result.chats)
+  assert.deepEqual([...groups.keys()], ['ткачева'])
+  assert.equal(fileName('ткачева', new Date('2026-12-03T12:00:00+07:00')), 'ткачева_03122026.md')
+  assert.equal(fileName('ткачева', new Date('2026-12-03T12:00:00+07:00'), 'max'), 'MAX_ткачева_03122026.md')
+})
+
+test('Группировка сохраняет числовую и текстовую метки одного чата', () => {
+  const { groupByProject } = core('plan')
+  const groups = groupByProject([{ chatId: 'c', projects: ['9421', 'ткачева', '9422'] }])
+  assert.deepEqual([...groups.keys()], ['9421', 'ткачева', '9422'])
+})
 test('Группировка по проектам сохраняет порядок первого появления', () => {
   const { groupByProject } = core('plan')
   const chats = [
@@ -229,6 +264,43 @@ test('После дедупликации сообщения сортируют�
   assert.deepEqual(dedupeMessages(messages).map(message => message.messageId), ['1', '2a', '2b', '3'])
 })
 
+test('manifest reports each rejected project binding while retaining safe projects', () => {
+  const { buildManifest } = core('plan')
+  const pin = { id: 'p', serviceId: 'tg', url: 'https://web.telegram.org/k/#@test', title: 'test' }
+  const options = { now: new Date('2026-01-01T00:00:00Z'), depthDays: 7, exportDir: 'C:/x' }
+  const mixed = buildManifest([{ ...pin, mcpProject: 'Valid, BAD/label' }], options)
+  assert.deepEqual(mixed.chats[0].projects, ['Valid'])
+  assert.equal(mixed.skipped.length, 1)
+  assert.equal(mixed.skipped[0].code, 'bad_project')
+  assert.ok(mixed.skipped[0].reason)
+  const invalid = buildManifest([{ ...pin, mcpProject: 'BAD/label' }], options)
+  assert.equal(invalid.chats.length, 0)
+  assert.equal(invalid.skipped[0].code, 'bad_project')
+})
+
+test('delta rejected bindings identify each label without exposing controls', () => {
+  const { buildManifest } = core('plan')
+  const options = { now: new Date('2026-01-01T00:00:00Z'), depthDays: 7, exportDir: 'C:/x' }
+  const pin = { id: 'p', serviceId: 'tg', url: 'https://web.telegram.org/k/#@test', title: 'test', mcpProject: 'Valid, BAD/label, /other, bad\u0001value' }
+  const result = buildManifest([pin], options)
+  assert.deepEqual(result.chats[0].projects, ['Valid'])
+  assert.equal(result.skipped.length, 3)
+  assert.match(result.skipped[0].reason, /BAD\/label/)
+  assert.match(result.skipped[1].reason, /\/other/)
+  assert.doesNotMatch(result.skipped[2].reason, /\u0001/)
+  assert.notEqual(result.skipped[1].reason, result.skipped[2].reason)
+})
+
+test('delta coverage identifies full truncated window and empty partial', () => {
+  const { renderProjectFile } = core('markdown')
+  const output = renderProjectFile({ project: 'P', exportedAt: '2026-01-01T00:00:00Z', depthDays: 7,
+    chatSections: [section({ title: 'Full', coverage: 'full' }), section({ title: 'Trunc', coverage: 'truncated', reason: 'page 2' }), section({ title: 'Window', coverage: 'window', reason: 'visible only' })],
+    chatResults: [{ pinId: 'empty-pin', title: 'Empty', service: 'mm', status: 'skipped', coverage: 'truncated', reason: 'page 4' }]
+  })
+  for (const value of ['coverage: full', 'coverage: truncated', 'coverage: window', 'page 2', 'visible only', 'Empty', 'page 4']) assert.ok(output.includes(value), value)
+  assert.ok(output.includes('partial: true'))
+})
+
 test('Имя файла использует дату Новосибирска, включая 31 декабря и полночь', () => {
   const { fileName, localDateStamp } = core('markdown')
   assert.equal(localDateStamp(new Date('2026-12-31T10:15:00Z')), '31122026')
@@ -236,26 +308,43 @@ test('Имя файла использует дату Новосибирска, 
   assert.equal(fileName('14544', new Date('2026-12-31T17:00:00Z')), '14544_01012027.md')
 })
 
-test('Метка времени принимает миллисекунды и ISO и выводит Новосибирск', () => {
+test('message timestamps use confirmed timezone or preserve explicit offset', () => {
+  const { formatTimestamp } = core('markdown')
+  const iso = '2026-11-23T04:05:09.123Z'
+  assert.equal(formatTimestamp(iso, 'UTC'), '2026-11-23 04:05 UTC')
+  assert.equal(formatTimestamp(iso, 'Europe/Moscow'), '2026-11-23 07:05 Europe/Moscow')
+  assert.equal(formatTimestamp('2026-11-23T09:35:09+05:30'), '2026-11-23 09:35 +05:30')
+  assert.equal(formatTimestamp('2026-11-23T04:05:09'), '—')
+})
+
+test('Метка времени сохраняет смещение ISO и явно отмечает неизвестную зону эпохи', () => {
   const { formatTimestamp } = core('markdown')
   const iso = '2026-11-23T04:05:09Z'
-  assert.equal(formatTimestamp(iso), '2026-11-23 11:05')
-  assert.equal(formatTimestamp(Date.parse(iso)), '2026-11-23 11:05')
+  assert.equal(formatTimestamp(iso), '2026-11-23 04:05 Z')
+  assert.equal(formatTimestamp(Date.parse(iso)), '2026-11-23 04:05 UTC (исходная зона неизвестна)')
 })
 
 test('Диапазоны глубины 1, 3, 7 и 30 дней форматируются на границе включительно', () => {
   const { formatTimestamp, renderProjectFile } = core('markdown')
   const now = Date.parse('2026-11-23T04:45:00Z')
-  const expected = new Map([[1, '2026-11-22 11:45'], [3, '2026-11-20 11:45'], [7, '2026-11-16 11:45'], [30, '2026-10-24 11:45']])
+  const expected = new Map([[1, '2026-11-22 04:45'], [3, '2026-11-20 04:45'], [7, '2026-11-16 04:45'], [30, '2026-10-24 04:45']])
   for (const [depthDays, fromText] of expected) {
     const from = now - depthDays * 24 * 60 * 60 * 1000
-    assert.equal(formatTimestamp(from), fromText)
+    assert.equal(formatTimestamp(from, 'UTC'), `${fromText} UTC`)
     const output = renderProjectFile({
       project: '14544', exportedAt: '2026-11-23T11:45:00+07:00', depthDays,
-      chatSections: [section({ from, to: now })]
+      chatSections: [section({ from, to: now, timezone: 'UTC' })]
     })
-    assert.ok(output.includes(`Диапазон: ${fromText} — 2026-11-23 11:45`))
+    assert.ok(output.includes(`Диапазон: ${fromText} UTC — 2026-11-23 04:45 UTC`))
   }
+})
+
+test('metadata IANA timezone is distinct from message source timezone', () => {
+  const { renderProjectFile } = core('markdown')
+  const output = renderProjectFile({ project: 'P', exportedAt: '2026-11-23T11:45:00+07:00', depthDays: 1,
+    chatSections: [section({ timezone: 'UTC', from: '2026-11-23T04:00:00Z', to: '2026-11-23T04:00:00Z' })] })
+  assert.match(output, /exported_at_timezone: "Asia\/Novosibirsk"/)
+  assert.match(output, /2026-11-23 04:00 UTC/)
 })
 
 test('YAML-шапка содержит проект, время со смещением, глубину и источники', () => {
@@ -266,11 +355,25 @@ test('YAML-шапка содержит проект, время со смеще�
     depthDays: 7,
     chatSections: [section()]
   })
-  const header = `---\nproject: "14544"\nexported_at: "2026-11-23T11:45:00+07:00"\ndepth_days: 7\nsources:\n  - service: mm\n    title: "Общий"\n    url: "https://mm.example.test/team/channels/general"\n---\n`
+  const header = `---\nproject: "14544"\nexported_at: "2026-11-23T11:45:00+07:00"\nexported_at_timezone: "Asia/Novosibirsk"\ndepth_days: 7\nsources:\n  - service: mm\n    title: "Общий"\n    url: "https://mm.example.test/team/channels/general"\n---\n`
   assert.ok(output.startsWith(header))
   // Полный успех: служебных полей частичности нет.
   assert.equal(output.includes('partial:'), false)
   assert.equal(output.includes('incomplete:'), false)
+})
+
+test('day-only preserves calendar date from explicit offset', () => {
+  const { formatDateOnly } = core('markdown')
+  assert.equal(formatDateOnly('2026-01-01T23:00:00-05:00'), '2026-01-01')
+})
+
+test('window coverage is explicit for single and mixed sections', () => {
+  const { renderProjectFile } = core('markdown')
+  for (const sections of [[section({ service: 'max', coverage: 'window' })], [section({ coverage: 'full' }), section({ service: 'max', coverage: 'window' })]]) {
+    const output = renderProjectFile({ project: 'P', exportedAt: '2026-01-01T00:00:00Z', depthDays: 7, chatSections: sections })
+    assert.match(output, /partial: true\nincomplete: \[max\]/)
+    assert.match(output, /coverage: window/)
+  }
 })
 
 test('Шапка помечает partial и incomplete, если чат в файле усечён', () => {
@@ -282,7 +385,7 @@ test('Шапка помечает partial и incomplete, если чат в фа
       section({ service: 'ydx', title: 'Портал-Юг', url: 'https://telemost.yandex.ru/chats/abc', coverage: 'truncated' })
     ]
   })
-  assert.ok(output.startsWith('---\nproject: "14544"\nexported_at: "2026-11-23T11:45:00+07:00"\ndepth_days: 7\npartial: true\nincomplete: [ydx]\nsources:\n'))
+  assert.ok(output.startsWith('---\nproject: "14544"\nexported_at: "2026-11-23T11:45:00+07:00"\nexported_at_timezone: "Asia/Novosibirsk"\ndepth_days: 7\npartial: true\nincomplete: [ydx]\nsources:\n'))
 })
 
 test('Шапка помечает partial и incomplete, если чат файла завершился ошибкой', () => {
@@ -327,7 +430,7 @@ test('Заголовки секций показывают русские име
   assert.ok(output.includes('## MAX · Рабочий чат'))
   assert.ok(output.includes('## Яндекс · Команда'))
   assert.ok(output.includes('URL: https://web.max.ru/123'))
-  assert.ok(output.includes('Диапазон: 2026-11-16 11:45 — 2026-11-23 11:45'))
+  assert.ok(output.includes('Диапазон: 2026-11-16 04:45 Z — 2026-11-23 04:45 Z'))
 })
 
 test('Таблица экранирует разделители и переносы, добавляет URL без markdown-ссылок', () => {
@@ -342,7 +445,7 @@ test('Таблица экранирует разделители и перено
       attachment: 'secret-file', reaction: 'fire', sticker: 'secret-sticker', avatar: 'secret-avatar', html: '<b>secret</b>'
     }] })]
   })
-  const row = '| 2026-11-23 11:05 | Иван \\| Петров | Первая строка \\| значение Вторая строка Третья Четвёртая https://example.test/a?x=1&y=2 https://example.test/b | m\\|1 |'
+  const row = '| 2026-11-23 04:05 UTC (исходная зона неизвестна) | Иван \\| Петров | Первая строка \\| значение Вторая строка Третья Четвёртая https://example.test/a?x=1&y=2 https://example.test/b | m\\|1 |'
   assert.ok(output.includes(row))
   assert.ok(!output.includes('[https://'))
   assert.ok(!/attachment|reaction|sticker|avatar/i.test(output))
@@ -444,7 +547,7 @@ test('LINK-DEDUP: сообщение без ссылок печатается к
     }])
   })
   assert.ok(
-    output.includes('| 2026-11-23 11:05 | Иван | просто текст без ссылок | m5 |'),
+    output.includes('| 2026-11-23 04:05 UTC (исходная зона неизвестна) | Иван | просто текст без ссылок | m5 |'),
     'сообщение без ссылок изменилось:\n' + output
   )
 })
@@ -483,9 +586,9 @@ test('dayOnly печатает только дату, обычное сообщ�
     })]
   })
   assert.ok(output.includes('| 2026-11-19 | Иван | день | max:/777:0 |'))
-  assert.ok(output.includes('| 2026-11-23 11:05 | Пётр | минута | max:/777:1 |'))
-  // Смешанная секция: диапазон остаётся со временем, как раньше.
-  assert.ok(output.includes('Диапазон: 2026-11-19 00:00 — 2026-11-23 11:05'))
+  assert.ok(output.includes('| 2026-11-23 04:05 Z | Пётр | минута | max:/777:1 |'))
+  // Смешанная секция: границы сохраняют исходные смещения.
+  assert.ok(output.includes('Диапазон: 2026-11-19 00:00 +07:00 — 2026-11-23 04:05 Z'))
 })
 
 test('Диапазон из dayOnly-сообщений печатается только датами', () => {
@@ -714,7 +817,7 @@ test('R4: пустой список источников записываетс�
   const output = renderProjectFile({
     project: '14544', exportedAt: '2026-11-23T11:45:00+07:00', depthDays: 7, chatSections: []
   })
-  assert.ok(output.startsWith('---\nproject: "14544"\nexported_at: "2026-11-23T11:45:00+07:00"\ndepth_days: 7\nsources: []\n---\n'))
+  assert.ok(output.startsWith('---\nproject: "14544"\nexported_at: "2026-11-23T11:45:00+07:00"\nexported_at_timezone: "Asia/Novosibirsk"\ndepth_days: 7\nsources: []\n---\n'))
 })
 
 test('R2/D1: отсутствующее или неразбираемое время форматируется как тире', () => {

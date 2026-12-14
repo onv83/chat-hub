@@ -57,6 +57,7 @@ function makeCtx(responder, overrides = {}) {
     limit: 200,
     windowStartMs: WINDOW_START,
     now: new Date(NOW),
+    timezone: 'Asia/Novosibirsk',
     async request(toolName, args) {
       calls.push({ toolName, args: structuredClone(args) })
       return responder(toolName, args)
@@ -152,6 +153,264 @@ test('mm: count < limit даёт coverage full', async () => {
   const { ctx } = respondWith(mmChannelThreePosts)
   const result = await adapter('mm')(chat(), ctx)
   assert.equal(result.coverage, 'full')
+})
+
+test('mm: range-tool получает один bounded запрос и сохраняет full coverage', async () => {
+  const posts = Array.from({ length: 201 }, (_, index) => ({
+    post_id: 'range-' + index,
+    author: 'ivan',
+    time: '2026-11-23T09:00:00+07:00',
+    text: 'сообщение ' + index
+  }))
+  const { ctx, calls } = makeCtx((toolName, args) => {
+    assert.equal(toolName, 'mmchat_history_range')
+    assert.deepEqual(args, {
+      channel: 'town-square',
+      team: 'astra',
+      after: '2026-11-16',
+      before: '2026-11-24',
+      include_thread_context: true
+    })
+    return { posts, count: posts.length, coverage: 'full', reason: null, threads: [] }
+  }, { tools: ['mmchat_history_range', 'mmchat_day_summary'] })
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(calls.length, 1)
+  assert.equal(result.messages.length, 201)
+  assert.equal(result.coverage, 'full')
+})
+
+test('mm: range-tool uses authenticated UTC timezone at a calendar boundary', async () => {
+  const now = new Date('2026-11-23T23:30:00Z')
+  const { ctx, calls } = makeCtx((toolName, args) => {
+    assert.equal(toolName, 'mmchat_history_range')
+    assert.deepEqual(args, {
+      channel: 'town-square',
+      team: 'astra',
+      after: '2026-11-16',
+      before: '2026-11-24',
+      include_thread_context: true
+    })
+    return { posts: [], count: 0, coverage: 'full', reason: null, threads: [] }
+  }, {
+    now,
+    windowStartMs: now.getTime() - 7 * DAY,
+    timezone: 'UTC',
+    tools: ['mmchat_history_range']
+  })
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(calls.length, 1)
+  assert.equal(result.coverage, 'full')
+  assert.equal(result.timezone, 'UTC')
+  assert.deepEqual(result.messages, [])
+})
+
+test('mm: range без подтверждённого timezone завершается ошибкой', async () => {
+  const { ctx } = makeCtx(() => ({ posts: [], coverage: 'full', reason: null }), {
+    tools: ['mmchat_history_range']
+  })
+  delete ctx.timezone
+  await assert.rejects(
+    adapter('mm')(chat(), ctx),
+    error => error.code === 'TIMEZONE_UNCONFIRMED'
+  )
+})
+
+test('mm numeric and offsetless milliseconds survive timezone normalization', async () => {
+  const instant = Date.parse('2026-11-23T23:30:00.501Z')
+  const { ctx } = makeCtx(() => ({ posts: [
+    { post_id: 'numeric', author: 'a', time: instant, text: 'numeric' },
+    { post_id: 'wall', author: 'a', time: '2026-11-23T23:30:00.501', text: 'wall' }
+  ], coverage: 'full', reason: null }), { timezone: 'UTC', tools: ['mmchat_history_range'] })
+  const result = await adapter('mm')(chat(), ctx)
+  for (const item of result.messages) assert.equal(Date.parse(item.timestamp), instant)
+})
+
+test('mm: offsetless timestamps use confirmed UTC and offset timestamps stay valid', async () => {
+  const { ctx } = makeCtx(() => ({
+    posts: [
+      { post_id: 'wall', author: 'ivan', time: '2026-11-23T23:30:00', text: 'стена' },
+      { post_id: 'offset', author: 'ivan', time: '2026-11-23T23:30:00Z', text: 'offset' }
+    ],
+    count: 2,
+    coverage: 'full',
+    reason: null,
+    threads: []
+  }), {
+    timezone: 'UTC',
+    tools: ['mmchat_history_range']
+  })
+  const { messages } = await adapter('mm')(chat(), ctx)
+  assert.equal(messages.find(message => message.messageId === 'wall').timestamp, '2026-11-23T23:30:00+00:00')
+  assert.equal(messages.find(message => message.messageId === 'offset').timestamp, '2026-11-23T23:30:00Z')
+})
+
+test('mm: day-summary and legacy read paths both require and use confirmed timezone', async () => {
+  const dayCtx = makeCtx(() => ({
+    conversations: [{
+      root: { post_id: 'day-wall', author: 'ivan', time: '2026-11-23T23:30:00', text: 'день' },
+      root_from_earlier: false,
+      replies: []
+    }]
+  }), {
+    timezone: 'UTC',
+    tools: ['mmchat_day_summary']
+  }).ctx
+  const dayResult = await adapter('mm')(chat(), dayCtx)
+  assert.equal(dayResult.messages[0].timestamp, '2026-11-23T23:30:00+00:00')
+
+  const legacyCtx = respondWith({
+    posts: [{ post_id: 'legacy-wall', author: 'ivan', time: '2026-11-23T23:30:00', text: 'legacy' }],
+    count: 1
+  }).ctx
+  legacyCtx.timezone = 'UTC'
+  const legacyResult = await adapter('mm')(chat(), legacyCtx)
+  assert.equal(legacyResult.messages[0].timestamp, '2026-11-23T23:30:00+00:00')
+
+  delete legacyCtx.timezone
+  const undatedResult = await adapter('mm')(chat(), legacyCtx)
+  assert.equal(undatedResult.messages[0].timestamp, null)
+})
+
+test('mm: пустой partial day сохраняет причину при ошибке следующего дня', async () => {
+  const ctx = { windowStartMs: Date.parse('2026-11-01T00:00:00Z'), now: new Date('2026-11-02T12:00:00Z'), timezone: 'UTC', tools: ['mmchat_day_summary'],
+    async request(_tool, args) {
+      if (args.date === '2026-11-02') throw errorWith('TOOL_ERROR')
+      return { conversations: [], coverage: 'truncated', reason: 'page 1: UPSTREAM_ERROR' }
+    } }
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(result.coverage, 'truncated')
+  assert.match(result.reason, /2026-11-01: page 1: UPSTREAM_ERROR/)
+  assert.match(result.reason, /2026-11-02: TOOL_ERROR/)
+})
+
+test('mm: код исключения дневной страницы не раскрывает произвольное значение', async () => {
+  const ctx = { windowStartMs: Date.parse('2026-11-01T00:00:00Z'), now: new Date('2026-11-02T12:00:00Z'), timezone: 'UTC', tools: ['mmchat_day_summary'],
+    async request(_tool, args) {
+      if (args.date === '2026-11-02') throw errorWith('FAKE_CREDENTIAL=secret-value')
+      return { conversations: [{ root: { post_id: 'p', author: 'a', time: '2026-11-01T12:00:00Z', text: 'x' }, replies: [] }] }
+    } }
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(result.reason, 'день 2026-11-02: TOOL_ERROR')
+})
+
+test('mm: partial reason не содержит произвольный текст исключения', async () => {
+  for (const tool of ['mmchat_history_range', 'mmchat_day_summary']) {
+    const { ctx } = makeCtx(() => tool === 'mmchat_history_range'
+      ? { posts: [], coverage: 'truncated', reason: 'page 1: FAKE_CREDENTIAL=secret-value' }
+      : { conversations: [], coverage: 'truncated', reason: 'page 1: FAKE_CREDENTIAL=secret-value' }, { tools: [tool] })
+    const result = await adapter('mm')(chat(), ctx)
+    assert.equal(result.coverage, 'truncated')
+    assert.doesNotMatch(result.reason, /FAKE_CREDENTIAL|secret-value/)
+  }
+})
+
+test('mm: range-tool truncated сохраняет причину deep-page failure', async () => {
+  const { ctx } = makeCtx(() => ({
+    posts: [{ post_id: 'kept', author: 'ivan', time: '2026-11-23T09:00:00+07:00', text: 'сохранить' }],
+    count: 1,
+    coverage: 'truncated',
+    reason: 'page 3: UPSTREAM_ERROR',
+    threads: []
+  }), { tools: ['mmchat_history_range'] })
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(result.coverage, 'truncated')
+  assert.equal(result.reason, 'page 3: UPSTREAM_ERROR')
+  assert.equal(result.messages[0].messageId, 'kept')
+})
+
+test('mm: fallback сохраняет причины пустых и непустых частичных дней рядом с полным', async () => {
+  for (const withMessage of [false, true]) {
+    const ctx = {
+      windowStartMs: Date.parse('2026-11-01T12:00:00Z'),
+      now: new Date('2026-11-03T12:00:00Z'), timezone: 'UTC', tools: ['mmchat_day_summary'],
+      async request(_tool, args) {
+        const partial = args.date === '2026-11-02'
+        return {
+          coverage: partial ? 'truncated' : 'full',
+          reason: partial ? 'page 1: INVALID_POSTS_RESPONSE' : null,
+          conversations: partial && withMessage ? [{ root: { post_id: 'p', author: 'a', time: '2026-11-02T12:00:00Z', text: 'x' }, replies: [] }] : []
+        }
+      }
+    }
+    const result = await adapter('mm')(chat(), ctx)
+    assert.equal(result.coverage, 'truncated')
+    assert.match(result.reason, /2026-11-02.*page 1: INVALID_POSTS_RESPONSE/)
+    assert.equal(result.messages.length, withMessage ? 1 : 0)
+  }
+})
+
+test('mm: отсутствие range-tool использует day_summary только как честный truncated fallback', async () => {
+  const { ctx } = makeCtx(() => ({ conversations: [] }), { tools: ['mmchat_day_summary'] })
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(result.coverage, 'truncated')
+  assert.match(result.reason, /history_range unavailable/)
+})
+
+test('mm: больше 200 сообщений через day_summary fallback честно дают truncated', async () => {
+  const day = '2026-11-23'
+  const posts = Array.from({ length: 201 }, (_, index) => ({
+    post_id: 'paged-' + index,
+    author: 'ivan',
+    time: '2026-11-23T09:' + String(index % 60).padStart(2, '0') + ':00+07:00',
+    text: 'сообщение ' + index
+  }))
+  const onePage = { posts: posts.slice(0, 200), count: 201 }
+  const calls = []
+  const ctx = {
+    limit: 200,
+    windowStartMs: NOW - 30 * DAY,
+    now: new Date(NOW),
+    timezone: 'Asia/Novosibirsk',
+    tools: ['mmchat_day_summary'],
+    async request(toolName, args) {
+      calls.push({ toolName, args: structuredClone(args) })
+      if (toolName === 'mmchat_read_channel') return onePage
+      if (toolName !== 'mmchat_day_summary') throw errorWith('UNEXPECTED_TOOL', toolName)
+      if (args.date !== day) return { total_posts: 0, conversations: [] }
+      return {
+        total_posts: posts.length,
+        conversations: posts.map(post => ({ root: post, root_from_earlier: false, replies: [] }))
+      }
+    }
+  }
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(calls.some(call => call.toolName === 'mmchat_day_summary'), true)
+  assert.equal(calls.some(call => call.toolName === 'mmchat_read_channel'), false)
+  assert.equal(result.messages.length, 201)
+  assert.equal(result.coverage, 'truncated')
+  assert.match(result.reason, /history_range unavailable/)
+})
+
+test('mm: ошибка дневной страницы сохраняет собранные дни и даёт truncated с причиной', async () => {
+  const calls = []
+  const ctx = {
+    limit: 200,
+    windowStartMs: Date.parse('2026-11-01T12:00:00+07:00'),
+    now: new Date('2026-11-03T12:00:00+07:00'),
+    timezone: 'Asia/Novosibirsk',
+    tools: ['mmchat_day_summary'],
+    async request(toolName, args) {
+      calls.push(args)
+      if (args.date === '2026-11-03') throw errorWith('TOOL_ERROR', 'глубокая страница недоступна')
+      if (args.date === '2026-11-02') {
+        return {
+          total_posts: 1,
+          conversations: [{
+            root: { post_id: 'kept', author: 'ivan', time: '2026-11-02T10:00:00+07:00', text: 'сохранить' },
+            root_from_earlier: false,
+            replies: []
+          }]
+        }
+      }
+      return { total_posts: 0, conversations: [] }
+    }
+  }
+  const result = await adapter('mm')(chat(), ctx)
+  assert.equal(result.messages.length, 1)
+  assert.equal(result.messages[0].messageId, 'kept')
+  assert.equal(result.coverage, 'truncated')
+  assert.equal(result.reason, 'день 2026-11-03: TOOL_ERROR')
+  assert.deepEqual(calls.map(args => args.date), ['2026-11-01', '2026-11-02', '2026-11-03'])
 })
 
 test('mm: пост без text даёт MALFORMED_RESPONSE', async () => {

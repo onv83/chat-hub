@@ -2450,7 +2450,7 @@ function settingsTabsFixture() {
   const settings = doc.createElement('div')
   settings.className = 'settings'
   sec.appendChild(settings)
-  const labels = ['Вид', 'Тема', 'Мессенджеры', 'Сборная вкладка', 'Масштаб', 'Память', 'Избранное', 'Выгрузка чатов', 'Диагностика']
+  const labels = ['Вид', 'Тема', 'Мессенджеры', 'Сборная вкладка', 'Масштаб', 'Память', 'Избранное', 'Выгрузка чатов', 'Диагностика', 'О программе']
   for (const label of labels) {
     const heading = doc.createElement('h3')
     heading.textContent = label
@@ -2540,11 +2540,11 @@ function mcpPanel(cfg = {}, hub = {}) {
 test('Настройки: вкладка MCP объявлена между «Избранным» и «Диагностикой» и остальные вкладки целы', () => {
   const fixture = settingsTabsFixture()
   assert.deepEqual(fixture.tabs.map(tab => tab.dataset.settingsTab),
-    ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'mcp', 'diagnostics'])
+    ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'mcp', 'diagnostics', 'about'])
   assert.deepEqual(fixture.tabs.map(tab => tab.textContent),
-    ['Вид', 'Тема', 'Мессенджеры', 'Оформление чатов', 'Масштаб', 'Память', 'Избранное', 'Выгрузка чатов', 'Диагностика'])
+    ['Вид', 'Тема', 'Мессенджеры', 'Оформление чатов', 'Масштаб', 'Память', 'Избранное', 'Выгрузка чатов', 'Диагностика', 'О программе'])
   const panes = fixture.sec.querySelectorAll('[data-settings-pane]')
-  assert.equal(panes.length, 9, 'каждая секция получила свою панель')
+  assert.equal(panes.length, 10, 'каждая секция получила свою панель')
   assert.equal(panes.find(pane => pane.dataset.settingsPane === 'mcp').querySelector('h3').textContent, 'Выгрузка чатов')
   assert.equal(panes.find(pane => pane.dataset.settingsPane === 'view').querySelector('h3').textContent, 'Вид')
   fixture.tabs.find(tab => tab.dataset.settingsTab === 'mcp').click()
@@ -4092,12 +4092,13 @@ function maxFakeView(page) {
 }
 
 const MAX_COLLECT_FUNCTIONS = [
+  '__chatHubMaxTimeout', '__chatHubMaxWithin', '__chatHubMaxDelay',
   '__chatHubMaxChatId', '__chatHubMaxStamp', '__chatHubMaxLinks', '__chatHubMaxSleep',
   '__chatHubMaxChatIdentity', '__chatHubMaxClickRow', '__chatHubMaxReadWindow',
   '__chatHubMaxWaitSwitch', '__chatHubCollectMaxHistory',
   // Префлайт пакета MAX-PREFLIGHT: сессия, выбор webview, гарантия загрузки,
   // однократный перезагруз при пустой ленте.
-  '__chatHubMaxSession', '__chatHubMaxJson', '__chatHubMaxViewUrl', '__chatHubMaxProbeView',
+  '__chatHubMaxSession', '__chatHubMaxJson', '__chatHubMaxEval', '__chatHubMaxViewUrl', '__chatHubMaxProbeView',
   '__chatHubMaxProbe', '__chatHubMaxChooseView', '__chatHubMaxEnsureLoaded',
   '__chatHubMaxHistoryRoots', '__chatHubMaxReloadHistory',
   // Лента MAX: метрики прокручиваемого контейнера и запись позиции
@@ -4105,18 +4106,19 @@ const MAX_COLLECT_FUNCTIONS = [
   '__chatHubMaxFeedMetrics', '__chatHubMaxScrollFeedTo'
 ]
 
-function maxCollector(view) {
+function maxCollector(view, extra = {}) {
   return sandbox(MAX_COLLECT_FUNCTIONS, {
     state: { svcViews: view === null ? {} : { max: view } },
     setTimeout,
     clearTimeout,
-    URL
+    URL,
+    window: extra.window || {}
   })
 }
 
 // Префлайт требует полного state: активный пин, pinViews и служебную вкладку.
-function maxCollectorState(state) {
-  return sandbox(MAX_COLLECT_FUNCTIONS, { state, setTimeout, clearTimeout, URL })
+function maxCollectorState(state, extra = {}) {
+  return sandbox(MAX_COLLECT_FUNCTIONS, { state, setTimeout, clearTimeout, URL, window: extra.window || {} })
 }
 
 // Локальная сегодняшняя дата теста: у сегодняшних сообщений MAX показывает
@@ -4424,6 +4426,140 @@ test('MAX-выгрузка из webview: заголовок не сменилс�
   assert.ok(Date.now() - started < 10000, 'переключение не должно ждать больше 10 секунд')
 })
 
+// MAX batch robustness: a guest eval may never settle. The bounded call must
+// produce one structured error for that pin and let the next pin run.
+async function maxHangingBatch(phaseMarker) {
+  const page = maxFakePage([
+    { title: 'Исходный', pathname: '/0', messages: [] },
+    { title: 'Завис', pathname: '/1', messages: [{ text: 'неполное окно', time: '10:00', date: '19 ноября 2026' }] },
+    { title: 'Следующий', pathname: '/2', messages: [{ text: 'продолжили', time: '11:00', date: '19 ноября 2026' }] }
+  ])
+  const view = maxFakeView(page)
+  const execute = view.executeJavaScript
+  let armed = false
+  view.executeJavaScript = async code => {
+    if (armed && page.current === 'Завис' && code.includes(phaseMarker)) return new Promise(() => {})
+    const result = await execute(code)
+    if (code.includes('__chatHubMaxClickRow') && page.current === 'Завис') armed = true
+    return result
+  }
+  const ctx = maxCollector(view)
+  return JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    chats: [
+      { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Завис' },
+      { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Следующий' }
+    ],
+    chatTimeoutMs: 1000,
+    windowStartMs: Date.parse('2026-01-01T00:00:00+07:00')
+  })))
+}
+
+test('MAX batch: a hung preflight guest probe yields per-pin timeouts and progress instead of holding the batch', async () => {
+  const page = maxFakePage([
+    { title: 'Исходный', pathname: '/0', messages: [] },
+    { title: 'Первый', pathname: '/1', messages: [{ text: 'первый', time: '10:00', date: '19 ноября 2026' }] },
+    { title: 'Второй', pathname: '/2', messages: [{ text: 'второй', time: '11:00', date: '19 ноября 2026' }] }
+  ])
+  const view = maxFakeView(page)
+  const progress = []
+  view.executeJavaScript = () => new Promise(() => {})
+  const ctx = maxCollector(view, { window: { hub: { mcpPrefetchProgress(payload) { progress.push(payload) } } } })
+  const result = await Promise.race([
+    ctx.__chatHubCollectMaxHistory(JSON.stringify({
+      chats: [
+        { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
+        { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
+      ],
+      chatTimeoutMs: 100
+    })),
+    new Promise(resolve => setTimeout(() => resolve(null), 500))
+  ])
+  assert.ok(result, 'hung preflight must not hold the renderer batch')
+  const report = JSON.parse(result)
+  assert.deepEqual(report.chats.map(chat => [chat.status, chat.code, chat.detail.phase]), [
+    ['error', 'MAX_CHAT_TIMEOUT', 'view_probe'],
+    ['error', 'MAX_CHAT_TIMEOUT', 'view_probe']
+  ])
+  assert.deepEqual(progress.map(item => [item.done, item.total, item.errors]), [[1, 2, 1], [2, 2, 2]])
+  assert.equal(progress.some(item => Object.prototype.hasOwnProperty.call(item, 'messages')), false)
+})
+
+test('MAX batch: hung switch eval times out with a phase and the next pin is processed', async () => {
+  const result = await maxHangingBatch('__chatHubMaxChatIdentity')
+  assert.equal(result.chats.length, 2)
+  assert.equal(result.chats[0].status, 'error')
+  assert.equal(result.chats[0].code, 'MAX_CHAT_TIMEOUT')
+  assert.equal(result.chats[0].detail.phase, 'switch')
+  assert.equal(result.chats[0].coverage, 'window')
+  assert.equal(result.chats[1].status, 'ok')
+  assert.equal(result.chats[1].messages[0].text, 'продолжили')
+})
+
+test('MAX batch: hung history read eval times out with a phase and the next pin is processed', async () => {
+  const result = await maxHangingBatch('__chatHubMaxReadWindow')
+  assert.equal(result.chats.length, 2)
+  assert.equal(result.chats[0].code, 'MAX_CHAT_TIMEOUT')
+  assert.equal(result.chats[0].detail.phase, 'feed_read')
+  assert.equal(result.chats[0].coverage, 'window')
+  assert.equal(result.chats[1].status, 'ok')
+})
+
+test('MAX batch: progress IPC is fire-and-forget and publishes 1/2 then 2/2 without message text', async () => {
+  const page = maxFakePage([
+    { title: 'Первый', pathname: '/1', messages: [{ text: 'секрет один', time: '10:00', date: '19 ноября 2026' }] },
+    { title: 'Второй', pathname: '/2', messages: [{ text: 'секрет два', time: '11:00', date: '19 ноября 2026' }] }
+  ])
+  const progress = []
+  const ctx = maxCollector(maxFakeView(page), {
+    window: { hub: { mcpPrefetchProgress(payload) { progress.push(payload); return new Promise(() => {}) } } }
+  })
+  const collecting = ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    chats: [
+      { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
+      { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
+    ],
+    chatTimeoutMs: 1500
+  }))
+  const result = await Promise.race([
+    collecting,
+    new Promise(resolve => setTimeout(() => resolve(null), 2000))
+  ])
+  assert.ok(result, 'зависший progress IPC не должен удерживать batch')
+  assert.deepEqual(progress.map(item => [item.done, item.total, item.ok, item.skipped, item.errors]), [
+    [1, 2, 1, 0, 0], [2, 2, 2, 0, 0]
+  ])
+  assert.equal(progress.some(item => Object.prototype.hasOwnProperty.call(item, 'messages')), false)
+  assert.equal(progress.some(item => String(item.current).includes('секрет')), false)
+})
+
+test('MAX batch: a timeout never upgrades incomplete depth to full coverage', async () => {
+  const page = maxFakePage([
+    { title: 'Первый', pathname: '/1', messages: [{ text: 'только окно', time: '10:00', date: '19 ноября 2026' }] },
+    { title: 'Завис', pathname: '/2', messages: [{ text: 'завис', time: '11:00', date: '19 ноября 2026' }] }
+  ])
+  const view = maxFakeView(page)
+  const execute = view.executeJavaScript
+  let armed = false
+  view.executeJavaScript = async code => {
+    if (armed && page.current === 'Завис' && code.includes('__chatHubMaxReadWindow')) return new Promise(() => {})
+    const result = await execute(code)
+    if (code.includes('__chatHubMaxClickRow') && page.current === 'Завис') armed = true
+    return result
+  }
+  const ctx = maxCollector(view)
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    chats: [
+      { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
+      { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Завис' }
+    ],
+    chatTimeoutMs: 1000,
+    windowStartMs: Date.parse('2020-01-01T00:00:00+07:00')
+  })))
+  assert.equal(result.chats[0].coverage, 'window', 'без виртуализированной ленты coverage остаётся window')
+  assert.equal(result.chats[1].code, 'MAX_CHAT_TIMEOUT')
+  assert.equal(result.chats[1].coverage, 'window')
+})
+
 test('MAX-выгрузка из webview: две строки с одинаковым названием — MULTIPLE_CHATS без клика', async () => {
   const page = maxFakePage([
     { title: 'Дубль', pathname: '/1', messages: [] },
@@ -4526,13 +4662,25 @@ test('MAX-сбор вывешен на window: main вызывает его че
   assert.deepEqual(result.chats[0].messages.map(message => message.text), ['привет'])
 })
 
+test('MCP progress line: встроенный prefetch показывает счётчик без текста переписки', () => {
+  const ctx = sandbox(['mcpServiceName', 'mcpProgressLine'])
+  assert.equal(ctx.mcpProgressLine({
+    event: 'prefetch_progress', service: 'tg', done: 12, total: 43,
+    ok: 8, skipped: 1, errors: 3, current: 'Проектный чат'
+  }), 'Telegram: 12/43 · ок 8 · пропущено 1 · ошибок 3 · сейчас: Проектный чат')
+  assert.equal(ctx.mcpProgressLine({
+    event: 'prefetch_progress', service: 'tg', done: 1, total: 1,
+    ok: 1, skipped: 0, errors: 0, current: 'Сообщение с секретом'
+  }).includes('Сообщение с секретом'), true,
+  'имя чата разрешено как служебный текущий идентификатор; текст сообщения не передаётся событием')
+})
+
 test('MCP: схлопнутая серия stderr показывает счётчик (×N)', () => {
   const ctx = sandbox(['mcpServiceName', 'mcpProgressLine'])
   assert.equal(
     ctx.mcpProgressLine({ event: 'connector_stderr', service: 'mm', line: 'шум', repeat: 40 }),
     'Mattermost: диагностическое сообщение коннектора (×40)'
   )
-  // одиночное событие остаётся без счётчика
   assert.equal(
     ctx.mcpProgressLine({ event: 'connector_stderr', service: 'mm', line: 'шум' }),
     'Mattermost: диагностическое сообщение коннектора'
@@ -5305,7 +5453,7 @@ test('MAX лента: после переключения корня нет — 
   assert.equal(page.current, 'Исходный', 'исходный чат восстановлен после перезагрузки ленты')
 })
 
-test('MAX лента: повтор не помог — HISTORY_ROOT_MISSING и ровно один loadURL', async () => {
+test('MAX лента: повтор не помог — MAX_CHAT_TIMEOUT и ровно один loadURL', async () => {
   const page = maxPreflightPage({
     rootMissing: true,
     chats: [
@@ -5320,7 +5468,8 @@ test('MAX лента: повтор не помог — HISTORY_ROOT_MISSING и �
     historyWaitMs: 300
   })))
   assert.equal(result.chats[0].status, 'error')
-  assert.equal(result.chats[0].code, 'HISTORY_ROOT_MISSING')
+  assert.equal(result.chats[0].code, 'MAX_CHAT_TIMEOUT')
+  assert.equal(result.chats[0].detail.phase, 'history_wait')
   assert.deepEqual(result.chats[0].messages, [])
   assert.equal(page.loads.length, 1, 'одна попытка перезагрузки, не цикл')
   assert.ok(Date.now() - started < 5000, 'повтор ограничен бюджетом ожидания')
@@ -5803,8 +5952,8 @@ test('MAX прокрутка: строка отчёта «собрано N со�
 test('MAX прокрутка: в сборщике цикл вниз с потолком 60 и без wheel/scrollBy', () => {
   const body = extractFunction('__chatHubCollectMaxHistory')
   assert.match(body, /__chatHubMaxScrollFeedTo/)
-  assert.match(body, /__chatHubMaxSleep\(400\)/)
-  assert.match(body, /__chatHubMaxSleep\(500\)/)
+  assert.match(body, /__chatHubMaxDelay\(400, deadline, 'scroll'\)/)
+  assert.match(body, /__chatHubMaxDelay\(500, deadline, 'scroll'\)/)
   assert.match(body, /height \* 0\.9/)
   assert.match(body, /step < 60/)
   assert.match(body, /top \+ height >= total - 2/)
@@ -6611,11 +6760,18 @@ function tgCollectorView(kind, spec) {
       const step = text.includes('__chatHubTgProbeView') ? 'probe'
         : text.includes('__chatHubTgClickRow') ? 'click'
         : text.includes('__chatHubTgVerifyOpen') ? 'verify'
+        : text.includes('__chatHubTgScrollFeedTo') ? 'scroll'
+        : text.includes('__chatHubTgFeedMetrics') ? 'metrics'
         : text.includes('__chatHubTgReadWindow') ? 'read'
         : text.includes('__chatHubTgIdentity') ? 'identity'
         : 'unknown'
       view.calls.push(step)
-      const value = spec[step]
+      const specKey = {
+        metrics: '__chatHubTgFeedMetrics',
+        scroll: '__chatHubTgScrollFeedTo'
+      }[step] || step
+      const value = spec[step] === undefined ? spec[specKey] : spec[step]
+      if (Array.isArray(spec.hang) && spec.hang.includes(step)) return new Promise(() => {})
       if (value === undefined) return Promise.resolve(null)
       if (Array.isArray(value)) {
         const next = value.length > 1 ? value.shift() : value[0]
@@ -6629,12 +6785,20 @@ function tgCollectorView(kind, spec) {
 
 function tgCollector(spec) {
   const empty = { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 } }
-  const pin = tgCollectorView('pin', spec.pin || empty)
+  const pinDefs = Array.isArray(spec.pins) && spec.pins.length
+    ? spec.pins
+    : [{ id: 'pin1', serviceId: 'tg', title: 'История', view: spec.pin }]
+  const pinViews = {}
+  for (const def of pinDefs) {
+    const viewSpec = def.view || (def.id === 'pin1' ? spec.pin : empty)
+    pinViews[def.id] = tgCollectorView('pin', viewSpec || empty)
+  }
   const service = tgCollectorView('service', spec.service || empty)
+  const progress = []
   const state = {
-    cfg: { pinned: [{ id: 'pin1', serviceId: 'tg' }] },
-    activePinId: 'pin1',
-    pinViews: { pin1: pin },
+    cfg: { pinned: pinDefs.map(def => ({ id: def.id, serviceId: def.serviceId || 'tg', title: def.title || def.id })) },
+    activePinId: spec.activePinId || pinDefs[0].id,
+    pinViews,
     svcViews: { tg: service }
   }
   const ctx = sandbox([
@@ -6643,12 +6807,13 @@ function tgCollector(spec) {
     '__chatHubTgEpochStamp', '__chatHubTgStamp', '__chatHubTgFeedMetrics', '__chatHubTgScrollFeedTo', '__chatHubMaxLinks'
   ], {
     state, setTimeout, clearTimeout,
+    window: { hub: { mcpPrefetchProgress: spec.progress || (async event => { progress.push(event); return true }) } },
     document: { querySelector: () => ({ dataset: { tab: 'settings' } }) },
     activateTab: id => { state.tabs.push(id) },
     ensurePinView: pin => state.pinViews[pin.id]
   })
   state.tabs = []
-  return { ctx, pin, service, tabs: state.tabs }
+  return { ctx, pin: pinViews.pin1, service, tabs: state.tabs, progress }
 }
 
 test('TG-выгрузка: пустой скелет — один код TG_VIEW_NOT_READY без обхода чатов', async () => {
@@ -6760,4 +6925,199 @@ test('TG-выгрузка: пина нет в избранном — TG_PIN_MISS
   })))
   assert.equal(result.chats[0].code, 'TG_PIN_MISSING')
   assert.equal(result.chats[0].status, 'error')
+})
+
+
+test('MAX открытие: локальное имя длиннее удалённого — префикс считается открытием', async () => {
+  const ctx = sandbox(['__chatHubMaxTimeout', '__chatHubMaxWithin', '__chatHubMaxDelay', '__chatHubMaxJson', '__chatHubMaxWaitSwitch', '__chatHubMaxChatIdentity', '__chatHubMaxSleep'], { setTimeout })
+  const wv = { executeJavaScript: async () => JSON.stringify({ title: 'Саша', pathname: '/1' }) }
+  const result = await ctx.__chatHubMaxWaitSwitch(wv, 'Саша Тестовый')
+  assert.equal(result.ok, true)
+  assert.equal(result.title, 'Саша')
+  const other = await ctx.__chatHubMaxWaitSwitch(wv, 'Другой чат')
+  assert.equal(other.code, 'SWITCH_TIMEOUT')
+})
+
+test('TG prefetch progress: событие после каждого чата содержит только счётчики и имя текущего чата', async () => {
+  const read = {
+    ok: true, serviceCount: 1, dateSamples: ['12 ноября 2026'],
+    messages: [{ mid: 'm1', text: 'не передавать', out: false, author: 'Иван', time: '18:28', date: '12 ноября 2026', ts: 1794482800 }]
+  }
+  const { ctx, progress } = tgCollector({
+    service: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 }, identity: { hash: '', title: '' } },
+    pins: [
+      { id: 'pin1', title: 'Рабочий чат', view: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, read } },
+      { id: 'pin2', title: 'Пустой чат', view: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, read: { ok: false, code: 'NO_MESSAGES' } } }
+    ]
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [
+      { pinId: 'pin1', url: 'https://web.telegram.org/k/#-1001', title: 'Рабочий чат' },
+      { pinId: 'pin2', url: 'https://web.telegram.org/k/#-1002', title: 'Пустой чат' }
+    ], timeoutMs: 500
+  })))
+  assert.deepEqual(tgPlain(progress), [
+    { service: 'tg', pinId: 'pin1', done: 1, total: 2, ok: 1, skipped: 0, errors: 0, current: 'Рабочий чат' },
+    { service: 'tg', pinId: 'pin2', done: 2, total: 2, ok: 1, skipped: 1, errors: 0, current: 'Пустой чат' }
+  ])
+  assert.equal(JSON.stringify(progress).includes('не передавать'), false)
+  assert.deepEqual(result.chats.map(chat => chat.status), ['ok', 'skipped'])
+})
+
+
+test('TG prefetch: зависший guest получает per-chat timeout, следующий pin обрабатывается', async () => {
+  const read = {
+    ok: true, serviceCount: 1, dateSamples: ['12 ноября 2026'],
+    messages: [{ mid: 'm2', text: 'без логов', out: false, author: 'Иван', time: '18:28', date: '12 ноября 2026', ts: 1794482800 }]
+  }
+  const { ctx, progress } = tgCollector({
+    service: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 }, identity: { hash: '', title: '' } },
+    pins: [
+      { id: 'pin1', title: 'Зависший пин', view: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, hang: ['read'] } },
+      { id: 'pin2', title: 'Следующий пин', view: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, read } }
+    ]
+  })
+  const resultPromise = ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [
+      { pinId: 'pin1', url: 'https://web.telegram.org/k/#-1001', title: 'Зависший пин' },
+      { pinId: 'pin2', url: 'https://web.telegram.org/k/#-1002', title: 'Следующий пин' }
+    ],
+    timeoutMs: 500,
+    chatTimeoutMs: 2000
+  })).then(raw => JSON.parse(raw))
+  const outcome = await Promise.race([
+    resultPromise.then(result => ({ finished: true, result })),
+    new Promise(resolve => setTimeout(() => resolve({ finished: false }), 2500))
+  ])
+  assert.equal(outcome.finished, true, 'один зависший guest не должен блокировать следующий pin')
+  assert.deepEqual(outcome.result.chats.map(chat => [chat.status, chat.code]), [
+    ['error', 'TG_CHAT_TIMEOUT'],
+    ['ok', null]
+  ])
+  assert.deepEqual(tgPlain(progress), [
+    { service: 'tg', pinId: 'pin1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший пин' },
+    { service: 'tg', pinId: 'pin2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: 'Следующий пин' }
+  ])
+})
+
+
+test('TG prefetch: зависший IPC progress не блокирует переход к следующему pin', async () => {
+  const read = {
+    ok: true, serviceCount: 1, dateSamples: ['12 ноября 2026'],
+    messages: [{ mid: 'm1', text: 'без переписки в progress', out: false, author: 'Иван', time: '18:28', date: '12 ноября 2026', ts: 1794482800 }]
+  }
+  const { ctx } = tgCollector({
+    progress: () => new Promise(() => {}),
+    service: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 }, identity: { hash: '', title: '' } },
+    pins: [
+      { id: 'pin1', title: 'Первый пин', view: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, read } },
+      { id: 'pin2', title: 'Второй пин', view: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 }, read } }
+    ]
+  })
+  const resultPromise = ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [
+      { pinId: 'pin1', url: 'https://web.telegram.org/k/#-1001', title: 'Первый пин' },
+      { pinId: 'pin2', url: 'https://web.telegram.org/k/#-1002', title: 'Второй пин' }
+    ],
+    chatTimeoutMs: 2000
+  })).then(raw => JSON.parse(raw))
+  const outcome = await Promise.race([
+    resultPromise.then(result => ({ finished: true, result })),
+    new Promise(resolve => setTimeout(() => resolve({ finished: false }), 500))
+  ])
+  assert.equal(outcome.finished, true, 'IPC progress не должен быть частью критического пути чата')
+  assert.deepEqual(outcome.result.chats.map(chat => chat.status), ['ok', 'ok'])
+})
+
+
+test('TG-выгрузка: прокрутка вверх склеивает окна и не дублирует сообщения', async () => {
+  const read1 = { ok: true, serviceCount: 1, dateSamples: ['2 декабря'], messages: [
+    { mid: 'm1', text: 'свежее', out: false, author: 'Иван', time: '12:00', date: '2 декабря', ts: 1796187600 },
+    { mid: 'm2', text: 'среднее', out: false, author: 'Пётр', time: '11:00', date: '1 декабря', ts: 1796097600 }
+  ] }
+  const read2 = { ok: true, serviceCount: 1, dateSamples: ['1 декабря'], messages: [
+    { mid: 'm2', text: 'среднее', out: false, author: 'Пётр', time: '11:00', date: '1 декабря', ts: 1796097600 },
+    { mid: 'm3', text: 'старое', out: false, author: 'Иван', time: '10:00', date: '30 ноября', ts: 1796007600 }
+  ] }
+  const metrics1 = { ok: true, scrollTop: 1000, scrollHeight: 2000, clientHeight: 500, reserve: 1000, wrapperCount: 2 }
+  const metrics2 = { ok: true, scrollTop: 0, scrollHeight: 2000, clientHeight: 500, reserve: 0, wrapperCount: 2 }
+  const { ctx, pin } = tgCollector({
+    service: {
+      probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 },
+      identity: { hash: '', title: '' }
+    },
+    pin: {
+      probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 },
+      read: [read1, read2],
+      __chatHubTgFeedMetrics: [metrics1, metrics2],
+      __chatHubTgScrollFeedTo: [metrics2, metrics2]
+    }
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [{ pinId: 'pin1', url: 'https://web.telegram.org/k/#-1001', title: 'История' }],
+    timeoutMs: 500,
+    windowStartMs: 1795000000000
+  })))
+  const chat = result.chats[0]
+  assert.deepEqual(pin.calls, ['probe', 'read', 'metrics', 'scroll', 'read', 'metrics'],
+    'порядок сбора: probe → read → metrics → scroll → read → metrics')
+  assert.equal(chat.status, 'ok')
+  assert.equal(chat.coverage, 'full')
+  assert.equal(chat.messages.length, 3, 'дедуп по mid: m2 встречается дважды в окнах')
+  assert.deepEqual(chat.messages.map(m => m.messageId), ['m1', 'm2', 'm3'])
+  assert.equal(chat.messages[2].timestamp, '2026-11-30T10:00:00+07:00')
+})
+
+
+test('TG prefetch hostBatch: renderer does not publish a duplicate 1/1 and keeps depth coverage', async () => {
+  const read = {
+    ok: true, serviceCount: 1, dateSamples: ['12 ноября 2026'],
+    messages: [{ mid: 'm-host', text: 'не передавать в progress', out: false, author: 'Иван', time: '18:28', date: '12 ноября 2026', ts: 1794482800 }]
+  }
+  const { ctx, progress } = tgCollector({
+    service: { probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 20, bubbles: 0 }, identity: { hash: '', title: '' } },
+    pin: {
+      probe: { href: 'https://web.telegram.org/k/', readyState: 'complete', rows: 0, bubbles: 0 },
+      read,
+      metrics: { ok: true, scrollTop: 0, scrollHeight: 1000, clientHeight: 500, reserve: 0 }
+    }
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify({
+    chats: [{ pinId: 'pin1', url: 'https://web.telegram.org/k/#-1001', title: 'Один Telegram' }],
+    hostBatch: true,
+    chatTimeoutMs: 2000,
+    windowStartMs: Date.parse('2026-11-01T00:00:00+07:00')
+  })))
+  assert.equal(progress.length, 0, 'host main owns aggregate progress; renderer must not emit 1/1')
+  assert.equal(result.chats[0].status, 'ok')
+  assert.equal(result.chats[0].coverage, 'full', 'renderer keeps its existing depth/coverage decision')
+  assert.equal(result.chats[0].messages[0].text, 'не передавать в progress')
+})
+
+
+test('MAX prefetch progress: ошибка чата тоже завершает счётчик, пустой список ничего не публикует', async t => {
+  const page = maxFakePage([
+    { title: 'Рабочий чат', pathname: '/111', messages: [{ author: 'Иван', text: 'секрет', time: '10:00', date: '19 ноября 2026' }] }
+  ])
+  const progress = []
+  const ctx = maxCollector(maxFakeView(page), {
+    window: { hub: { mcpPrefetchProgress: async event => { progress.push(event); return true } } }
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    chats: [
+      { pinId: 'pin1', url: 'https://web.max.ru/111', title: 'Рабочий чат' },
+      { pinId: 'pin2', url: 'https://web.max.ru/222', title: '' }
+    ], timeoutMs: 500
+  })))
+  assert.deepEqual(tgPlain(progress), [
+    { service: 'max', pinId: 'pin1', done: 1, total: 2, ok: 1, skipped: 0, errors: 0, current: 'Рабочий чат' },
+    { service: 'max', pinId: 'pin2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: '' }
+  ])
+  assert.equal(JSON.stringify(progress).includes('секрет'), false)
+  const empty = maxCollector(maxFakeView(page), {
+    window: { hub: { mcpPrefetchProgress: async event => { progress.push(event); return true } } }
+  })
+  const emptyResult = JSON.parse(await empty.__chatHubCollectMaxHistory(JSON.stringify({ chats: [], timeoutMs: 500 })))
+  assert.deepEqual(emptyResult.chats, [])
+  assert.equal(progress.length, 2)
 })

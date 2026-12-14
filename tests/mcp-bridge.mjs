@@ -19,6 +19,110 @@ const DAY_MS = 24 * 60 * 60 * 1000
 // падает, хотя код не менялся. То же значение зафиксировано в manifest().
 const FIXTURE_NOW = new Date('2026-11-23T12:00:00+07:00')
 
+test('bridge: Mattermost history_range all CallToolResult envelopes work end-to-end', async t => {
+  const { loadRegistry } = bridge('registry')
+  const { runExport } = bridge('main')
+  const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
+  const dir = tempDir(t, 'mcp-bridge-range-envelopes-')
+  const connectorScript = path.join(dir, 'range-envelope-connector.mjs')
+  fs.writeFileSync(connectorScript, [
+    "import fs from 'node:fs'",
+    "import readline from 'node:readline'",
+    "const mode = process.env.RANGE_MODE || 'structured'",
+    "const log = process.env.RANGE_CALL_LOG || ''",
+    "const send = payload => process.stdout.write(JSON.stringify(payload) + String.fromCharCode(10))",
+    "const range = { posts: [{ post_id: 'range-1', author: 'tester', time: '2026-11-23T20:00:00Z', text: 'range' }], count: 1, coverage: 'full', reason: null, threads: [] }",
+    "const lines = readline.createInterface({ input: process.stdin })",
+    "lines.on('line', line => {",
+    "  let message; try { message = JSON.parse(line) } catch { return }",
+    "  const { id, method, params } = message",
+    "  if (method === 'initialize') { send({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'range-envelope', version: '1' } } }); return }",
+    "  if (method === 'notifications/initialized') return",
+    "  if (method === 'tools/list') { send({ jsonrpc: '2.0', id, result: { tools: [{ name: 'mmchat_whoami', inputSchema: { type: 'object' } }, { name: 'mmchat_history_range', inputSchema: { type: 'object' } }] } }); return }",
+    "  if (method === 'tools/call') {",
+    "    if (log) fs.appendFileSync(log, JSON.stringify({ tool: params.name, args: params.arguments || {} }) + String.fromCharCode(10))",
+    "    if (params.name === 'mmchat_whoami') { send({ jsonrpc: '2.0', id, result: { structuredContent: { timezone: 'UTC' }, content: [] } }); return }",
+    "    if (mode === 'error') { send({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'synthetic range failure' }] } }); return }",
+    "    if (mode === 'bad-text') { send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'not json' }] } }); return }",
+    "    if (mode === 'text') { send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(range) }] } }); return }",
+    "    send({ jsonrpc: '2.0', id, result: { structuredContent: range, content: [{ type: 'text', text: JSON.stringify(range) }] } }); return",
+    "  }",
+    "})",
+    ''
+  ].join(String.fromCharCode(10)))
+
+  for (const mode of ['structured', 'text', 'error', 'bad-text']) {
+    const callLog = path.join(dir, mode + '-calls.ndjson')
+    const out = tempDir(t, 'mcp-bridge-range-out-')
+    const file = registryFile(dir, connector({
+      command: process.execPath,
+      args: [connectorScript],
+      env: { RANGE_MODE: mode, RANGE_CALL_LOG: callLog },
+      tools: ['mmchat_whoami', 'mmchat_history_range']
+    }))
+    const registry = loadRegistry(file, allowedRoots())
+    const report = await runExport(manifest(out, [chat()], { depthDays: 7 }), {
+      registry,
+      adapters,
+      now: new Date('2026-11-23T23:30:00Z')
+    })
+    const calls = fs.readFileSync(callLog, 'utf8').trim().split(String.fromCharCode(10)).map(line => JSON.parse(line))
+    assert.deepEqual(calls.map(call => call.tool), ['mmchat_whoami', 'mmchat_history_range'], mode)
+
+    if (mode === 'structured' || mode === 'text') {
+      assert.equal(report.ok, true, mode)
+      assert.equal(report.chats[0].status, 'ok', mode)
+      assert.equal(report.chats[0].count, 1, mode)
+      assert.equal(report.files.length, 1, mode)
+      assert.match(fs.readFileSync(report.files[0].path, 'utf8'), /range/)
+    } else {
+      const expectedCode = mode === 'error' ? 'TOOL_ERROR' : 'TOOL_RESULT_INVALID'
+      assert.equal(report.ok, false, mode)
+      assert.equal(report.chats[0].status, 'error', mode)
+      assert.equal(report.chats[0].code, expectedCode, mode)
+      assert.equal(report.files.length, 0, mode)
+    }
+  }
+})
+
+
+test('alternative A: real Python FastMCP search via direct JS stdio client', async t => {
+  const { createClient, unwrapToolResult } = bridge('mcp-client')
+  const dir = tempDir(t, 'mm-search-')
+  const connectorRoot = 'C:/Users/Lenovo/mcp/astra-mattermost-dc-mcp'
+  const python = path.join(connectorRoot, '.venv', 'Scripts', 'python.exe')
+  const script = path.join(root, 'tests', 'fixtures', 'mm-search-synthetic-server.py')
+  for (const mode of ['structured', 'text-only', 'error-envelope', 'malformed-text', 'deep-error', 'deep-malformed']) {
+    const trace = path.join(dir, mode + '.jsonl')
+    const errors = []
+    const client = createClient({ command: python, args: [script, connectorRoot, mode, trace], env: { PYTHONDONTWRITEBYTECODE: '1' }, timeoutMs: 20000, onStderr: line => errors.push(line) })
+    try {
+      assert.ok((await client.tools()).includes('mmchat_search'))
+      const args = { query: 'needle', channel: 'synthetic-channel', limit: 200 }
+      const envelope = await client.request('tools/call', { name: 'mmchat_search', arguments: args })
+      if (mode === 'structured') assert.equal(typeof envelope.structuredContent, 'object')
+      if (mode === 'text-only') assert.ok(!envelope.structuredContent && Array.isArray(envelope.content))
+      if (mode === 'error-envelope' || mode === 'malformed-text') {
+        assert.throws(() => unwrapToolResult(envelope), error => error.code === (mode === 'error-envelope' ? 'TOOL_ERROR' : 'TOOL_RESULT_INVALID') && !error.message.includes('SYNTHETIC_RAW_MARKER'))
+      } else {
+        const result = unwrapToolResult(envelope)
+        assert.equal(result.query, 'needle')
+        assert.equal(result.channel, 'synthetic-channel')
+        assert.equal(result.count, 1)
+        assert.equal(result.posts[0].post_id, 'post-0')
+        assert.equal(result.coverage, mode.startsWith('deep-') ? 'truncated' : 'full')
+        if (mode.startsWith('deep-')) assert.match(result.reason, /^page 1: /)
+        assert.ok(!JSON.stringify(result).includes('SYNTHETIC_UPSTREAM_MARKER'))
+      }
+      const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      assert.deepEqual(events[0], { tool: 'mmchat_search', arguments: args })
+      assert.deepEqual(events[1], { channel: 'synthetic-channel', person: null, team: null })
+      assert.deepEqual(events.filter(x => 'page' in x).map(x => x.page), [0, 1])
+      assert.ok(!errors.join('\n').includes('SYNTHETIC_UPSTREAM_MARKER'))
+    } finally { await client.close() }
+  }
+})
+
 function bridge(name) {
   return require(path.join(root, 'mcp-export', 'bridge', name + '.js'))
 }
@@ -115,6 +219,62 @@ async function waitForDeath(pid) {
   }
   return !isAlive(pid)
 }
+
+test('bridge: Mattermost range context obtains authenticated timezone before adapter', async t => {
+  const { loadRegistry } = bridge('registry')
+  const { runExport } = bridge('main')
+  const mmAdapter = require(path.join(root, 'mcp-export', 'adapters', 'mm.js'))
+  const dir = tempDir(t)
+  const callLog = path.join(dir, 'timezone-calls.ndjson')
+  const connectorScript = path.join(dir, 'timezone-connector.mjs')
+  fs.writeFileSync(connectorScript, [
+    "import fs from 'node:fs'",
+    "import readline from 'node:readline'",
+    "const log = process.env.FAKE_CALL_LOG || ''",
+    "const send = payload => process.stdout.write(JSON.stringify(payload) + String.fromCharCode(10))",
+    "const result = payload => ({ structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] })",
+    "const lines = readline.createInterface({ input: process.stdin })",
+    "lines.on('line', line => {",
+    "  let message; try { message = JSON.parse(line) } catch { return }",
+    "  const { id, method, params } = message",
+    "  if (method === 'initialize') { send({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'timezone', version: '1' } } }); return }",
+    "  if (method === 'notifications/initialized') return",
+    "  if (method === 'tools/list') { send({ jsonrpc: '2.0', id, result: { tools: [{ name: 'mmchat_whoami', inputSchema: { type: 'object' } }, { name: 'mmchat_history_range', inputSchema: { type: 'object' } }] } }); return }",
+    "  if (method === 'tools/call') {",
+    "    if (log) fs.appendFileSync(log, JSON.stringify({ tool: params.name, args: params.arguments || {} }) + String.fromCharCode(10))",
+    "    const payload = params.name === 'mmchat_whoami' ? { user_id: 'u1', username: 'tester', display: 'Tester', timezone: 'UTC' } : { posts: [{ post_id: 'range-1', author: 'tester', time: '2026-11-23T20:00:00Z', text: 'range' }], count: 1, coverage: 'full', reason: null, threads: [] }",
+    "    send({ jsonrpc: '2.0', id, result: result(payload) }); return",
+    "  }",
+    "})",
+    ''
+  ].join('\n'))
+  const file = registryFile(dir, connector({
+    command: process.execPath,
+    args: [connectorScript],
+    env: { FAKE_CALL_LOG: callLog },
+    tools: ['mmchat_whoami', 'mmchat_history_range']
+  }))
+  const registry = loadRegistry(file, allowedRoots())
+  const now = new Date('2026-11-23T23:30:00Z')
+  const report = await runExport(manifest(dir, [chat()], { depthDays: 7 }), {
+    registry,
+    adapters: { mm: mmAdapter },
+    now
+  })
+
+  const calls = fs.readFileSync(callLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(calls.map(call => call.tool), ['mmchat_whoami', 'mmchat_history_range'])
+  assert.deepEqual(calls[1].args, {
+    channel: 'general',
+    team: 'team',
+    after: '2026-11-16',
+    before: '2026-11-24',
+    include_thread_context: true
+  })
+  assert.equal(report.chats[0].status, 'ok')
+  assert.equal(report.chats[0].count, 1)
+})
+
 
 test('реестр: отсутствие файла даёт REGISTRY_MISSING', t => {
   const { loadRegistry } = bridge('registry')
@@ -508,7 +668,7 @@ test('R2/D1: сообщение без времени сохраняется и 
   const content = fs.readFileSync(report.files[0].path, 'utf8')
   assert.equal(content.includes('без времени'), true)
   // Диапазон строится только по датированному сообщению.
-  assert.equal(content.includes('Диапазон: 2026-11-22 10:00 — 2026-11-22 10:00'), true)
+  assert.equal(content.includes('Диапазон: 2026-11-22 10:00 +07:00 — 2026-11-22 10:00 +07:00'), true)
   assert.equal(content.includes('1970'), false)
 })
 
@@ -534,7 +694,7 @@ test('R2/D1: граница окна включается, from не выход�
   const { formatTimestamp } = core('markdown')
   const rangeLine = content.split('\n').find(line => line.startsWith('Диапазон: '))
   assert.equal(rangeLine, `Диапазон: ${formatTimestamp(boundary)} — ${formatTimestamp(now.getTime())}`)
-  assert.equal(rangeLine.includes('2026-11-20 12:00'), true)
+  assert.equal(rangeLine.includes('2026-11-20 05:00 UTC (исходная зона неизвестна)'), true)
 })
 
 test('R2/D1: чат без датированных сообщений даёт Диапазон: —', async t => {
@@ -755,7 +915,7 @@ test('YANDEX-ADAPTER: причина усечения доезжает до от
   assert.equal(report.truncated, true)
   const content = fs.readFileSync(report.files[0].path, 'utf8')
   assert.equal(content.includes('прочитанное до сбоя'), true, 'уже прочитанное осталось в файле')
-  assert.ok(content.startsWith('---\nproject: "14544"\nexported_at: "2026-11-23T12:00:00+07:00"\ndepth_days: 3\npartial: true\nincomplete: [ydx]\nsources:\n'))
+  assert.ok(content.startsWith('---\nproject: "14544"\nexported_at: "2026-11-23T12:00:00+07:00"\nexported_at_timezone: "Asia/Novosibirsk"\ndepth_days: 3\npartial: true\nincomplete: [ydx]\nsources:\n'))
 })
 
 // --- M7: режим --probe (проверка соединения без выгрузки) ---
@@ -917,12 +1077,12 @@ test('P0: unwrapToolResult: пустой ответ, isError и не-JSON тек
   for (const empty of [null, undefined]) {
     assert.throws(() => unwrapToolResult(empty), error => error.code === 'TOOL_RESULT_EMPTY')
   }
-  // isError: текст ошибки из content, обрезан до 500 символов.
+  // isError: raw connector text must not be exposed.
   const long = 'ошибка коннектора '.repeat(80)
   assert.throws(
     () => unwrapToolResult({ isError: true, content: [{ type: 'text', text: long }] }),
     error => error.code === 'TOOL_ERROR'
-      && error.message.includes(long.slice(0, 40))
+      && !error.message.includes(long.slice(0, 40))
       && error.message.length <= 520
   )
   // Не-JSON текст и пустой content — невалидный результат.
@@ -981,7 +1141,7 @@ test('P0: runExport с настоящими адаптерами пишет MD �
       {
         post_id: 'post-1',
         author: 'ivan',
-        time: '2026-11-23T09:15:00',
+        time: '2026-11-23T09:15:00+07:00',
         text: 'План на неделю: https://example.test/plan?id=7. Подробности позже.',
         root_id: '',
         is_reply: false,
@@ -1020,8 +1180,8 @@ test('P0: runExport с настоящими адаптерами пишет MD �
   assert.equal(report.files.length, 1)
   const content = fs.readFileSync(report.files[0].path, 'utf8')
   assert.equal(content.includes('План на неделю'), true)
-  assert.equal(content.includes('| 2026-11-23 09:15 |'), true)
-  assert.equal(content.includes('| 2026-11-22 18:30 |'), true)
+  assert.equal(content.includes('| 2026-11-23 09:15 +07:00 |'), true)
+  assert.equal(content.includes('| 2026-11-22 18:30 +07:00 |'), true)
 })
 
 test('P1: невалидное числовое время из конверта попадает в undated, не в 1970', async t => {
@@ -1061,7 +1221,7 @@ test('P1: невалидное числовое время из конверта
       {
         post_id: 'dated',
         author: 'petr',
-        time: '2026-11-23T09:15:00',
+        time: '2026-11-23T09:15:00+07:00',
         text: 'нормальное время',
         root_id: '',
         is_reply: false,
@@ -1266,6 +1426,83 @@ function prefetchedChat(overrides = {}) {
   })
 }
 
+test('Mattermost range adapter and bridge filter exact millisecond boundary', async t => {
+  const { runExport } = bridge('main')
+  const mm = require(path.join(root, 'mcp-export', 'adapters', 'mm.js'))
+  const dir = tempDir(t)
+  const now = new Date('2026-11-23T12:00:00.500Z')
+  const boundary = now.getTime() - DAY_MS
+  const client = { request: async (_method, params) => ({ structuredContent: params.name === 'mmchat_whoami'
+    ? { timezone: 'UTC' }
+    : { coverage: 'truncated', reason: 'page 1: UPSTREAM_ERROR', posts: [
+        { post_id: 'old', author: 'test', text: 'older', time: new Date(boundary - 1).toISOString() },
+        { post_id: 'new', author: 'test', text: 'newer', time: new Date(boundary + 1).toISOString() }
+      ] } }) }
+  const registry = { connectors: { mm: { tools: ['mmchat_whoami', 'mmchat_history_range'] } } }
+  const report = await runExport(manifest(dir, [chat()], { depthDays: 1 }), { registry, clients: { mm: client }, adapters: { mm }, now })
+  assert.equal(report.chats[0].count, 1)
+  assert.equal(report.chats[0].coverage, 'truncated')
+  assert.equal(report.chats[0].reason, 'page 1: UPSTREAM_ERROR')
+  const content = fs.readFileSync(report.files[0].path, 'utf8')
+  assert.match(content, /newer/)
+  assert.doesNotMatch(content, /older/)
+})
+
+test('bridge carries confirmed timezone into Markdown section', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t)
+  const report = await runExport(manifest(dir, [chat()]), {
+    adapters: { mm: async () => ({ timezone: 'Europe/Moscow', coverage: 'full', messages: [message({ timestamp: '2026-11-23T04:05:09Z' })] }) },
+    now: FIXTURE_NOW
+  })
+  assert.match(fs.readFileSync(report.files[0].path, 'utf8'), /2026-11-23 07:05 Europe\/Moscow/)
+})
+
+test('empty truncated result preserves reason and marks neighbouring project file partial', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t)
+  const report = await runExport(manifest(dir, [chat({ pinId: 'empty' }), chat({ pinId: 'success' })]), {
+    adapters: { mm: async current => current.pinId === 'empty'
+      ? { coverage: 'truncated', reason: 'page 1: failure', messages: [message({ timestamp: '2020-01-01T00:00:00Z' })] }
+      : { coverage: 'full', messages: [message()] } },
+    now: FIXTURE_NOW
+  })
+  assert.equal(report.chats[0].status, 'skipped')
+  assert.equal(report.chats[0].coverage, 'truncated')
+  assert.equal(report.chats[0].reason, 'page 1: failure')
+  assert.equal(report.files.length, 1)
+  assert.match(fs.readFileSync(report.files[0].path, 'utf8'), /partial: true\nincomplete: \[mm\]/)
+})
+
+test('delta empty partial alone writes diagnostic file', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t)
+  const report = await runExport(manifest(dir, [chat({ pinId: 'empty', title: 'Empty partial' })]), {
+    adapters: { mm: async () => ({ coverage: 'truncated', reason: 'page 1: failure', messages: [] }) },
+    now: FIXTURE_NOW
+  })
+  assert.equal(report.files.length, 1)
+  const text = fs.readFileSync(report.files[0].path, 'utf8')
+  for (const word of ['partial: true', 'Empty partial', 'coverage: truncated', 'page 1: failure']) assert.ok(text.includes(word), word)
+})
+
+test('bridge separates service and project into deterministic files', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t)
+  const first = prefetchedChat({ service: 'max', pinId: 'one', title: 'MAX only' })
+  const second = prefetchedChat({ service: 'tg', pinId: 'two', title: 'Telegram only',
+    prefetched: { status: 'ok', coverage: 'full', messages: [message({ service: 'tg', text: 'telegram content' })] } })
+  const report = await runExport(manifest(dir, [first, second]), { adapters: {}, now: FIXTURE_NOW })
+  assert.equal(report.files.length, 2)
+  assert.deepEqual(report.files.map(item => path.basename(item.path)), ['MAX_14544_23112026.md', 'Telegram_14544_23112026.md'])
+  const firstText = fs.readFileSync(report.files[0].path, 'utf8')
+  const secondText = fs.readFileSync(report.files[1].path, 'utf8')
+  assert.match(firstText, /MAX only/)
+  assert.doesNotMatch(firstText, /Telegram only/)
+  assert.match(secondText, /Telegram only/)
+  assert.doesNotMatch(secondText, /MAX only/)
+})
+
 test('prefetched: чат из окна ChatHub не зовёт адаптер и не поднимает клиент', async t => {
   const { runExport } = bridge('main')
   const dir = tempDir(t)
@@ -1442,8 +1679,8 @@ test('prefetched: dayOnly проходит мост без потерь и пе�
   const content = fs.readFileSync(report.files[0].path, 'utf8')
   // dayOnly доезжает до markdown: у дня только дата, у обычного — дата и время.
   assert.ok(content.includes('| 2026-11-19 | Иван | день из меты |'))
-  assert.ok(content.includes('| 2026-11-21 10:15 | Иван | время из меты |'))
-  assert.ok(content.includes('Диапазон: 2026-11-19 00:00 — 2026-11-21 10:15'))
+  assert.ok(content.includes('| 2026-11-21 10:15 +07:00 | Иван | время из меты |'))
+  assert.ok(content.includes('Диапазон: 2026-11-19 00:00 +07:00 — 2026-11-21 10:15 +07:00'))
 })
 
 test('prefetched: CLI не поднимает коннектор для сервиса, собранного в окне', async t => {
@@ -1526,6 +1763,23 @@ test('buildReport: notes — только непустые строки, пор�
     notes: ['  первая  ', 7, '', '   ', 'вторая']
   })
   assert.deepEqual(report.notes, ['первая', 'вторая'])
+})
+
+test('buildReport: requested содержит все исходы пинов без текстов сообщений', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t)
+  const report = await runExport(manifest(dir, [chat({ title: 'Рабочий MM' })], {
+    skipped: [{ pinId: 'bad-pin', service: 'tg', title: 'Пустой Telegram', code: 'bad_url' }]
+  }), {
+    adapters: { mm: async () => ({ messages: [message({ text: 'секретное тело' })], coverage: 'full' }) },
+    now: FIXTURE_NOW
+  })
+  assert.deepEqual(report.requested.map(item => [item.pinId, item.service, item.title, item.status, item.code, item.coverage, item.count]), [
+    ['p1', 'mm', 'Рабочий MM', 'ok', null, 'full', 1],
+    ['bad-pin', 'tg', 'Пустой Telegram', 'skipped', 'bad_url', null, 0]
+  ])
+  assert.equal(JSON.stringify(report.requested).includes('секретное тело'), false)
+  assert.equal(report.requested.every(item => Object.prototype.hasOwnProperty.call(item, 'coverage')), true)
 })
 
 // --- ШОВ сбор→мост→MD: prefetched реальной формы доезжает до файла ---
@@ -1617,4 +1871,156 @@ test('ШОВ: prefetched реальной формы (дата-время, dayOn
   )
   // Служебные ярлыки сбора не протекают в Markdown.
   assert.equal(/attachment|reaction|sticker/i.test(content), false, 'в MD попали служебные слова сборщика')
+})
+
+test('MM batch: дневные страницы идут bounded-параллельно, не более 8, а результаты сохраняют порядок пинов', async t => {
+  const { runExport } = bridge('main')
+  const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
+  const dir = tempDir(t, 'mcp-bridge-mm-bounded-')
+  const now = new Date('2026-11-23T12:00:00+07:00')
+  const calls = []
+  const progress = []
+  let active = 0
+  let maxActive = 0
+  const client = {
+    async request(method, params) {
+      assert.equal(method, 'tools/call')
+      const tool = params && params.name
+      const args = params && params.arguments
+      if (tool === 'mmchat_whoami') {
+        return { structuredContent: { timezone: 'Asia/Novosibirsk' }, content: [] }
+      }
+      assert.equal(tool, 'mmchat_day_summary')
+      calls.push({ chat: args.channel, date: args.date })
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await delay(35)
+      active -= 1
+      const isCurrentDay = args.date === '2026-11-23'
+      return {
+        structuredContent: {
+          conversations: isCurrentDay ? [{
+            root: {
+              post_id: args.channel + '-today',
+              author: 'ivan',
+              time: '2026-11-23T10:00:00+07:00',
+              text: 'сообщение'
+            },
+            root_from_earlier: false,
+            replies: []
+          }] : []
+        },
+        content: []
+      }
+    },
+    async close() {}
+  }
+  const chats = Array.from({ length: 16 }, (_, index) => ({
+    pinId: 'mm-' + index,
+    service: 'mm',
+    chatId: 'team/channel-' + index,
+    title: 'MM ' + index,
+    url: 'https://mm.example.test/team/channels/channel-' + index,
+    projects: ['MM-P' + index]
+  }))
+  const started = Date.now()
+  const report = await runExport(manifest(dir, chats, { depthDays: 1 }), {
+    adapters,
+    now,
+    registry: {
+      version: 1,
+      connectors: {
+        mm: {
+          command: process.execPath,
+          args: [],
+          env: {},
+          tools: ['mmchat_whoami', 'mmchat_day_summary']
+        }
+      }
+    },
+    clients: { mm: client },
+    createClient: () => client,
+    log: event => { if (event && event.event === 'prefetch_progress') progress.push(event) },
+    chatTimeoutMs: 2000
+  })
+  const elapsed = Date.now() - started
+
+  assert.ok(elapsed < 700, `bounded MM batch должен уложиться в deadline, elapsed=${elapsed}ms`)
+  assert.ok(maxActive <= 8, `лимит MM worker pool превышен: ${maxActive}`)
+  assert.ok(maxActive > 1, 'тест должен доказать реальную параллельность дневных запросов')
+  assert.equal(calls.length, 32, 'каждый из 16 пинов получает две дневные страницы')
+  assert.deepEqual(report.chats.map(chat => chat.pinId), chats.map(chat => chat.pinId), 'порядок отчёта совпадает с manifest')
+  assert.deepEqual(report.chats.map(chat => chat.status), chats.map(() => 'ok'))
+  assert.deepEqual(report.files.map(file => file.project), chats.map((_, index) => 'MM-P' + index))
+  assert.equal(progress.length, chats.length, 'progress содержит отдельный исход каждого MM-пина')
+  assert.deepEqual(progress[progress.length - 1], {
+    event: 'prefetch_progress', service: 'mm', pinId: 'mm-15', done: 16, total: 16,
+    ok: 16, skipped: 0, errors: 0, current: 'MM 15'
+  })
+  assert.equal(JSON.stringify(progress).includes('сообщение'), false, 'progress не содержит тела сообщений')
+})
+
+test('MM batch: timeout одного worker не останавливает остальные MM и prefetched MAX-чаты', async t => {
+  const { runExport } = bridge('main')
+  const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
+  const dir = tempDir(t, 'mcp-bridge-mm-timeout-')
+  const now = new Date('2026-11-23T12:00:00+07:00')
+  const progress = []
+  let created = 0
+  const makeClient = () => {
+    const worker = created++
+    return {
+      async request(method, params) {
+        assert.equal(method, 'tools/call')
+        if (params.name === 'mmchat_whoami') {
+          return { structuredContent: { timezone: 'Asia/Novosibirsk' }, content: [] }
+        }
+        assert.equal(params.name, 'mmchat_day_summary')
+        if (worker === 0) return new Promise(() => {})
+        await delay(5)
+        return {
+          structuredContent: {
+            conversations: params.arguments.date === '2026-11-23' ? [{
+              root: { post_id: 'good', author: 'ivan', time: '2026-11-23T10:00:00+07:00', text: 'good' },
+              root_from_earlier: false,
+              replies: []
+            }] : []
+          },
+          content: []
+        }
+      },
+      async close() {}
+    }
+  }
+  const report = await runExport(manifest(dir, [
+    chat({ pinId: 'hung', title: 'Зависший MM', projects: ['HUNG'] }),
+    chat({ pinId: 'good', title: 'Рабочий MM', projects: ['GOOD'], chatId: 'team/good' }),
+    prefetchedChat({ pinId: 'max-after-mm', projects: ['MAX'], title: 'MAX после MM' })
+  ], { depthDays: 2 }), {
+    adapters,
+    now,
+    registry: {
+      version: 1,
+      connectors: {
+        mm: { command: process.execPath, args: [], env: {}, tools: ['mmchat_whoami', 'mmchat_day_summary'] }
+      }
+    },
+    createClient: makeClient,
+    log: event => { if (event && event.event === 'prefetch_progress') progress.push(event) },
+    chatTimeoutMs: 60
+  })
+
+  assert.equal(created, 2, 'один bounded worker на каждый одновременно обрабатываемый MM-пин')
+  assert.deepEqual(report.chats.map(item => [item.pinId, item.status, item.code]), [
+    ['hung', 'error', 'CHAT_TIMEOUT'],
+    ['good', 'ok', null],
+    ['max-after-mm', 'ok', null]
+  ])
+  assert.deepEqual(report.files.map(item => item.project), ['GOOD', 'MAX'])
+  assert.equal(progress.length, 2)
+  assert.equal(progress[progress.length - 1].done, 2)
+  assert.equal(progress[progress.length - 1].total, 2)
+  assert.deepEqual(progress.map(item => [item.ok, item.skipped, item.errors]).sort((a, b) => (a[2] - b[2]) || (a[0] - b[0])), [
+    [1, 0, 0], [1, 0, 1]
+  ])
 })

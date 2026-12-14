@@ -50,11 +50,36 @@ function normalizeNotes(value) {
   return lines.slice(0, 100)
 }
 
-function buildReport({ exportedAt, files, chats, errors, notes } = {}) {
+// Целостность выгрузки: наружу только коды и счётчики, без Message ID.
+// Проекция отбрасывает любые посторонние поля, чтобы ID не могли просочиться
+// в отчёт даже при ошибке вызывающего кода.
+function normalizeIntegrity(value) {
+  if (!value || typeof value !== 'object') return null
+  const codes = (Array.isArray(value.codes) ? value.codes : [])
+    .filter(code => typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code))
+    .slice(0, 16)
+  const source = value.counts && typeof value.counts === 'object' ? value.counts : null
+  const counts = {}
+  for (const key of ['files', 'read', 'window', 'file', 'missing', 'extra', 'duplicateIds', 'duplicateRows']) {
+    if (source && Number.isSafeInteger(source[key]) && source[key] >= 0) counts[key] = source[key]
+  }
+  return {
+    ok: value.ok === true && codes.length === 0,
+    codes,
+    counts
+  }
+}
+
+function buildReport({ exportedAt, files, chats, errors, notes, requiredNotes } = {}) {
   const fileList = (Array.isArray(files) ? files : []).map(file => ({
     project: String(file && file.project !== undefined ? file.project : ''),
     path: String(file && file.path !== undefined ? file.path : ''),
-    count: Number.isFinite(file && file.count) ? file.count : 0
+    count: Number.isFinite(file && file.count) ? file.count : 0,
+    ...(file && file.writeStatus ? { writeStatus: file.writeStatus } : {}),
+    ...(file && file.readback ? { readback: file.readback } : {}),
+    ...(file && file.marker ? { marker: file.marker } : {}),
+    ...(file && file.integrity && normalizeIntegrity(file.integrity) ? { integrity: normalizeIntegrity(file.integrity) } : {}),
+    ...(file && file.sha256 ? { sha256: file.sha256 } : {})
   }))
 
   const chatList = (Array.isArray(chats) ? chats : []).map(chat => {
@@ -65,7 +90,31 @@ function buildReport({ exportedAt, files, chats, errors, notes } = {}) {
       code: chat && chat.code ? chat.code : null,
       coverage: chat && chat.coverage ? chat.coverage : null,
       count: Number.isFinite(chat && chat.count) ? chat.count : 0,
-      undated: Number.isFinite(chat && chat.undated) ? chat.undated : 0
+      undated: Number.isFinite(chat && chat.undated) ? chat.undated : 0,
+      ...(chat && chat.integrity && normalizeIntegrity(chat.integrity) ? { integrity: normalizeIntegrity(chat.integrity) } : {})
+    }
+    if (chat && chat.acquisition) {
+      entry.acquisition = chat.acquisition
+      entry.eof = chat.eof
+      entry.snapshot = chat.snapshot
+      entry.evidence = chat.evidence
+      if (chat.provenance) entry.provenance = chat.provenance
+      entry.sourceCoverage = chat.sourceCoverage || null
+      entry.fileVerification = chat.fileVerification || 'unverified'
+      entry.reasons = chat.reasons
+      entry.dimensions = chat.dimensions
+      entry.excludedAfterCutoff = chat.excludedAfterCutoff || 0
+      entry.complete = chat.complete === true
+    }
+    if (chat && chat.title !== undefined) {
+      entry.title = String(chat.title).replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+    }
+    // Ограничение чата пределом сообщений: это не ошибка источника, но отчёт
+    // обязан показывать его явно, вместе с числом отброшенных сообщений.
+    if (chat && chat.limited === true) {
+      entry.limited = true
+      if (Number.isFinite(chat.messageLimit)) entry.messageLimit = chat.messageLimit
+      if (Number.isFinite(chat.omitted)) entry.omitted = chat.omitted
     }
     // Диагностика переключения MAX (expected/actual) — часть отчёта чата:
     // по ней разбирают SWITCH_TIMEOUT, не открывая окно заново.
@@ -83,6 +132,18 @@ function buildReport({ exportedAt, files, chats, errors, notes } = {}) {
     if (chat && typeof chat.reason === 'string' && chat.reason.trim() !== '') {
       entry.reason = chat.reason.trim()
     }
+    // Повтор шага чата: сколько попыток было и чем он закончился. Метка —
+    // фиксированный код, исходный код сбоя — отдельным списком предупреждений.
+    if (Number.isSafeInteger(chat && chat.attempts) && chat.attempts >= 1) entry.attempts = chat.attempts
+    if (chat && typeof chat.note === 'string' && chat.note.trim() !== '') {
+      entry.note = chat.note.trim().replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').slice(0, 200)
+    }
+    if (chat && Array.isArray(chat.retryWarnings)) {
+      const codes = [...new Set(chat.retryWarnings)]
+        .filter(code => typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code))
+        .slice(0, 8)
+      if (codes.length) entry.retryWarnings = codes
+    }
     return entry
   })
 
@@ -91,14 +152,35 @@ function buildReport({ exportedAt, files, chats, errors, notes } = {}) {
     message: String(error && error.message ? error.message : '')
   }))
 
+  // Machine-readable audit projection: one entry per requested pin, with no
+  // message bodies, URLs, tokens or connector payloads. The human-facing
+  // `chats` list retains its existing diagnostics; this projection is stable
+  // enough for a parent process to compare every requested outcome.
+  const requestedList = chatList.map(chat => ({
+    pinId: chat.pinId,
+    service: chat.service,
+    title: String(chat && chat.title !== undefined ? chat.title : ''),
+    status: chat.status,
+    code: chat.code,
+    coverage: chat.coverage,
+    count: chat.count,
+    undated: chat.undated,
+    ...(chat.attempts !== undefined ? { attempts: chat.attempts } : {}),
+    ...(chat.note !== undefined ? { note: chat.note } : {}),
+    ...(chat.integrity ? { integrity: chat.integrity } : {})
+  }))
+
   return {
     ok: errorList.length === 0 && fileList.length > 0,
     exportedAt: typeof exportedAt === 'string' ? exportedAt : null,
     files: fileList,
     chats: chatList,
+    requested: requestedList,
     // Строки сборщика — отдельно от ошибок и чатов: частичный успех их не теряет.
-    notes: normalizeNotes(notes),
-    truncated: chatList.some(chat => chat.coverage === 'truncated' || chat.coverage === 'window'),
+    notes: [...normalizeNotes(notes), ...(Array.isArray(requiredNotes) ? requiredNotes.filter(line => typeof line === 'string' && line.trim()).map(line => line.trim()) : [])],
+    // A legacy coverage label is not evidence of EOF, snapshot or content dimensions.
+    truncated: errorList.length > 0 || chatList.length === 0 || chatList.some(chat => chat.complete !== true),
+    complete: false,
     errors: errorList
   }
 }
