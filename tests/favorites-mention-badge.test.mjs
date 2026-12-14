@@ -198,9 +198,20 @@ test('FAV-MENTIONS (b): старый конфиг без ключа ведёт �
   assert.equal(row.mentions.classList.hidden, true)
 })
 
-/* ================= (e) MAX/Телемост: только число, без @ ================= */
+/* ================= (e) MAX: только число, без @; YDX: @N ================= */
 
-for (const serviceId of ['max', 'ydx']) {
+test('FAV-MENTIONS (e): ydx — отдельный @-бейдж рисуется (hasUnreadMentions)', () => {
+  const state = stateFor(true, 'ydx')
+  const row = makeRow('p1')
+  const ctx = badgeContext(state, { querySelector: () => null })
+
+  ctx.setRowBadge(row, { count: 4, mentions: 2, unread: true })
+  assert.equal(row.badge.textContent, '4', 'красный счётчик — число непрочитанных')
+  assert.equal(row.mentions.textContent, '@2')
+  assert.equal(row.mentions.classList.hidden, false)
+})
+
+for (const serviceId of ['max']) {
   test(`FAV-MENTIONS (e): ${serviceId} — отдельный @-бейдж не рисуется`, () => {
     const state = stateFor(true, serviceId)
     const row = makeRow('p1')
@@ -364,19 +375,22 @@ test('FAV-MENTIONS (f): валидация принимает только boole
   }
 })
 
-/* ================= настройки: галочка в «Избранном» ================= */
+/* ================= настройки: галочка в «Виде» ================= */
 
-test('FAV-MENTIONS: чекбокс и подсказка живут в панели «Избранное»', () => {
+test('FAV-MENTIONS: чекбокс и подсказка живут в «Виде → Индикаторы непрочитанного»', () => {
+  const view = RENDERER_SRC.indexOf('<h3>Вид</h3>')
   const fav = RENDERER_SRC.indexOf('<h3>Избранное</h3>')
-  const next = RENDERER_SRC.indexOf('<h3>Диагностика</h3>')
-  assert.ok(fav > 0 && next > fav)
-  const pane = RENDERER_SRC.slice(fav, next)
+  assert.ok(view > 0 && fav > view)
+  const pane = RENDERER_SRC.slice(view, fav)
+  assert.match(pane, /data-setting-group="unread-badges"/)
   assert.match(pane, /id="favorites-mention-badge"/)
   assert.match(pane, /Показывать @упоминания отдельно в избранном/)
-  // Hint обязан называть сервисы: у MAX/Телемоста отдельных меток нет.
+  // Hint обязан называть сервисы: у MAX отдельных меток нет.
   const hint = 'Рядом с красным счётчиком появится отдельный бейдж @N. ' +
-    'Работает только для Mattermost и Telegram — у MAX и Телемоста отдельных ' +
+    'Работает для Mattermost, Telegram и Телемоста — у MAX отдельных ' +
     'меток упоминаний нет, там показывается только число непрочитанных.'
-  assert.ok(pane.includes(hint), 'hint дословно называет Mattermost/Telegram и MAX/Телемост')
+  assert.ok(pane.includes(hint), 'hint дословно называет Mattermost/Telegram/Телемост и MAX')
   assert.equal((RENDERER_SRC.match(/id="favorites-mention-badge"/g) || []).length, 1, 'id не дублируется')
+  const favPane = RENDERER_SRC.slice(fav, RENDERER_SRC.indexOf('<h3>Диагностика</h3>'))
+  assert.ok(!favPane.includes('id="favorites-mention-badge"'), 'в «Избранном» галочки нет')
 })
