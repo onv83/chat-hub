@@ -867,7 +867,7 @@ function memoryPane(html) {
 test('Settings puts Favourites immediately after Memory with no Telegram date tab or controls', () => {
   const { sec } = settingsEnv({ tgBackgroundIndex: true })
   const tabs = sec.querySelectorAll('.settings-tab').map(tab => tab.dataset.settingsTab)
-  assert.deepEqual(tabs, ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'diagnostics'])
+  assert.deepEqual(tabs, ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'diagnostics', 'about'])
   assert.equal(sec.querySelector('#tg-bg-index'), null)
   assert.equal(sec.textContent.includes('Даты сообщений Telegram'), false)
 })

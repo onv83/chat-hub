@@ -1,5 +1,6 @@
 // ChatHub — все мессенджеры в одном окне + сборная вкладка с закреплёнными чатами
 const { app, BrowserWindow, ipcMain, session, shell, webContents, Menu, nativeTheme, dialog } = require('electron')
+try { app.commandLine.appendSwitch('autoplay-policy', 'user-gesture-required') } catch (e) {}
 const path = require('path')
 const { pathToFileURL } = require('url')
 const fs = require('fs')
@@ -34,7 +35,10 @@ const PORTABLE_DATA = portableUserDataPath(
 // dev-копия: CHATHUB_DEV_DATA переносит userData (сессии, конфиг) в отдельную
 // папку, чтобы версия для разработки не делила состояние с рабочей
 if (process.env.CHATHUB_DEV_DATA) {
+  app.setName('ChatHub DEV QA')
   app.setPath('userData', process.env.CHATHUB_DEV_DATA)
+  app.setPath('sessionData', process.env.CHATHUB_DEV_DATA)
+  process.env.CHATHUB_MCP_REGISTRY = path.join(process.env.CHATHUB_DEV_DATA, 'qa-mcp-registry.json')
   // отдельный AppUserModelID: иначе Windows склеивает окно dev-копии с
   // ярлыком стабильной версии в панели задач (клик по ярлыку открывал DEV)
   app.setAppUserModelId('ChatHub.Dev')
@@ -69,10 +73,19 @@ const DEFAULT_CONFIG = {
   serviceBackgroundThrottling: false,
   serviceIdleUnload: false,
   serviceMemoryGuard: false,
+  priorityPollingEnabled: false,
+  priorityPollingCount: 50,
   // Параметры MCP-экспорта: каталог не выбран, глубина — одна неделя.
   mcpExportDir: '',
   mcpExportDepthDays: 7,
   mcpExportAll: false,
+  // Предел сообщений на один чат при MCP-выгрузке: целое 10..1000.
+  // Значение читается в момент запуска; отсутствие ключа = 200.
+  mcpExportChatMessageLimit: 200,
+  // Терпеливое открытие TG: сколько ждать hash+peer перед ошибкой. Это не
+  // доказательство личности: совпадение по-прежнему проверяется атомарно
+  // перед каждым чтением. Значение — целое 1000..120000 мс.
+  mcpTgPeerReadyMs: 25000,
   favAvatarSize: 'large',
   favPreviewVisible: true,
   favPreviewLines: 2,
@@ -165,9 +178,11 @@ function validateConfig(value) {
   if ('serviceBackgroundThrottling' in value && typeof value.serviceBackgroundThrottling !== 'boolean') invalid()
   if ('serviceIdleUnload' in value && typeof value.serviceIdleUnload !== 'boolean') invalid()
   if ('serviceMemoryGuard' in value && typeof value.serviceMemoryGuard !== 'boolean') invalid()
+  if ('priorityPollingEnabled' in value && typeof value.priorityPollingEnabled !== 'boolean') invalid()
+  if ('priorityPollingCount' in value && (!Number.isInteger(value.priorityPollingCount) || value.priorityPollingCount < 1 || value.priorityPollingCount > 500)) invalid()
   // Новые ключи не нормализуем: null и значения других типов отклоняем.
   if ('mcpExportDir' in value && (typeof value.mcpExportDir !== 'string' || value.mcpExportDir.length > 500 || /[\x00-\x1F]/.test(value.mcpExportDir))) invalid()
-  if ('mcpExportDepthDays' in value && (!Number.isInteger(value.mcpExportDepthDays) || value.mcpExportDepthDays < 1 || value.mcpExportDepthDays > 30)) invalid()
+  // Legacy depth is retained verbatim but ignored by the v2 export.
   if ('mcpExportAll' in value && typeof value.mcpExportAll !== 'boolean') invalid()
   if ('windowState' in value && value.windowState !== null) {
     if (!configObject(value.windowState)) invalid()
@@ -229,6 +244,13 @@ function loadConfig() {
 }
 
 let config = loadConfig()
+// DEV only: a fresh Telegram partition permits an independent sign-in without
+// touching or copying either the old DEV partition or the production profile.
+const devTelegramSession = process.env.CHATHUB_DEV_DATA
+  ? config.services.find(service => service.id === 'tg') : null
+const devTelegramOriginalPartition = devTelegramSession ? devTelegramSession.partition : null
+const devTelegramFreshPartition = 'persist:chathub-dev-tg-reauth'
+if (devTelegramSession) devTelegramSession.partition = devTelegramFreshPartition
 // тема приложения → nativeTheme: webview-мессенджеры в «системной» теме
 // должны подхватывать светлый/тёмный режим сразу при старте
 try { nativeTheme.themeSource = config.theme === 'light' ? 'light' : 'dark' } catch {}
@@ -294,7 +316,11 @@ function persistConfig(next = config) {
   try {
     if (configWriteBlocked) throw new Error('read-only recovery')
     validateConfig(next)
-    const text = JSON.stringify(next, null, 2)
+    const persisted = devTelegramSession && Array.isArray(next.services)
+      ? { ...next, services: next.services.map(service => service.id === 'tg' && service.partition === devTelegramFreshPartition
+        ? { ...service, partition: devTelegramOriginalPartition } : service) }
+      : next
+    const text = JSON.stringify(persisted, null, 2)
     validateConfig(JSON.parse(text))
     fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true })
     let previous
@@ -389,6 +415,7 @@ function applyThemeToAllWebviews() {
   for (const wc of webContents.getAllWebContents()) applyThemeToWC(wc, v)
 }
 app.on('web-contents-created', (_e, wc) => {
+  muteNewGuestDuringExport(wc)
   // каждая новая webview (вкладка сервиса / пин) сразу получает тему
   wc.once('dom-ready', () => applyThemeToWC(wc, config.theme === 'light' ? 'light' : 'dark'))
 })
@@ -484,16 +511,60 @@ const MCP_EXPORT_TIMEOUT_MS = 10 * 60 * 1000
 // MAX читается из того же webview, где пользователь залогинен: окно 9333 больше
 // не нужно. Сбор идёт в окне-оболочке, сбой сбора не мешает остальным каналам.
 const MAX_COLLECT_TIMEOUT_MS = 10000
-// Потолок на весь сбор: замороженная вкладка иначе держит «Выгрузка идёт…»
-// бесконечно — раньше отмена в этой фазе вообще не срабатывала (ребёнка ещё нет).
+const TG_COLLECT_TIMEOUT_MS = 30 * 1000
+// Потолок на весь сбор: должен покрывать 45 последовательных TG pin-ов по
+// 30 секунд (22.5 минуты) и оставлять небольшой запас, но оставаться
+// аварийно ограниченным; отмена всё равно доступна до запуска моста.
 const MAX_PREFETCH_TOTAL_MS = 2 * 60 * 1000
-const TG_PREFETCH_TOTAL_MS = 8 * 60 * 1000
+const TG_PREFETCH_TOTAL_MS = 30 * 60 * 1000
 let mcpExportState = null
+let mcpExportActive = null
+let exportAudioStates = null
+function muteAllGuestsForExport() {
+  const states = new Map()
+  try {
+    const { webContents } = require('electron')
+    for (const wc of webContents.getAllWebContents()) {
+      try {
+        if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) continue
+        states.set(wc.id, typeof wc.isAudioMuted === 'function' ? !!wc.isAudioMuted() : false)
+        if (typeof wc.setAudioMuted === 'function') wc.setAudioMuted(true)
+        if (typeof wc.executeJavaScript === 'function') {
+          wc.executeJavaScript("(()=>{for(const m of document.querySelectorAll('video,audio')){try{m.pause();m.muted=true;m.volume=0}catch(e){}}})()").catch(()=>{})
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return states
+}
+function muteNewGuestDuringExport(wc) {
+  if (!exportAudioStates || !wc) return
+  try {
+    if (!exportAudioStates.has(wc.id)) exportAudioStates.set(wc.id, typeof wc.isAudioMuted === 'function' ? !!wc.isAudioMuted() : false)
+    if (typeof wc.setAudioMuted === 'function') wc.setAudioMuted(true)
+  } catch (e) {}
+}
+function restoreGuestsAudio() {
+  const states = exportAudioStates
+  exportAudioStates = null
+  if (!states) return
+  try {
+    const { webContents } = require('electron')
+    for (const wc of webContents.getAllWebContents()) {
+      try { if (states.has(wc.id) && typeof wc.setAudioMuted === 'function') wc.setAudioMuted(states.get(wc.id)) } catch (e) {}
+    }
+  } catch (e) {}
+}
+
 let mcpPrefetchCancel = null
+// Учёт host-повторов префетча: pinId → { attempts, note, retryWarnings }.
+// Живёт в пределах одного запуска экспорта и переносится на итоговую запись
+// чата после ответа моста.
+const mcpPrefetchRetryRecords = new Map()
 
 // Префлайт-сбор с общим дедлайном и отменой. Возвращает статус, а не бросает:
 // по нему экспорт решает, писать ли failure всем чатам сервиса.
-function mcpPrefetchRun(promise, ms) {
+function mcpPrefetchRun(promise, ms, onCancel) {
   return new Promise(resolve => {
     let done = false
     const finish = (status, value) => {
@@ -503,10 +574,52 @@ function mcpPrefetchRun(promise, ms) {
       if (mcpPrefetchCancel === cancel) mcpPrefetchCancel = null
       resolve({ status, value })
     }
-    const cancel = () => finish('cancelled')
-    const timer = setTimeout(() => finish('timeout'), Math.max(1000, Number(ms) || 1000))
+    const cancel = () => {
+      try { if (typeof onCancel === 'function') onCancel() } catch {}
+      finish('cancelled')
+    }
+    const timer = setTimeout(() => {
+      try { if (typeof onCancel === 'function') onCancel() } catch {}
+      finish('timeout')
+    }, Math.max(1000, Number(ms) || 1000))
     mcpPrefetchCancel = cancel
     Promise.resolve(promise).then(value => finish('ok', value), () => finish('error'))
+  })
+}
+
+// Electron's executeJavaScript promise is not cancellable. The watchdog is
+// deliberately outside the guest call: a never-settling guest call can remain
+// pending in Electron, but it no longer owns the MAX batch or prevents the next
+// pin from receiving a structured outcome.
+function mcpHostExecuteJavaScript(sender, script, ms, control) {
+  return new Promise(resolve => {
+    let settled = false
+    let timer = null
+    const finish = result => {
+      if (settled) return
+      settled = true
+      if (timer !== null) clearTimeout(timer)
+      if (control && control.cancel === cancel) control.cancel = null
+      resolve(result)
+    }
+    const cancel = () => finish({ status: 'cancelled' })
+    if (control && control.cancelled) {
+      finish({ status: 'cancelled' })
+      return
+    }
+    if (control) control.cancel = cancel
+    timer = setTimeout(() => finish({ status: 'timeout' }), Math.max(1000, Number(ms) || 1000))
+    let pending
+    try {
+      pending = sender.executeJavaScript(script)
+    } catch (error) {
+      finish({ status: 'error', error })
+      return
+    }
+    Promise.resolve(pending).then(
+      value => finish({ status: 'ok', value }),
+      error => finish({ status: 'error', error })
+    )
   })
 }
 
@@ -533,6 +646,44 @@ function sendMcpProgress(event) {
   try { win.webContents.send('mcp:progress', event) } catch {}
 }
 
+// Встроенный префетч сообщает только счётчики. Main сверяет pinId с текущим
+// manifest и берёт название из него, поэтому renderer не может подменить
+// служебную строку произвольным текстом или передать содержимое сообщения.
+function sanitizeMcpPrefetchProgress(active, payload) {
+  if (!active || active.phase !== 'prefetch' || !payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  const service = payload.service
+  if (!['tg', 'max'].includes(service)) return null
+  const pinId = typeof payload.pinId === 'string' ? payload.pinId.trim() : ''
+  if (!pinId || pinId.length > 200 || /[\\x00-\\x1F\\x7F]/.test(pinId)) return null
+  const chat = active.chats.find(item => item && String(item.pinId) === pinId) ||
+    (Array.isArray(config.pinned) ? config.pinned.find(item => item && String(item.id) === pinId) : null)
+  if (!chat) return null
+  const integer = value => Number.isInteger(value) && Number.isSafeInteger(value) && value >= 0 ? value : null
+  const done = integer(payload.done), total = integer(payload.total)
+  const ok = integer(payload.ok), skipped = integer(payload.skipped), errors = integer(payload.errors)
+  if (done === null || total === null || total < 1 || done < 1 || done > total ||
+      ok === null || skipped === null || errors === null || ok + skipped + errors !== done) return null
+  const rawTitle = typeof chat.title === 'string' ? chat.title : ''
+  const current = rawTitle.replace(/[\\x00-\\x1F\\x7F]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 120) || pinId
+  return { event: 'prefetch_progress', service, done, total, ok, skipped, errors, current }
+}
+
+ipcMain.handle('mcp:prefetch-progress', (event, payload) => {
+  requireShellSender(event)
+  if (!mcpExportActive || mcpExportActive.phase !== 'prefetch' || mcpExportActive.cancelled || !payload || typeof payload !== 'object' || payload.runId !== mcpExportActive.runId) return false
+  const service = payload.service
+  const pinId = typeof payload.pinId === 'string' ? payload.pinId.trim() : ''
+  if (!['tg', 'max'].includes(service) || !pinId) return false
+  const chat = mcpExportActive.chats.find(item => item && String(item.pinId) === pinId)
+  if (!chat) return false
+  const values = ['done', 'total', 'ok', 'skipped', 'errors'].map(key => payload[key])
+  if (!values.every(value => Number.isSafeInteger(value) && value >= 0)) return false
+  if (values[1] < 1 || values[0] < 1 || values[0] > values[1] || values[2] + values[3] + values[4] !== values[0]) return false
+  const current = String(chat.title || '').replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || pinId
+  sendMcpProgress({ event: 'prefetch_progress', service, done: values[0], total: values[1], ok: values[2], skipped: values[3], errors: values[4], current })
+  return true
+})
+
 // exportDir не должен лежать в профиле: отчёты и manifest там не место, а
 // профиль — единственный каталог, который main знает точно.
 function mcpExportDirIsForbidden(dir) {
@@ -550,6 +701,59 @@ function mcpDepthDays() {
   const value = config.mcpExportDepthDays
   if (!Number.isInteger(value)) return DEFAULT_CONFIG.mcpExportDepthDays
   return Math.min(30, Math.max(1, value))
+}
+
+// Бюджет готовности TG-peer: конфиг mcpTgPeerReadyMs, целое 1000..120000,
+// по умолчанию 25 с. Значение уходит в TG-wire и не ослабляет identity guard.
+function mcpTgPeerReadyMs() {
+  const value = config.mcpTgPeerReadyMs
+  if (!Number.isInteger(value)) return DEFAULT_CONFIG.mcpTgPeerReadyMs
+  return Math.min(120000, Math.max(1000, value))
+}
+
+// Предел сообщений на один чат: ключ конфига mcpExportChatMessageLimit,
+// целое 10..1000, по умолчанию 200. Явный параметр запуска
+// (chatMessageLimit в запросе renderer'а) важнее конфига.
+// Недопустимое значение не проходит молча: оно нормализуется к ближайшей
+// безопасной границе, а вызывающий получает безопасный код для отчёта.
+// Строки, NaN и прочие типы не превращаются в число — это не параметр.
+const MCP_CHAT_MESSAGE_LIMIT_MIN = 10
+const MCP_CHAT_MESSAGE_LIMIT_MAX = 1000
+const MCP_CHAT_MESSAGE_LIMIT_DEFAULT = 200
+
+function mcpChatMessageLimit(explicit) {
+  const hasExplicit = explicit !== undefined && explicit !== null
+  const raw = hasExplicit ? explicit : config.mcpExportChatMessageLimit
+  if (raw === undefined || raw === null) {
+    return { value: MCP_CHAT_MESSAGE_LIMIT_DEFAULT, warning: null }
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return {
+      value: MCP_CHAT_MESSAGE_LIMIT_DEFAULT,
+      warning: 'MCP_CHAT_MESSAGE_LIMIT_INVALID: лимит сообщений на чат не число, применено ' + MCP_CHAT_MESSAGE_LIMIT_DEFAULT
+    }
+  }
+  if (!Number.isInteger(raw)) {
+    const rounded = Math.min(MCP_CHAT_MESSAGE_LIMIT_MAX, Math.max(MCP_CHAT_MESSAGE_LIMIT_MIN, Math.round(raw)))
+    return {
+      value: rounded,
+      warning: 'MCP_CHAT_MESSAGE_LIMIT_ROUNDED: лимит сообщений на чат не целое, применено ' + rounded
+    }
+  }
+  if (raw < MCP_CHAT_MESSAGE_LIMIT_MIN || raw > MCP_CHAT_MESSAGE_LIMIT_MAX) {
+    const clamped = Math.min(MCP_CHAT_MESSAGE_LIMIT_MAX, Math.max(MCP_CHAT_MESSAGE_LIMIT_MIN, raw))
+    return {
+      value: clamped,
+      warning: 'MCP_CHAT_MESSAGE_LIMIT_CLAMPED: лимит сообщений на чат вне 10..1000, применено ' + clamped
+    }
+  }
+  return { value: raw, warning: null }
+}
+
+// Готовое число для путей, которым предупреждение не нужно: отсутствие
+// ключа и недопустимое значение дают безопасный дефолт.
+function mcpChatMessageLimitValue(explicit) {
+  return mcpChatMessageLimit(explicit).value
 }
 
 // Токен Яндекса: Windows SecretStore, имя yandex-telemost-oauth-token. main
@@ -629,6 +833,12 @@ app.on('will-quit', cleanupActiveMcpManifest)
 app.on('before-quit', cleanupActiveMcpManifest)
 
 function writeMcpManifest(manifest) {
+  if (process.env.CHATHUB_DEV_DATA) {
+    const dir = fs.mkdtempSync(path.join("C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2", 'manifest', 'run-'))
+    const file = path.join(dir, 'chathub-manifest-' + process.pid + '-' + crypto.randomBytes(8).toString('hex') + '.json')
+    fs.writeFileSync(file, JSON.stringify(manifest), { encoding: 'utf8', flag: 'wx' })
+    return file
+  }
   sweepStaleMcpManifests()
   const dir = path.join(os.tmpdir(), 'chathub-mcp-export')
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -646,16 +856,29 @@ function writeMcpManifest(manifest) {
 // из manifest в renderer не уходит. windowStartMs — граница глубины (те же
 // depthDays из конфига, что у моста): по ней сборщик отмечает покрытие 'full',
 // когда собранная лента дошла до окна выгрузки.
-function maxPrefetchedRequest(chats) {
+function maxPrefetchedRequest(chats, options = {}) {
   return {
     chats: chats.map(chat => ({ pinId: chat.pinId, url: chat.url, title: chat.title })),
-    timeoutMs: MAX_COLLECT_TIMEOUT_MS,
-    windowStartMs: Date.now() - mcpDepthDays() * 24 * 60 * 60 * 1000
+    schemaVersion: 2,
+    scope: 'all_history',
+    cutoffMs: Number.isSafeInteger(options.cutoffMs) ? options.cutoffMs : null,
+    runId: typeof options.runId === 'string' ? options.runId : '',
+    generation: typeof options.generation === 'string' ? options.generation : '',
+    timeoutMs: 65000,
+    chatTimeoutMs: 60000,
+    // Предел сообщений на чат: тот же параметр запуска, что у TG/bridge,
+    // чтобы сборщик мог остановиться на пределе и честно сообщить limited.
+    chatMessageLimit: mcpChatMessageLimitValue(options.chatMessageLimit),
+    // Main publishes progress at the host boundary; renderer telemetry would
+    // otherwise report a misleading 1/1 for every isolated pin call.
+    hostBatch: options.hostBatch === true
   }
 }
 
 function maxPrefetchedFailure() {
-  return { messages: [], coverage: 'window', status: 'error', code: 'MAX_COLLECT_FAILED' }
+  return { messages: [], coverage: 'truncated', truncated: true, status: 'error', code: 'MAX_COLLECT_FAILED',
+    acquisition: 'error', eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+    snapshot: { proven: false, method: 'unverified_dom' }, reasons: ['MAX_COLLECT_FAILED'] }
 }
 
 // Строки сборщика (сессия, рабочий webview, «собрано …», трасса скроллера):
@@ -672,22 +895,288 @@ function maxCollectorNotes(value) {
   return notes
 }
 
-// Сбор MAX через window.__chatHubCollectMaxHistory в окне-оболочке. Любой сбой
-// (нет метода, исключение, мусор вместо JSON) — MAX_COLLECT_FAILED на каждый
-// MAX-чат; MM и остальные каналы продолжают выгрузку как раньше.
+// Сбор MAX через window.__chatHubCollectMaxHistory в окне-оболочке. Каждый
+// вызов получает один pin: host watchdog должен отделять зависший guest от
+// следующего pin, а не ждать общий Promise batch.
 // Возвращает { prefetched: Map(pinId → запись), notes: string[] }.
-async function collectMaxPrefetched(sender, chats) {
+// Incremental MAX host boundary: each returned window is retained locally
+// before its sequence is acknowledged. An unresponsive cancel cannot stop a
+// native guest promise, but cannot erase an already acknowledged window.
+async function collectMaxPrefetchedOne(sender, chats, control) {
+  const result = new Map(), notes = [], messages = [], windows = [], overlapEvidence = []
+  let unsupportedFieldsSeen = false
+  let afterCutoffObserved = false
+  const chat = chats.length === 1 ? chats[0] : null
+  const done = (acquisition, code, extra = {}) => {
+    const reasons = Array.isArray(extra.reasons) ? extra.reasons.slice() : [code || 'MAX_OVERLAP_UNPROVEN']
+    if (unsupportedFieldsSeen && !reasons.includes('MAX_UNSUPPORTED_FIELDS')) reasons.push('MAX_UNSUPPORTED_FIELDS')
+    if (afterCutoffObserved && !reasons.includes('MAX_AFTER_CUTOFF_EXCLUDED')) reasons.push('MAX_AFTER_CUTOFF_EXCLUDED')
+    if (chat) result.set(chat.pinId, {
+      messages, overlapEvidence,
+      observationJournal: { schemaVersion: 1, identity: 'unproven', cutoffMs: control && control.cutoffMs,
+        cutoffFiltered: true, excludedCountsAreObservations: true, windows },
+      status: messages.length || windows.length ? 'ok' : 'error', coverage: 'truncated', truncated: true,
+      scope: 'all_history', runId: control && control.runId, cutoffMs: control && control.cutoffMs,
+      acquisition, code,
+      eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+      snapshot: { proven: false, method: 'unverified_dom' },
+      dimensions: { messages: 'unknown', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' },
+      ...extra, reasons
+    })
+    return { prefetched: result, notes, cancelled: acquisition === 'cancelled' }
+  }
+  const normalizeWireRecord = (value, presentation) => {
+    try {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return { record: null, unsupported: true }
+      const proto = Object.getPrototypeOf(value)
+      let unsupported = proto !== null && Object.getPrototypeOf(proto) !== null
+      const descriptors = Object.getOwnPropertyDescriptors(value)
+      const allowed = presentation ? ['service', 'chatId', 'messageId', 'author', 'timestamp', 'dayOnly', 'text', 'links']
+        : ['text', 'author', 'date', 'time', 'dayOnly']
+      const record = Object.create(null)
+      for (const key of Reflect.ownKeys(descriptors)) {
+        if (typeof key !== 'string' || !allowed.includes(key)) { unsupported = true; continue }
+        const descriptor = descriptors[key]
+        if (!Object.hasOwn(descriptor, 'value')) { unsupported = true; continue }
+        const item = descriptor.value
+        if (key === 'links') {
+          if (!Array.isArray(item)) { unsupported = true; continue }
+          const lengthDescriptor = Object.getOwnPropertyDescriptor(item, 'length')
+          const length = lengthDescriptor && lengthDescriptor.value
+          if (!Number.isSafeInteger(length) || length < 0 || length > 256) { unsupported = true; continue }
+          const entries = Object.getOwnPropertyDescriptors(item), links = []
+          if (Reflect.ownKeys(entries).some(key => key !== 'length' &&
+              (typeof key !== 'string' || !/^(0|[1-9]\d*)$/.test(key) || Number(key) >= length))) unsupported = true
+          for (let index = 0; index < length; index += 1) {
+            const entry = Object.hasOwn(entries, String(index)) ? entries[String(index)] : null
+            if (!entry || !Object.hasOwn(entry, 'value') || typeof entry.value !== 'string') { unsupported = true; continue }
+            links.push(entry.value)
+          }
+          record[key] = links
+          continue
+        }
+        const valid = key === 'dayOnly' ? typeof item === 'boolean' :
+          (typeof item === 'string' || (['date', 'time', 'timestamp'].includes(key) && item === null))
+        if (!valid) { unsupported = true; continue }
+        record[key] = item
+      }
+      for (const key of allowed) if (!Object.hasOwn(record, key)) unsupported = true
+      return { record, unsupported }
+    } catch (e) { return { record: null, unsupported: true } }
+  }
+  const wireData = (value, key) => {
+    try {
+      if (!value || typeof value !== 'object') return undefined
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)
+      return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined
+    } catch (e) { return undefined }
+  }
+  const wireArray = (value, max) => {
+    try {
+      if (!Array.isArray(value)) return null
+      const length = wireData(value, 'length')
+      if (!Number.isSafeInteger(length) || length < 0 || length > max) return null
+      const descriptors = Object.getOwnPropertyDescriptors(value), items = []
+      if (Reflect.ownKeys(descriptors).some(key => key !== 'length' &&
+          (typeof key !== 'string' || !/^(0|[1-9]\d*)$/.test(key) || Number(key) >= length))) unsupportedFieldsSeen = true
+      for (let index = 0; index < length; index += 1) {
+        const descriptor = Object.hasOwn(descriptors, String(index)) ? descriptors[String(index)] : null
+        if (!descriptor || !Object.hasOwn(descriptor, 'value')) { unsupportedFieldsSeen = true; continue }
+        items.push(descriptor.value)
+      }
+      return items
+    } catch (e) { return null }
+  }
+  const rawTime = item => {
+    const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(typeof item.date === 'string' ? item.date : '')
+    if (!day) return NaN
+    let time = '00:00'
+    if (item.dayOnly !== true) {
+      const clock = /^(\d{1,2}):(\d{2})$/.exec(typeof item.time === 'string' ? item.time : '')
+      if (!clock || Number(clock[1]) > 23 || Number(clock[2]) > 59) return NaN
+      time = String(clock[1]).padStart(2, '0') + ':' + clock[2]
+    }
+    return Date.parse(day[1] + '-' + day[2] + '-' + day[3] + 'T' + time + ':00+07:00')
+  }
+  const wireRecords = (value, presentation) => {
+    const source = wireArray(value, 2048)
+    if (!source) return null
+    const records = []
+    let excluded = 0
+    for (const raw of source) {
+      const normalized = normalizeWireRecord(raw, presentation)
+      if (normalized.unsupported) unsupportedFieldsSeen = true
+      if (!normalized.record) continue
+      const item = normalized.record
+      const timestamp = presentation ? (typeof item.timestamp === 'string' ? Date.parse(item.timestamp) : NaN) : rawTime(item)
+      if (Number.isFinite(timestamp) && timestamp > control.cutoffMs) { excluded += 1; afterCutoffObserved = true; continue }
+      records.push(item)
+    }
+    return { records, excluded }
+  }
+  if (!chat || !control || !Number.isSafeInteger(control.cutoffMs) || typeof control.runId !== 'string' || !control.runId) return done('error', 'MAX_CUTOFF_REQUIRED')
+  if (!sender || typeof sender.executeJavaScript !== 'function') return done('error', 'MAX_COLLECT_FAILED')
+  const request = maxPrefetchedRequest(chats, { hostBatch: true, cutoffMs: control.cutoffMs, runId: control.runId,
+    generation: crypto.randomBytes(16).toString('hex'), chatMessageLimit: control.chatMessageLimit })
+  const script = value => 'window.__chatHubCollectMaxHistory(' + JSON.stringify(value) + ')'
+  const cancelGuest = () => {
+    try { Promise.resolve(sender.executeJavaScript(script({ ...request, action: 'cancel' }))).catch(() => {}) } catch (e) {}
+  }
+  let ack = 0, action = 'start'
+  for (;;) {
+    if (control.cancelled) { cancelGuest(); return done('cancelled', 'MAX_CANCELLED') }
+    const host = await mcpHostExecuteJavaScript(sender, script({ ...request, action, ack }), request.timeoutMs, control)
+    if (host.status !== 'ok') {
+      cancelGuest()
+      if (host.status === 'cancelled') { control.cancelled = true; return done('cancelled', 'MAX_CANCELLED') }
+      return done(windows.length ? 'partial' : 'error', host.status === 'timeout' ? 'MAX_HOST_TIMEOUT' : 'MAX_COLLECT_FAILED')
+    }
+    let payload = null
+    try { payload = typeof host.value === 'string' ? JSON.parse(host.value) : host.value } catch (e) {}
+    if (!payload || wireData(payload, 'runId') !== request.runId || wireData(payload, 'generation') !== request.generation ||
+        (wireData(payload, 'cutoffMs') !== undefined && wireData(payload, 'cutoffMs') !== request.cutoffMs)) {
+      cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_WIRE_INVALID')
+    }
+    const payloadError = wireData(payload, 'error')
+    const payloadBatch = wireData(payload, 'batch')
+    const payloadResult = wireData(payload, 'result')
+    if (payloadError) {
+      const code = ['MAX_REQUEST_INVALID', 'MAX_RUN_MISMATCH', 'MAX_PREVIOUS_GUEST_PENDING'].includes(payloadError) ? payloadError : 'MAX_WIRE_INVALID'
+      cancelGuest(); return done(windows.length ? 'partial' : 'error', code)
+    }
+    if (payloadBatch) {
+      const batch = payloadBatch, observation = wireData(batch, 'observationWindow')
+      const seq = wireData(batch, 'seq'), index = wireData(observation, 'index')
+      const cleanMessages = wireRecords(wireData(batch, 'messages'), true)
+      const cleanObservations = wireRecords(wireData(observation, 'messages'), false)
+      const evidenceWindows = wireArray(wireData(batch, 'overlapEvidence'), 2048)
+      if (!Number.isSafeInteger(seq) || seq !== ack + 1 || index !== windows.length ||
+          !cleanMessages || !cleanObservations || !evidenceWindows) {
+        cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_WIRE_SEQUENCE')
+      }
+      if (windows.length >= 100000 || messages.length + cleanMessages.records.length > 100000) {
+        cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_RESOURCE_LIMIT', { reasons: ['MAX_RESOURCE_LIMIT'] })
+      }
+      const cleanEvidence = []
+      for (const evidenceWindow of evidenceWindows) {
+        const normalized = wireRecords(evidenceWindow, false)
+        if (!normalized) { cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_WIRE_SEQUENCE') }
+        cleanEvidence.push(normalized.records)
+      }
+      try {
+        const allowed = ['index', 'position', 'positionKind', 'messages', 'excludedAfterCutoff', 'originalOrderingIncomplete', 'unsupportedFields']
+        if (Reflect.ownKeys(Object.getOwnPropertyDescriptors(observation)).some(key => typeof key !== 'string' || !allowed.includes(key))) unsupportedFieldsSeen = true
+      } catch (e) { cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_WIRE_INVALID') }
+      const positionValue = wireData(observation, 'position'), positionKind = wireData(observation, 'positionKind')
+      const position = typeof positionValue === 'number' && Number.isFinite(positionValue) ? positionValue : null
+      if (positionValue !== null && position === null) unsupportedFieldsSeen = true
+      const priorExcluded = wireData(observation, 'excludedAfterCutoff')
+      const excluded = Number.isSafeInteger(priorExcluded) && priorExcluded >= 0 && priorExcluded <= 100000 ? priorExcluded : 0
+      if (priorExcluded !== undefined && priorExcluded !== excluded) unsupportedFieldsSeen = true
+      if (excluded > 0) afterCutoffObserved = true
+      if (wireData(observation, 'unsupportedFields') === true) unsupportedFieldsSeen = true
+      const safeWindow = { index, position, positionKind: position !== null && positionKind === 'scroll_reply' ? 'scroll_reply' : 'unknown',
+        messages: cleanObservations.records, excludedAfterCutoff: excluded + cleanObservations.excluded,
+        originalOrderingIncomplete: wireData(observation, 'originalOrderingIncomplete') === true || cleanObservations.excluded > 0,
+        unsupportedFields: unsupportedFieldsSeen }
+      messages.push(...cleanMessages.records)
+      windows.push(safeWindow)
+      overlapEvidence.push(...cleanEvidence)
+      ack = seq
+      if (typeof control.capture === 'function') {
+        // Checkpoint only sanitized presentation messages, never the sensitive
+        // observation journal or overlap evidence destined for the manifest.
+        control.capture(chat, { messages: messages.slice(), status: messages.length ? 'ok' : 'error',
+          scope: 'all_history', runId: control.runId, cutoffMs: control.cutoffMs,
+          acquisition: 'partial', coverage: 'truncated', truncated: true, code: 'MAX_HOST_TIMEOUT',
+          reasons: ['MAX_OVERLAP_UNPROVEN', 'MAX_JOURNAL_NOT_PERSISTED'].concat(unsupportedFieldsSeen ? ['MAX_UNSUPPORTED_FIELDS'] : [], afterCutoffObserved ? ['MAX_AFTER_CUTOFF_EXCLUDED'] : []) })
+      }
+    } else if (payloadResult) {
+      const item = payloadResult
+      const reportedAcquisition = wireData(item, 'acquisition'), reportedCode = wireData(item, 'code')
+      const acquisition = ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(reportedAcquisition) ? reportedAcquisition : 'unknown'
+      const allowedCodes = ['MAX_CHAT_TIMEOUT', 'MAX_REQUEST_INVALID', 'MAX_VIEW_MISSING', 'MAX_SESSION_LOST',
+        'MAX_IDENTITY_CHANGED', 'CHAT_NOT_FOUND', 'MULTIPLE_CHATS', 'SWITCH_TIMEOUT', 'HISTORY_ROOT_MISSING',
+        'MAX_WINDOW_UNAVAILABLE', 'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED',
+        'MAX_SCROLL_CYCLE', 'HISTORY_EMPTY', 'MALFORMED_DOM', 'MAX_COLLECT_FAILED']
+      const safeCode = typeof reportedCode === 'string' && allowedCodes.includes(reportedCode) ? reportedCode
+        : (reportedCode != null || acquisition === 'error' ? 'MAX_COLLECT_FAILED' : null)
+      const reportedReasons = wireArray(wireData(item, 'reasons'), 128)
+      const safeReasons = reportedReasons ? reportedReasons.filter(reason => [
+        'MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS',
+        'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE',
+        'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT'
+      ].includes(reason)) : ['MAX_OVERLAP_UNPROVEN']
+      const safeCounts = {}, reportedCounts = wireData(item, 'counts')
+      for (const key of ['saved', 'excludedAfterCutoff', 'uncertainTimestamp']) {
+        const value = wireData(reportedCounts, key)
+        if (Number.isSafeInteger(value) && value >= 0) safeCounts[key] = value
+      }
+      if (safeCounts.excludedAfterCutoff > 0) afterCutoffObserved = true
+      return done(acquisition, safeCode, { reasons: safeReasons, counts: safeCounts })
+    } else if (wireData(payload, 'pending') !== true) {
+      cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_WIRE_INVALID')
+    }
+    action = 'poll'
+  }
+}
+
+async function collectMaxPrefetchedOneLegacy(sender, chats, control) {
   const result = new Map()
   const notes = []
-  const done = () => ({ prefetched: result, notes: notes })
+  const done = () => ({ prefetched: result, notes: notes, cancelled: !!(control && control.cancelled) })
   for (const chat of chats) result.set(chat.pinId, maxPrefetchedFailure())
+  if (!control || !Number.isSafeInteger(control.cutoffMs) || typeof control.runId !== 'string' || !control.runId) {
+    for (const chat of chats) result.set(chat.pinId, { ...maxPrefetchedFailure(), code: 'MAX_CUTOFF_REQUIRED', reasons: ['MAX_CUTOFF_REQUIRED'] })
+    return done()
+  }
   if (!sender || typeof sender.executeJavaScript !== 'function') return done()
+  const request = maxPrefetchedRequest(chats, { hostBatch: true, cutoffMs: control.cutoffMs, runId: control.runId,
+    generation: crypto.randomBytes(16).toString('hex'), chatMessageLimit: control.chatMessageLimit })
+  const script = 'window.__chatHubCollectMaxHistory(' + JSON.stringify(request) + ')'
+  const host = await mcpHostExecuteJavaScript(sender, script, request.timeoutMs, control)
+  if (host.status === 'cancelled' || host.status === 'timeout') {
+    if (host.status === 'cancelled' && control) control.cancelled = true
+    // Snapshot and fence exactly this run+generation, best effort only.
+    // An already issued guest executeJavaScript promise is not cancelled.
+    const fenceScript = '(() => { const s=window.chathubMaxRunState; if (!s || s.runId !== ' + JSON.stringify(request.runId) +
+      ' || s.generation !== ' + JSON.stringify(request.generation) + ') return null; s.active=false; let p=null; try { if (typeof s.readPrefix === "function") p=s.readPrefix() } finally { s.readPrefix=null; if (window.chathubMaxRunState === s) window.chathubMaxRunState=null } return p })()'
+    const saved = await mcpHostExecuteJavaScript(sender, fenceScript, 1000, null)
+    const prefix = saved.status === 'ok' && saved.value && typeof saved.value === 'object' ? saved.value : null
+    if (prefix && result.has(prefix.pinId) && Array.isArray(prefix.messages) && prefix.messages.length <= 100000) {
+      result.set(prefix.pinId, {
+        messages: prefix.messages, overlapEvidence: Array.isArray(prefix.overlapEvidence) ? prefix.overlapEvidence : [],
+        observationJournal: prefix.observationJournal && typeof prefix.observationJournal === 'object' ? prefix.observationJournal : null,
+        coverage: 'truncated', truncated: true, status: 'ok', code: null,
+        acquisition: host.status === 'cancelled' ? 'cancelled' : 'partial',
+        eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+        snapshot: { proven: false, method: 'unverified_dom' },
+        reasons: [host.status === 'cancelled' ? 'MAX_CANCELLED' : 'MAX_HOST_TIMEOUT', 'MAX_OVERLAP_UNPROVEN']
+          .concat(Array.isArray(prefix.reasons) && prefix.reasons.includes('MAX_OVERLAP_AMBIGUOUS') ? ['MAX_OVERLAP_AMBIGUOUS'] : [])
+      })
+    } else {
+      for (const chat of chats) result.set(chat.pinId, { ...maxPrefetchedFailure(),
+        code: host.status === 'cancelled' ? 'MAX_CANCELLED' : 'MAX_CHAT_TIMEOUT',
+        acquisition: host.status === 'cancelled' ? 'cancelled' : 'error',
+        reasons: [host.status === 'cancelled' ? 'MAX_CANCELLED' : 'MAX_HOST_TIMEOUT'] })
+    }
+    return done()
+  }
+  if (host.status !== 'ok') {
+    notes.push('MAX: host executeJavaScript завершился ошибкой')
+    return done()
+  }
   let payload = null
   try {
-    const raw = await sender.executeJavaScript('window.__chatHubCollectMaxHistory(' + JSON.stringify(maxPrefetchedRequest(chats)) + ')')
-    payload = typeof raw === 'string' ? JSON.parse(raw) : raw
-  } catch { return done() }
-  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.chats)) return done()
+    payload = typeof host.value === 'string' ? JSON.parse(host.value) : host.value
+  } catch {
+    notes.push('MAX: ответ сборщика не распознан (некорректный JSON)')
+    return done()
+  }
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.chats) || payload.runId !== request.runId || payload.generation !== request.generation) {
+    notes.push('MAX: ответ сборщика не распознан или не относится к запуску')
+    return done()
+  }
   // Строки сборщика читаются до разбора чатов: даже при странной записи чата
   // диагностика окна остаётся в отчёте.
   notes.push(...maxCollectorNotes(payload.notes))
@@ -699,21 +1188,36 @@ async function collectMaxPrefetched(sender, chats) {
       : (status === 'error' ? 'MAX_COLLECT_FAILED' : null)
     const entry = {
       messages: Array.isArray(item.messages) ? item.messages : [],
-      // coverage сборщика (full — прошли ленту от начала до низа или дошли до
-      // границы глубины; truncated — упёрлись в 60 шагов или лента исчезла)
-      // передаётся в manifest как есть; старые/неизвестные значения остаются
-      // 'window', чтобы отчёт не обещал лишнего.
-      coverage: item.coverage === 'full' || item.coverage === 'truncated' ? item.coverage : 'window',
+      overlapEvidence: Array.isArray(item.overlapEvidence) ? item.overlapEvidence : [],
+      observationJournal: item.observationJournal && typeof item.observationJournal === 'object' ? item.observationJournal : null,
+      // A MAX DOM edge cannot prove EOF or snapshot consistency.
+      coverage: 'truncated',
+      truncated: true,
+      acquisition: ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(item.acquisition) ? item.acquisition : (status === 'error' ? 'error' : 'unknown'),
+      eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+      snapshot: { proven: false, method: 'unverified_dom' },
+      dimensions: { messages: 'unknown', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' },
+      reasons: Array.isArray(item.reasons) ? item.reasons.filter(reason => [
+        'MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_CUTOFF_UNAVAILABLE',
+        'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE',
+        'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT'
+      ].includes(reason)) : ['MAX_SOURCE_COMPLETENESS_UNPROVEN'],
+      counts: item.counts && typeof item.counts === 'object' ? {
+        saved: Number.isSafeInteger(item.counts.saved) && item.counts.saved >= 0 ? item.counts.saved : 0,
+        excludedAfterCutoff: Number.isSafeInteger(item.counts.excludedAfterCutoff) && item.counts.excludedAfterCutoff >= 0 ? item.counts.excludedAfterCutoff : 0,
+        uncertainTimestamp: Number.isSafeInteger(item.counts.uncertainTimestamp) && item.counts.uncertainTimestamp >= 0 ? item.counts.uncertainTimestamp : 0
+      } : null,
       status,
       code
     }
-    // Диагностика переключения (expected/actual) едет с чатом до моста, чтобы
-    // SWITCH_TIMEOUT в отчёте объяснял, какой чат был открыт на самом деле.
+    // Диагностика переключения (expected/actual/phase) едет с чатом до моста,
+    // чтобы ошибка MAX оставалась разбираемой, а не превращалась в ok.
     if (item.detail && typeof item.detail === 'object') {
       entry.detail = {
         expected: typeof item.detail.expected === 'string' ? item.detail.expected : '',
         actual: typeof item.detail.actual === 'string' ? item.detail.actual : ''
       }
+      if (typeof item.detail.phase === 'string' && item.detail.phase) entry.detail.phase = item.detail.phase
     }
     // DOM-диагностика чтения MAX (капсулы/мета) — только у первого чата; едет
     // до моста, чтобы отчёт выгрузки показывал фактические селекторы, а не догадку.
@@ -723,28 +1227,407 @@ async function collectMaxPrefetched(sender, chats) {
   return done()
 }
 
-// Сбор Telegram через window.__chatHubCollectTelegramHistory: MTProto-коннектор
-// требует api_id/api_hash, поэтому читаем вкладку ChatHub, где сессия уже есть.
-// Сбой сбора не отменяет выгрузку: tg-чаты получают error, остальные идут.
-async function collectTelegramPrefetched(sender, chats) {
+async function collectMaxPrefetched(sender, chats, control, onChat) {
   const result = new Map()
   const notes = []
-  const failure = () => ({ messages: [], coverage: 'window', status: 'error', code: 'TG_COLLECT_FAILED' })
-  const done = () => ({ prefetched: result, notes: notes })
-  for (const chat of chats) result.set(chat.pinId, failure())
-  if (!sender || typeof sender.executeJavaScript !== 'function') return done()
-  let payload = null
-  try {
-    const request = {
-      chats: chats.map(chat => ({ pinId: chat.pinId, url: chat.url, title: chat.title })),
-      timeoutMs: MAX_COLLECT_TIMEOUT_MS,
-      windowStartMs: Date.now() - mcpDepthDays() * 24 * 60 * 60 * 1000
+  if (control) {
+    if (typeof control.runId !== 'string' || !control.runId) control.runId = crypto.randomBytes(16).toString('hex')
+  }
+  if (!control || !Number.isSafeInteger(control.cutoffMs)) {
+    for (const chat of chats) result.set(chat.pinId, { ...maxPrefetchedFailure(), code: 'MAX_CUTOFF_REQUIRED', reasons: ['MAX_CUTOFF_REQUIRED'] })
+    return { prefetched: result, notes: ['MAX: отсутствует общий cutoff запуска'], cancelled: false }
+  }
+  for (const chat of chats) {
+    if (control && control.cancelled) break
+    if (control) control.currentPin = chat.pinId
+    const one = await collectMaxPrefetchedOne(sender, [chat], control)
+    for (const [pinId, entry] of one.prefetched) {
+      result.set(pinId, entry)
+      if (!one.cancelled && control && typeof control.capture === 'function') control.capture(chat, entry)
+      if (!one.cancelled && typeof onChat === 'function') onChat(chat, entry)
     }
-    const raw = await sender.executeJavaScript('window.__chatHubCollectTelegramHistory(' + JSON.stringify(request) + ')')
-    payload = typeof raw === 'string' ? JSON.parse(raw) : raw
-  } catch (error) {
-    const detail = error && error.stack ? String(error.stack) : String(error && error.message || error)
-    notes.push('TG: сборщик вернул ошибку: ' + detail.slice(0, 500))
+    notes.push(...one.notes)
+    if (one.cancelled) break
+  }
+  return { prefetched: result, notes: notes, cancelled: !!(control && control.cancelled) }
+}
+
+function maxPrefetchControl(active) {
+  if (!active.maxControl) active.maxControl = { cancelled: false, cancel: null }
+  return active.maxControl
+}
+
+function mcpPrefetchProgress(active, chats, service) {
+  const key = service + 'Progress'
+  if (!active[key]) active[key] = { done: 0, ok: 0, skipped: 0, errors: 0 }
+  return (chat, prefetched) => {
+    if (mcpExportActive !== active || active.cancelled || active.phase !== 'prefetch' || active.service !== service) return
+    const stats = active[key]
+    stats.done += 1
+    if (prefetched && prefetched.status === 'ok') stats.ok += 1
+    else if (prefetched && prefetched.status === 'skipped') stats.skipped += 1
+    else stats.errors += 1
+    const payload = sanitizeMcpPrefetchProgress(active, {
+      service, pinId: String(chat.pinId), done: stats.done, total: chats.length,
+      ok: stats.ok, skipped: stats.skipped, errors: stats.errors
+    }) || {
+      event: 'prefetch_progress', service, pinId: String(chat.pinId),
+      done: stats.done, total: chats.length, ok: stats.ok, skipped: stats.skipped,
+      errors: stats.errors, current: String(chat.title || '').trim().slice(0, 120) || String(chat.pinId)
+    }
+    sendMcpProgress(payload)
+  }
+}
+
+function maxPrefetchProgress(active, chats) {
+  return mcpPrefetchProgress(active, chats, 'max')
+}
+
+function tgPrefetchProgress(active, chats) {
+  return mcpPrefetchProgress(active, chats, 'tg')
+}
+
+// Сбор Telegram через window.__chatHubCollectTelegramHistory: MTProto-коннектор
+// требует api_id/api_hash, поэтому читаем вкладку ChatHub, где сессия уже есть.
+// Каждый host-вызов получает ровно один pin и тот же watchdog, что MAX.
+function telegramPrefetchedRequest(chat, chatMessageLimit) {
+  const messageLimit = mcpChatMessageLimitValue(chatMessageLimit)
+  return {
+    chats: [{ pinId: chat.pinId, url: chat.url, title: chat.title }],
+    timeoutMs: TG_COLLECT_TIMEOUT_MS,
+    chatTimeoutMs: TG_COLLECT_TIMEOUT_MS,
+    windowStartMs: Date.now() - mcpDepthDays() * 24 * 60 * 60 * 1000,
+    // Main owns aggregate progress when calls are isolated per pin.
+    hostBatch: true,
+    chatMessageLimit: messageLimit,
+    messageLimit
+  }
+}
+
+function telegramPrefetchedFailure(code = 'TG_COLLECT_FAILED', detail) {
+  return {
+    messages: [], coverage: 'window', status: 'error', code,
+    ...(detail && typeof detail === 'object' ? { detail } : {})
+  }
+}
+
+function telegramPrefetchedDetail(value) {
+  if (!value || typeof value !== 'object') return undefined
+  const detail = {}
+  if (typeof value.phase === 'string' && value.phase) detail.phase = value.phase.slice(0, 80)
+  return Object.keys(detail).length ? detail : undefined
+}
+
+// --- Один host-повтор префетч-чата ---
+// TG/MAX собирает окно-оболочка (main), и мост получает уже готовый prefetched-
+// результат: ретрай моста сюда не доходит и помечает RETRY_SKIPPED_PREFETCHED.
+// Поэтому ровно один повтор плавающего сбоя делает host — новым вызовом
+// сборщика для того же пина, а не перечитыванием сломанного состояния.
+const HOST_RETRY_MAX_ATTEMPTS = 3
+const HOST_RETRY_DELAY_MS = 1500
+const HOST_RETRYABLE_PREFETCH_CODES = new Set([
+  'TG_PEER_NOT_READY',
+  'TG_READ_FAILED',
+  'MAX_IDENTITY_CHANGED',
+  'TG_FEED_OWNER_MISMATCH'
+])
+// Осознанно НЕ повторяются: EMPTY_CONFIRMED и CHAT_MESSAGE_LIMIT — не сбой, а
+// подтверждённый пустой чат и метка лимита; отмена — решение пользователя;
+// ошибки записи повтор чтения источника не исправляет; TG_IDENTITY_MISMATCH —
+// жёсткий отказ identity guard, повтор обходил бы его.
+const HOST_RETRY_ONCE_NOTE = 'RETRIED_ONCE'
+const HOST_RETRY_FAILED_TWICE_NOTE = 'RETRY_FAILED_TWICE'
+const HOST_RETRY_SKIPPED_BUDGET_NOTE = 'RETRY_SKIPPED_BUDGET'
+// Минимальный остаток бюджета прогона, при котором повтор ещё имеет смысл.
+const HOST_RETRY_MIN_REMAINING_MS = 5000
+// Watchdog повтора ограничен одним шагом сбора: 65 с — timeoutMs запроса
+// MAX-сборщика, +5 с запаса. Второй вызов не должен удваивать бюджет прогона.
+const HOST_RETRY_MAX_STEP_MS = 65000 + 5000
+
+// Код, при котором host вправе повторить сборку этого чата, или ''.
+// count=0 — только пустая запись: частичный сбой с уже прочитанными
+// сообщениями не повторяется, иначе повтор мог бы потерять принятый префикс.
+function hostRetryablePrefetchedCode(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return ''
+  if (entry.status !== 'error' || entry.acquisition === 'cancelled') return ''
+  const messages = Array.isArray(entry.messages) ? entry.messages : []
+  if (messages.length !== 0) return ''
+  if (entry.count !== undefined && Number(entry.count) !== 0) return ''
+  const code = typeof entry.code === 'string' ? entry.code : ''
+  return HOST_RETRYABLE_PREFETCH_CODES.has(code) ? code : ''
+}
+
+// Ровно одна повторная попытка. collect() обязан заново открыть и перечитать
+// чат. Возвращает запись результата вместе с учётом попыток; исходный код
+// сбоя сохраняется отдельным списком предупреждений, а не подменяет итог.
+async function hostRetryPrefetchedOnce(entry, collect, options = {}) {
+  const now = typeof options.now === 'function' ? options.now : Date.now
+  let attempts = Number.isSafeInteger(options.attempts) ? options.attempts : 1
+  const sourceCode = hostRetryablePrefetchedCode(entry)
+  if (!sourceCode) return { entry, attempts, note: '', retryWarnings: [] }
+  if (options.cancelled === true) return { entry, attempts, note: '', retryWarnings: [] }
+  const deadlineMs = Number.isFinite(options.deadlineMs) ? options.deadlineMs : null
+  const maxAttempts = Number.isSafeInteger(options.maxAttempts)
+    ? Math.min(Math.max(options.maxAttempts, 2), 4)
+    : HOST_RETRY_MAX_ATTEMPTS
+  const warnings = [sourceCode]
+  let last = entry
+  let lastCode = sourceCode
+  while (attempts < maxAttempts) {
+    if (options.cancelled === true) break
+    if (deadlineMs !== null && deadlineMs - now() < HOST_RETRY_MIN_REMAINING_MS) {
+      return { entry: last, attempts, note: HOST_RETRY_SKIPPED_BUDGET_NOTE, retryWarnings: warnings }
+    }
+    if (attempts > 1) await new Promise(resolve => setTimeout(resolve, HOST_RETRY_DELAY_MS))
+    let next = null
+    try { next = await collect() } catch { next = null }
+    attempts += 1
+    if (!next || typeof next !== 'object' || Array.isArray(next)) {
+      last = { ...(last || {}), code: lastCode }
+      continue
+    }
+    if (next.acquisition === 'cancelled' || ['TG_CANCELLED', 'MAX_CANCELLED', 'EXPORT_CANCELLED'].includes(next.code)) {
+      return { entry: next, attempts, note: '', retryWarnings: [], cancelled: true }
+    }
+    if (next.status === 'ok') {
+      return { entry: next, attempts, note: HOST_RETRY_ONCE_NOTE, retryWarnings: warnings }
+    }
+    lastCode = typeof next.code === 'string' && next.code ? next.code : sourceCode
+    last = { ...next, code: lastCode }
+    if (!HOST_RETRYABLE_PREFETCH_CODES.has(lastCode)) break
+  }
+  return { entry: last, attempts, note: HOST_RETRY_FAILED_TWICE_NOTE, retryWarnings: warnings }
+}
+
+// attempts/note/retryWarnings доходят до отчёта через запись чата: мост для
+// prefetched-чата их не знает, поэтому host переносит их на итоговый entry.
+function applyHostRetryRecords(result, records) {
+  if (!result || !Array.isArray(result.chats) || !records || typeof records.get !== 'function' || !records.size) return result
+  for (const chat of result.chats) {
+    const record = records.get(String(chat && chat.pinId))
+    if (!record || typeof record !== 'object') continue
+    if (Number.isSafeInteger(record.attempts) && record.attempts >= 1) chat.attempts = record.attempts
+    if (typeof record.note === 'string' && record.note) chat.note = record.note
+    if (Array.isArray(record.retryWarnings) && record.retryWarnings.length) chat.retryWarnings = record.retryWarnings.slice()
+  }
+  return result
+}
+
+// Свежий control повтора: тот же запуск (runId/cutoff/лимит), но без capture и
+// прогресса — уведомления и файл остаются однократными.
+function hostRetryPrefetchControl(control) {
+  return {
+    schemaVersion: 2,
+    scope: 'all_history',
+    cutoffMs: control.cutoffMs,
+    runId: control.runId,
+    chatMessageLimit: control.chatMessageLimit,
+    exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs: control.cutoffMs, runId: control.runId, chatMessageLimit: control.chatMessageLimit },
+    cancelled: false,
+    cancel: null
+  }
+}
+
+function hostRetryCancelledEntry() {
+  return { messages: [], coverage: 'truncated', truncated: true, status: 'error', acquisition: 'cancelled',
+    code: 'EXPORT_CANCELLED', reasons: ['SOURCE_CANCELLED'] }
+}
+
+// Only these fixed diagnostic identifiers may cross the TG host boundary.
+// A code is a label, not proof of origin; identity/owner checks stay atomic.
+const TG_PREFETCH_CODES = new Set([
+  'TG_INVALID_REQUEST', 'TG_CANCELLED', 'TG_TIMEOUT', 'TG_READ_FAILED',
+  'TG_IDENTITY_MISMATCH', 'TG_INITIAL_EMPTY_GRACE_EXHAUSTED', 'TG_INVALID_MESSAGE',
+  'TG_ID_VERSION_CONFLICT', 'TG_ID_MISSING', 'TG_NO_PROGRESS', 'TG_SCROLL_FAILED',
+  'TG_DRIVER_FAILED', 'TG_ENGINE_FAILED', 'TG_PREVIOUS_SCROLL_PENDING',
+  'TG_VIEW_NOT_READY', 'TG_RUN_MISMATCH', 'TG_WIRE_FAILED', 'TG_HOST_TIMEOUT',
+  'TG_HOST_FAILED', 'TG_WIRE_INVALID', 'TG_WIRE_SEQUENCE', 'TG_MESSAGE_LIMIT',
+  // Real TG outcomes seen live: a specific cause must survive the host boundary
+  // instead of collapsing to TG_WIRE_FAILED / SOURCE_ERROR.
+  'TG_FEED_OWNER_MISMATCH', 'TG_FEED_CONTENT_CHANGED', 'TG_PEER_NOT_READY',
+  'TG_CHAT_EMPTY_DEACTIVATED', 'TG_CHAT_UNAVAILABLE',
+  // Верх загруженной ленты — штатное завершение, а не сбой канала.
+  'TG_TOP_REACHED',
+  'SOURCE_PARTIAL', 'HISTORY_EMPTY'
+])
+function telegramPrefetchedSafeReasons(value) {
+  try {
+    const input = value && value.reasons
+    if (!Array.isArray(input) || input.length === 0) return ['TG_WIRE_FAILED']
+    const result = []
+    let unexpected = input.length > 32
+    for (let i = 0; i < Math.min(input.length, 32); i += 1) {
+      const reason = input[i]
+      if (typeof reason === 'string' && TG_PREFETCH_CODES.has(reason)) {
+        if (!result.includes(reason)) result.push(reason)
+      } else unexpected = true
+    }
+    if (unexpected && !result.includes('TG_WIRE_FAILED')) result.push('TG_WIRE_FAILED')
+    return result.length ? result : ['TG_WIRE_FAILED']
+  } catch (e) { return ['TG_WIRE_FAILED'] }
+}
+function telegramPrefetchedSafeCounts(value) {
+  const result = {}
+  try {
+    const counts = value && value.counts
+    if (!counts || typeof counts !== 'object' || Array.isArray(counts)) return result
+    for (const name of ['emitted', 'undated', 'excludedAfterCutoff', 'unidentifiedObservations']) {
+      const n = counts[name]
+      if (Number.isSafeInteger(n) && n >= 0) result[name] = n
+    }
+  } catch (e) { return {} }
+  return result
+}
+function telegramPrefetchedSafeDimensions(value) {
+  const result = { messages: 'unknown', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' }
+  try {
+    const dimensions = value && value.dimensions
+    if (!dimensions || typeof dimensions !== 'object' || Array.isArray(dimensions)) return result
+    for (const name of Object.keys(result)) {
+      const item = dimensions[name]
+      if (['unknown', 'partial', 'unsupported', 'not_collected'].includes(item)) result[name] = item
+    }
+  } catch (e) { return { messages: 'unknown', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' } }
+  return result
+}
+
+async function telegramPrefetchedAllHistory(sender, chat, control) {
+  const spec = control && control.exportRequest
+  const messages = []
+  const map = new Map()
+  const notes = []
+  const pinId = chat.pinId
+  const entry = (acquisition, code, extra = {}) => ({
+    messages, status: messages.length ? 'ok' : 'error', coverage: 'truncated', truncated: true,
+    acquisition, code, scope: 'all_history', runId: spec && spec.runId, cutoffMs: spec && spec.cutoffMs,
+    eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+    snapshot: { proven: false, method: 'unverified_dom' }, ...extra
+  })
+  const done = (acquisition, code, extra = {}) => {
+    const safeCode = typeof code === 'string' && TG_PREFETCH_CODES.has(code) ? code : 'TG_WIRE_FAILED'
+    map.set(pinId, entry(acquisition, safeCode, { reasons: [safeCode], ...extra }))
+    return { prefetched: map, notes, cancelled: acquisition === 'cancelled' }
+  }
+  if (!sender || typeof sender.executeJavaScript !== 'function' || !spec || spec.schemaVersion !== 2 ||
+      spec.scope !== 'all_history' || !Number.isSafeInteger(spec.cutoffMs) || typeof spec.runId !== 'string' || !spec.runId) {
+    return done('error', 'TG_INVALID_REQUEST')
+  }
+  const messageLimit = mcpChatMessageLimitValue(spec.chatMessageLimit)
+  const base = { schemaVersion: 2, scope: 'all_history', cutoffMs: spec.cutoffMs, runId: spec.runId,
+    chats: [{ pinId, url: chat.url, title: chat.title }], hostBatch: true,
+    // Терпеливое открытие peer: бюджет по умолчанию 25 с, конфигурируется.
+    peerReadyMs: mcpTgPeerReadyMs(),
+    // chatMessageLimit — параметр запуска; messageLimit — имя поля в TG-wire.
+    chatMessageLimit: messageLimit, messageLimit }
+  const script = value => 'window.__chatHubCollectTelegramHistory(' + JSON.stringify(value) + ')'
+  const cancelGuest = () => {
+    try { Promise.resolve(sender.executeJavaScript(script({ ...base, action: 'cancel' }))).catch(() => {}) } catch (e) {}
+  }
+  let ack = 0
+  let action = 'start'
+  for (;;) {
+    if (control && control.cancelled) { cancelGuest(); return done('cancelled', 'TG_CANCELLED') }
+    // Start may legitimately wait for a slow peer; the host watchdog must cover
+    // the configured peer budget instead of cutting it at the base timeout.
+    const hostBudget = action === 'start' ? TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() : TG_COLLECT_TIMEOUT_MS
+    const host = await mcpHostExecuteJavaScript(sender, script({ ...base, action, ack }), hostBudget, control)
+    if (host.status !== 'ok') {
+      cancelGuest()
+      if (host.status === 'cancelled') { if (control) control.cancelled = true; return done('cancelled', 'TG_CANCELLED') }
+      return done(messages.length ? 'partial' : 'error', host.status === 'timeout' ? 'TG_HOST_TIMEOUT' : 'TG_HOST_FAILED')
+    }
+    let payload
+    try { payload = typeof host.value === 'string' ? JSON.parse(host.value) : host.value } catch (e) { payload = null }
+    try {
+      if (!payload || payload.runId !== spec.runId || (payload.cutoffMs !== undefined && payload.cutoffMs !== spec.cutoffMs)) {
+        cancelGuest(); return done(messages.length ? 'partial' : 'error', 'TG_WIRE_INVALID')
+      }
+      const wireError = payload.error
+      if (wireError) {
+        // The wire may name any fixed TG diagnostic; unknown text still collapses.
+        const code = typeof wireError === 'string' && TG_PREFETCH_CODES.has(wireError) ? wireError : 'TG_WIRE_FAILED'
+        cancelGuest(); return done(messages.length ? 'partial' : 'error', code)
+      }
+      // Подтверждённый пустой чат: сервер вернул деактивированную группу без
+      // сообщений. Это не ошибка и не файл — отдельная запись ok/empty.
+      if (payload.empty && payload.empty.code === 'TG_CHAT_EMPTY_DEACTIVATED') {
+        const emptyCode = 'TG_CHAT_EMPTY_DEACTIVATED'
+        map.set(pinId, {
+          messages: [], status: 'ok', count: 0, coverage: 'empty', empty: true, code: emptyCode,
+          acquisition: 'unknown', counts: { emitted: 0, undated: 0 },
+          dimensions: telegramPrefetchedSafeDimensions(null),
+          scope: 'all_history', runId: spec.runId, cutoffMs: spec.cutoffMs,
+          eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+          snapshot: { proven: false, method: 'unverified_dom' }
+        })
+        return { prefetched: map, notes, cancelled: false }
+      }
+      const batch = payload.batch
+      if (batch) {
+        const seq = batch.seq
+        const rawMessages = batch.messages
+        if (!Number.isSafeInteger(seq) || !Array.isArray(rawMessages) || seq !== ack + 1) {
+          cancelGuest(); return done(messages.length ? 'partial' : 'error', 'TG_WIRE_SEQUENCE')
+        }
+        // Non-JSON synthetic objects can contain getters or cycles. Clone before
+        // accepting the batch so an invalid later batch cannot corrupt the prefix.
+        const incoming = typeof host.value === 'string' ? rawMessages : JSON.parse(JSON.stringify(rawMessages))
+        if (!Array.isArray(incoming) || incoming.some(item => !item || typeof item !== 'object' || Array.isArray(item))) {
+          cancelGuest(); return done(messages.length ? 'partial' : 'error', 'TG_WIRE_INVALID')
+        }
+        for (const message of incoming) messages.push(message)
+        ack = seq
+        if (control && typeof control.capture === 'function') {
+          control.capture(chat, entry('partial', 'TG_HOST_TIMEOUT', { reasons: ['TG_HOST_TIMEOUT'], messages: messages.slice() }))
+        }
+      } else if (payload.result) {
+        const value = payload.result
+        const requestedAcquisition = value.acquisition
+        const acquisition = ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(requestedAcquisition) ? requestedAcquisition : 'unknown'
+        const reasons = telegramPrefetchedSafeReasons(value)
+        return done(acquisition, reasons[0], {
+          counts: telegramPrefetchedSafeCounts(value), reasons, dimensions: telegramPrefetchedSafeDimensions(value),
+          ...(acquisition === 'limited' ? { limited: true, messageLimit } : {}),
+          eof: { proven: false, method: 'unverified_dom', contractVersion: null }, snapshot: { proven: false, method: 'unverified_dom' }
+        })
+      } else if (!payload.pending) {
+        cancelGuest(); return done(messages.length ? 'partial' : 'error', 'TG_WIRE_INVALID')
+      }
+    } catch (e) {
+      cancelGuest(); return done(messages.length ? 'partial' : 'error', 'TG_WIRE_INVALID')
+    }
+    action = 'poll'
+  }
+}
+
+async function collectTelegramPrefetchedOne(sender, chat, control) {
+  return telegramPrefetchedAllHistory(sender, chat, control)
+}
+
+async function collectTelegramPrefetchedOneLegacy(sender, chat, control) {
+  const result = new Map([[chat.pinId, telegramPrefetchedFailure()]])
+  const notes = []
+  const done = () => ({ prefetched: result, notes, cancelled: !!(control && control.cancelled) })
+  if (!sender || typeof sender.executeJavaScript !== 'function') return done()
+  const request = telegramPrefetchedRequest(chat, control && control.chatMessageLimit)
+  const script = 'window.__chatHubCollectTelegramHistory(' + JSON.stringify(request) + ')'
+  const host = await mcpHostExecuteJavaScript(sender, script, TG_COLLECT_TIMEOUT_MS, control)
+  if (host.status === 'cancelled') {
+    if (control) control.cancelled = true
+    return done()
+  }
+  if (host.status === 'timeout') {
+    result.set(chat.pinId, telegramPrefetchedFailure('TG_CHAT_TIMEOUT', { phase: 'host_execute' }))
+    return done()
+  }
+  if (host.status !== 'ok') {
+    result.set(chat.pinId, telegramPrefetchedFailure('TG_COLLECT_FAILED', { phase: 'host_execute' }))
+    notes.push('TG: host executeJavaScript завершился ошибкой')
+    return done()
+  }
+  let payload = null
+  try { payload = typeof host.value === 'string' ? JSON.parse(host.value) : host.value } catch {
+    notes.push('TG: ответ сборщика не распознан (некорректный JSON)')
     return done()
   }
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.chats)) {
@@ -752,21 +1635,48 @@ async function collectTelegramPrefetched(sender, chats) {
     return done()
   }
   notes.push(...maxCollectorNotes(payload.notes))
-  for (const item of payload.chats) {
-    if (!item || typeof item !== 'object' || !result.has(item.pinId)) continue
-    const status = item.status === 'ok' || item.status === 'skipped' || item.status === 'error' ? item.status : 'error'
-    const code = typeof item.code === 'string' && item.code
-      ? item.code
-      : (status === 'error' ? 'TG_COLLECT_FAILED' : null)
-    result.set(item.pinId, {
-      messages: Array.isArray(item.messages) ? item.messages : [],
-      coverage: item.coverage === 'full' || item.coverage === 'truncated' ? item.coverage : 'window',
-      status,
-      code
-    })
+  const item = payload.chats.find(value => value && typeof value === 'object' && String(value.pinId) === String(chat.pinId))
+  if (!item) return done()
+  const status = item.status === 'ok' || item.status === 'skipped' || item.status === 'error' ? item.status : 'error'
+  const code = typeof item.code === 'string' && item.code
+    ? item.code
+    : (status === 'error' ? 'TG_COLLECT_FAILED' : null)
+  const entry = {
+    messages: Array.isArray(item.messages) ? item.messages : [],
+    coverage: item.coverage === 'full' || item.coverage === 'truncated' ? item.coverage : 'window',
+    status,
+    code
   }
+  const detail = telegramPrefetchedDetail(item.detail)
+  if (detail) entry.detail = detail
+  result.set(chat.pinId, entry)
   return done()
 }
+
+async function collectTelegramPrefetched(sender, chats, control, onChat) {
+  const result = new Map()
+  const notes = []
+  for (const chat of chats) {
+    if (control && control.cancelled) break
+    if (control) control.currentPin = chat.pinId
+    const one = await collectTelegramPrefetchedOne(sender, chat, control)
+    for (const [pinId, entry] of one.prefetched) {
+      result.set(pinId, entry)
+      if (!one.cancelled && control && typeof control.capture === 'function') control.capture(chat, entry)
+      if (!one.cancelled && typeof onChat === 'function') onChat(chat, entry)
+    }
+    notes.push(...one.notes)
+    if (one.cancelled) break
+  }
+  return { prefetched: result, notes, cancelled: !!(control && control.cancelled) }
+}
+
+function tgPrefetchControl(active) {
+  if (!active.tgControl) active.tgControl = { cancelled: false, cancel: null }
+  return active.tgControl
+}
+
+
 
 // последняя непустая строка stdout — отчёт моста; мусор в stdout разбор не ломает
 function parseMcpReport(stdout) {
@@ -840,7 +1750,13 @@ function killMcpTree(child) {
   return killed
 }
 
-function runMcpBridge(manifestPath, exportDir, registryPath, ydxToken) {
+function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLimit) {
+  const generation = mcpExportActive
+  // Явный параметр запуска главнее manifest/конфига; мост получает и
+  // --chat-limit (приоритет у CLI), и env-дубль для совместимости.
+  const effectiveLimit = Number.isSafeInteger(chatMessageLimit) && chatMessageLimit >= MCP_CHAT_MESSAGE_LIMIT_MIN && chatMessageLimit <= MCP_CHAT_MESSAGE_LIMIT_MAX
+    ? chatMessageLimit
+    : mcpChatMessageLimitValue(manifest && manifest.chatMessageLimit)
   return new Promise(resolve => {
     let child
     try {
@@ -848,16 +1764,18 @@ function runMcpBridge(manifestPath, exportDir, registryPath, ydxToken) {
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
       delete env[YANDEX_TOKEN_ENV]
       if (typeof ydxToken === 'string' && ydxToken !== '') env[YANDEX_TOKEN_ENV] = ydxToken
+      env.CHATHUB_CHAT_MESSAGE_LIMIT = String(effectiveLimit)
       child = spawn(process.execPath, [
         mcpBridgePath(),
-        '--manifest', manifestPath,
+        '--manifest', '-',
         '--out', exportDir,
-        '--registry', registryPath
+        '--registry', registryPath,
+        '--chat-limit', String(effectiveLimit)
       ], {
         env,
         shell: false,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['pipe', 'pipe', 'pipe']
       })
     } catch {
       resolve({ ok: false, code: 'EXPORT_FAILED' })
@@ -886,13 +1804,17 @@ function runMcpBridge(manifestPath, exportDir, registryPath, ydxToken) {
         if (line) emitMcpProgressLine(line)
       }
     }
-    child.stdout.on('data', chunk => { state.stdout += String(chunk) })
+    child.stdout.on('data', chunk => { if (!state.finished && mcpExportActive === generation) state.stdout += String(chunk) })
     child.stderr.on('data', chunk => {
+      if (state.finished || mcpExportActive !== generation) return
       state.stderr += String(chunk)
       drainStderr()
     })
     child.on('error', () => finish({ ok: false, code: 'EXPORT_FAILED' }))
+    child.stdin.on('error', () => { if (!state.finished) { killMcpTree(child); finish({ ok: false, code: 'EXPORT_FAILED' }) } })
+    try { child.stdin.end(JSON.stringify(manifest)) } catch { killMcpTree(child); finish({ ok: false, code: 'EXPORT_FAILED' }) }
     child.on('close', () => {
+      if (state.finished || mcpExportActive !== generation) return
       drainStderr()
       const rest = state.stderr.trim()
       if (rest) emitMcpProgressLine(rest)
@@ -901,8 +1823,19 @@ function runMcpBridge(manifestPath, exportDir, registryPath, ydxToken) {
   })
 }
 
+function qaMvpIsTargetDev() {
+  const norm = p => path.resolve(p).toLowerCase()
+  return !!process.env.CHATHUB_DEV_DATA && norm(__dirname) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/source") && norm(process.env.CHATHUB_DEV_DATA) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") && norm(app.getPath('userData')) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") && norm(app.getPath('sessionData')) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") && norm(process.env.CHATHUB_MCP_REGISTRY || '.') === norm(path.join("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile", 'qa-mcp-registry.json'))
+}
+
 ipcMain.handle('mcp:choose-dir', async event => {
   requireShellSender(event)
+  if (process.env.CHATHUB_DEV_DATA) {
+    if (!qaMvpIsTargetDev()) return { ok: false, code: 'QA_DISABLED' }
+    const fixed = "C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2/output"
+    try { if (fs.lstatSync(fixed).isSymbolicLink() || path.resolve(fs.realpathSync(fixed)).toLowerCase() !== path.resolve(fixed).toLowerCase() || !fs.statSync(fixed).isDirectory()) return { ok: false, code: 'QA_PATH_INVALID' } } catch { return { ok: false, code: 'QA_PATH_INVALID' } }
+    return { canceled: false, path: fixed }
+  }
   const options = { properties: ['openDirectory', 'createDirectory'] }
   let result
   try {
@@ -919,6 +1852,14 @@ ipcMain.handle('mcp:choose-dir', async event => {
 
 ipcMain.handle('mcp:open-dir', async event => {
   requireShellSender(event)
+  if (process.env.CHATHUB_DEV_DATA) {
+    if (!qaMvpIsTargetDev()) return { ok: false, code: 'QA_DISABLED' }
+    const fixed = "C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2/output"
+    try {
+      if (path.resolve(String(config.mcpExportDir || '.')).toLowerCase() !== path.resolve(fixed).toLowerCase() || fs.lstatSync(fixed).isSymbolicLink() || path.resolve(fs.realpathSync(fixed)).toLowerCase() !== path.resolve(fixed).toLowerCase() || !fs.statSync(fixed).isDirectory()) return { ok: false, code: 'QA_PATH_INVALID' }
+      return await shell.openPath(fixed) ? { ok: false, code: 'OPEN_DIR_FAILED' } : { ok: true }
+    } catch { return { ok: false, code: 'OPEN_DIR_FAILED' } }
+  }
   // Путь renderer не передаёт: открываем только сохранённую папку выгрузки.
   // Не создаём её и не открываем профиль — при отсутствии честно говорим код.
   const exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
@@ -983,6 +1924,7 @@ function mcpFailure(error, fallback) {
 
 ipcMain.handle('mcp:connector-install', async (event, service) => {
   requireShellSender(event)
+  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
   // Яндекс-коннектор живёт в разрешённой интеграции, но probe без токена не
   // имеет смысла: коннектор не запускаем вовсе.
@@ -1011,6 +1953,7 @@ ipcMain.handle('mcp:connector-install', async (event, service) => {
 
 ipcMain.handle('mcp:connector-connect', async (event, service) => {
   requireShellSender(event)
+  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
   let ydxToken = null
   if (service === 'ydx') {
@@ -1054,6 +1997,7 @@ ipcMain.handle('mcp:connector-connect', async (event, service) => {
 
 ipcMain.handle('mcp:probe', async (event, service) => {
   requireShellSender(event)
+  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
   let modules
   try { modules = mcpConnectorModules() } catch { return { ok: false, code: 'PROBE_FAILED' } }
@@ -1080,70 +2024,318 @@ ipcMain.handle('mcp:probe', async (event, service) => {
   }
 })
 
-ipcMain.handle('mcp:export', async event => {
+// Process-local batch selection is available only to the verified DEV instance.
+function qaVisibleTgManifest(request, exportDir, cutoffMs, runId) {
+  if (!qaMvpIsTargetDev() || process.env.CHATHUB_QA_EXPLICIT_MM_TEST || config.mcpExportAll !== false) return { ok: false, code: 'QA_SCOPE_BLOCKED' }
+  try {
+    const full = mcpModules().plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, exportAll: true })
+    return require('./qa-tg-scope.cjs').selectOneTelegram(full, config.pinned, request, { dev: true, all: false, filter: false })
+  } catch { return { ok: false, code: 'QA_SCOPE_PLAN_FAILED' } }
+}
+
+ipcMain.handle('mcp:qa-tg-plan', (event, request) => {
   requireShellSender(event)
-  // аргументы renderer'а (пути, глубина, список чатов) не читаются вовсе
-  if (mcpExportState) return { ok: false, code: 'EXPORT_BUSY' }
-  const exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
+  if (mcpExportState || mcpExportActive) return { ok: false, code: 'QA_SCOPE_BUSY' }
+  const checked = qaVisibleTgManifest(request, '', Date.now(), 'qa-preview')
+  if (!checked.ok) return { ok: false, code: checked.code }
+  const chats = checked.manifest.chats
+  return { ok: true, total: chats.length, counts: Object.fromEntries(['mm', 'max', 'ydx', 'tg'].map(s => [s, chats.filter(c => c.service === s).length])) }
+})
+
+function qaSelectExportBatch(manifest, service, indices) {
+  if (!['mm', 'ydx', 'max', 'tg'].includes(service) || !/^(0|[1-9]\d*)(,(0|[1-9]\d*))*$/.test(indices || '')) throw new Error('QA_BATCH_INVALID')
+  const selected = indices.split(',').map(Number)
+  const candidates = manifest.chats.filter(chat => chat && chat.service === service)
+  if (new Set(selected).size !== selected.length || selected.some(i => !Number.isSafeInteger(i) || i >= candidates.length)) throw new Error('QA_BATCH_INVALID')
+  const chats = selected.map(i => candidates[i])
+  return { ...manifest, chats, selectedChats: chats, skipped: [] }
+}
+
+ipcMain.handle('mcp:export', async (event, qaScope) => {
+  requireShellSender(event)
+  // Второй аргумент IPC — параметры запуска renderer'а. QA-precheck одного
+  // Telegram-чата остаётся только у mode='one-tg'; повтор ошибок
+  // (mode='pins' + pinIds) — обычная выгрузка по подмножеству плана.
+  const exportRequest = qaScope && typeof qaScope === 'object' && !Array.isArray(qaScope) ? qaScope : null
+  const qaRequest = exportRequest && exportRequest.mode === 'one-tg' ? exportRequest : null
+  if (process.env.CHATHUB_DEV_DATA) {
+    const norm = p => path.resolve(p).toLowerCase()
+    if (norm(__dirname) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/source") || norm(process.env.CHATHUB_DEV_DATA) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") || norm(app.getPath('userData')) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") || norm(app.getPath('sessionData')) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") || norm(process.env.CHATHUB_MCP_REGISTRY || '.') !== norm(path.join("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile", 'qa-mcp-registry.json'))) return { ok: false, code: 'QA_DISABLED' }
+    const root = "C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2"
+    try {
+      for (const part of [root, path.join(root, 'manifest'), path.join(root, 'output')]) {
+        if (fs.lstatSync(part).isSymbolicLink() || norm(fs.realpathSync(part)) !== norm(part) || !fs.statSync(part).isDirectory()) return { ok: false, code: 'QA_PATH_INVALID' }
+      }
+    } catch { return { ok: false, code: 'QA_PATH_INVALID' } }
+  }
+  // аргументы renderer'а (пути, глубина, список чатов) не читаются вовсе;
+  // из запроса берётся только явный chatMessageLimit.
+  if (mcpExportState || mcpExportActive) return { ok: false, code: 'EXPORT_BUSY' }
+  if (qaRequest) {
+    const precheck = qaVisibleTgManifest(qaRequest, '', Date.now(), 'qa-precheck')
+    if (!precheck.ok) return { ok: false, code: precheck.code }
+  }
+  let exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
+  if (process.env.CHATHUB_DEV_DATA) {
+    try { exportDir = fs.mkdtempSync(path.join("C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2", 'output', 'run-')) }
+    catch { return { ok: false, code: 'QA_PATH_INVALID' } }
+  }
   if (!exportDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
   if (mcpExportDirIsForbidden(exportDir)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
+  // Явный chatMessageLimit из запроса главнее конфига; отсутствие ключа = 200.
+  const chatMessageLimitInfo = mcpChatMessageLimit(exportRequest && Object.prototype.hasOwnProperty.call(exportRequest, 'chatMessageLimit') ? exportRequest.chatMessageLimit : undefined)
+  const chatMessageLimit = chatMessageLimitInfo.value
   let modules
   try { modules = mcpModules() } catch { return { ok: false, code: 'EXPORT_FAILED' } }
-  const manifest = modules.plan.buildManifest(config.pinned || [], { exportDir, depthDays: mcpDepthDays(), now: new Date(), exportAll: config.mcpExportAll === true })
+  // Повтор только упавших чатов: mode='pins' сужает уже проверенный план.
+  // Пустой или мусорный список — безопасный отказ без запуска моста; обычный
+  // запуск (mode отсутствует) и ALL идут прежним путём.
+  const pinsMode = !!exportRequest && exportRequest.mode === 'pins'
+  const pinsWanted = pinsMode ? modules.plan.normalizePinIds(exportRequest.pinIds) : []
+  if (pinsMode && !pinsWanted.length) return { ok: false, code: 'PINS_EMPTY' }
+  const cutoffMs = Date.now()
+  const runId = crypto.randomBytes(16).toString('hex')
+  let manifest = modules.plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, exportAll: config.mcpExportAll === true })
+  if (pinsMode) {
+    const selected = modules.plan.selectPins(manifest, pinsWanted)
+    if (!selected.ok) return { ok: false, code: selected.code }
+    manifest = selected.manifest
+  }
+  // Temporary, visibly labelled two-chat DEV verification only; removed after the test.
+  if (qaRequest) {
+    const checked = qaVisibleTgManifest(qaRequest, exportDir, cutoffMs, runId)
+    if (!checked.ok) return { ok: false, code: checked.code }
+    manifest = checked.manifest
+  }
+  // Предел сообщений на чат — часть контракта запуска: уходит в мост,
+  // в TG/MAX-запросы и остаётся в manifest для prefetched/report-пути.
+  manifest.chatMessageLimit = chatMessageLimit
+  if (process.env.CHATHUB_QA_EXPLICIT_MM_TEST === '1') {
+    if (!qaMvpIsTargetDev() || config.mcpExportAll !== true) return { ok: false, code: 'QA_BATCH_INVALID' }
+    manifest = qaSelectExportBatch(manifest, 'mm', '1,7')
+  }
+  // User export always uses the visible selection, never QA batch variables.
   if (!manifest.chats.length) return { ok: false, code: 'NO_PROJECTS', skipped: manifest.skipped }
   if (!fs.existsSync(mcpBridgePath())) return { ok: false, code: 'BRIDGE_MISSING' }
-  // MAX собирается в том же окне, где пользователь залогинен. Сбой сбора не
-  // отменяет выгрузку: MAX-чаты получают error, MM идёт своим коннектором.
-  const maxChats = manifest.chats.filter(chat => chat && chat.service === 'max')
-  if (maxChats.length) {
-    const run = await mcpPrefetchRun(collectMaxPrefetched(event.sender, maxChats), MAX_PREFETCH_TOTAL_MS)
-    if (run.status === 'cancelled') return { ok: false, code: 'EXPORT_CANCELLED' }
-    const collected = run.status === 'ok' && run.value
-      ? run.value
-      : { prefetched: new Map(), notes: ['MAX: сбор не уложился в отведённое время'] }
-    for (const chat of maxChats) {
-      chat.prefetched = collected.prefetched.get(chat.pinId) || maxPrefetchedFailure()
-    }
-    // Строки сборщика — отдельным полем manifest: мост кладёт их в report.notes.
-    if (collected.notes.length) manifest.maxNotes = collected.notes
+  // MAX/TG-префетч идёт в том же shell renderer, который вызвал экспорт.
+  // Активность фиксируем до первого executeJavaScript, чтобы IPC-событие нельзя
+  // было принять вне запуска и чтобы второй экспорт не пересёкся с первым.
+  const active = { phase: 'prefetch', service: '', chats: manifest.chats, runId, cutoffMs, scope: 'all_history', chatMessageLimit }
+  mcpExportActive = active
+  exportAudioStates = muteAllGuestsForExport()
+  mcpPrefetchRetryRecords.clear()
+  try { event.sender.send('mcp:progress', { event: 'export_started', runId, cutoffMs }) } catch {}
+  const selectedChats = manifest.chats.slice()
+  const plannerSkipped = Array.isArray(manifest.skipped) ? manifest.skipped.slice() : []
+  const aggregate = { files: [], chats: [], errors: [], notes: [], fileOutcomes: [], warnings: [] }
+  // Недопустимый лимит не приводится молча: отчёт получает безопасный код.
+  if (chatMessageLimitInfo.warning) aggregate.warnings.push(chatMessageLimitInfo.warning)
+  const batchError = (chat, code) => {
+    aggregate.chats.push({ pinId: chat.pinId, title: chat.title || '', service: chat.service, status: 'error', code, count: 0, undated: 0, coverage: 'truncated', acquisition: code === 'EXPORT_CANCELLED' ? 'cancelled' : 'error', complete: false })
+    aggregate.errors.push({ code, message: 'Чат не обработан' })
   }
-  // Telegram собирается так же — из вкладки, где пользователь уже вошёл.
-  const tgChats = manifest.chats.filter(chat => chat && chat.service === 'tg')
-  if (tgChats.length) {
-    const run = await mcpPrefetchRun(collectTelegramPrefetched(event.sender, tgChats), TG_PREFETCH_TOTAL_MS)
-    if (run.status === 'cancelled') return { ok: false, code: 'EXPORT_CANCELLED' }
-    const collected = run.status === 'ok' && run.value
-      ? run.value
-      : { prefetched: new Map(), notes: ['TG: сбор не уложился в отведённое время'] }
-    for (const chat of tgChats) {
-      chat.prefetched = collected.prefetched.get(chat.pinId)
-        || { messages: [], coverage: 'window', status: 'error', code: 'TG_COLLECT_FAILED' }
-    }
-    if (collected.notes.length) manifest.maxNotes = (manifest.maxNotes || []).concat(collected.notes)
+  const acceptBatch = (chat, result) => {
+    if (result && Array.isArray(result.files)) aggregate.files.push(...result.files)
+    if (result && Array.isArray(result.fileOutcomes)) aggregate.fileOutcomes.push(...result.fileOutcomes)
+    if (result && Array.isArray(result.warnings)) aggregate.warnings.push(...result.warnings)
+    if (result && Array.isArray(result.notes)) aggregate.notes.push(...result.notes)
+    if (result && Array.isArray(result.errors)) aggregate.errors.push(...result.errors)
+    const entries = result && Array.isArray(result.chats) ? result.chats : []
+    if (entries.length === 1 && String(entries[0].pinId) === String(chat.pinId) && entries[0].service === chat.service) aggregate.chats.push(entries[0])
+    else batchError(chat, result && ['EXPORT_TIMEOUT', 'EXPORT_CANCELLED', 'EXPORT_FAILED'].includes(result.code) ? result.code : 'EXPORT_BATCH_FAILED')
   }
-  // Токен Яндекса нужен только при наличии ydx-чатов. Ошибка чтения не
-  // блокирует выгрузку: MM/MAX идут как обычно, ydx-чаты получат TOKEN_MISSING.
-  let ydxToken = ''
-  if (manifest.chats.some(chat => chat && chat.service === 'ydx')) {
-    ydxToken = await readYandexToken()
-  }
-  let registryPath = ''
-  try { registryPath = modules.registry.defaultRegistryPath() } catch { registryPath = '' }
-  let manifestPath = ''
   try {
-    manifestPath = writeMcpManifest(manifest)
-    return await runMcpBridge(manifestPath, exportDir, registryPath, ydxToken)
-  } catch {
-    return { ok: false, code: 'EXPORT_FAILED' }
+    for (let batchIndex = 0; batchIndex < selectedChats.length; batchIndex++) {
+      const selected = selectedChats[batchIndex]
+      if (active.cancelled) { batchError(selected, 'EXPORT_CANCELLED'); continue }
+      manifest = { ...manifest, chats: [selected], selectedChats: [selected], skipped: [], maxNotes: [], batchStart: batchIndex + 1 }
+      active.phase = 'prefetch'
+      active.service = ''
+      try {
+    // MAX собирается в том же окне, где пользователь залогинен. Сбой сбора не
+    // отменяет выгрузку: MAX-чаты получают error, MM идёт своим коннектором.
+    const maxChats = manifest.chats.filter(chat => chat && chat.service === 'max')
+    if (maxChats.length) {
+      active.service = 'max'
+      const control = maxPrefetchControl(active)
+      const checkpoint = new Map()
+      Object.assign(control, { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit, exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit } })
+      // Дедлайн прогона для host-повтора: остаток бюджета проверяется перед
+      // вторым вызовом сборщика.
+      const maxRetryDeadlineMs = Date.now() + MAX_PREFETCH_TOTAL_MS
+      const maxPublicEntry = entry => {
+        const source = entry && typeof entry === 'object' ? entry : maxPrefetchedFailure()
+        const safeReasons = ['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS', 'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE', 'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT', 'MAX_HOST_TIMEOUT', 'MAX_HOST_FAILED', 'MAX_CANCELLED', 'MAX_CUTOFF_REQUIRED', 'MAX_JOURNAL_NOT_PERSISTED', 'MAX_AFTER_CUTOFF_EXCLUDED', 'MAX_REQUEST_INVALID', 'MAX_VIEW_MISSING', 'MAX_SESSION_LOST', 'MAX_PREVIOUS_GUEST_PENDING', 'MAX_RUN_MISMATCH', 'MAX_WIRE_INVALID', 'MAX_WIRE_SEQUENCE', 'MAX_COLLECT_FAILED', 'CHAT_NOT_FOUND', 'MULTIPLE_CHATS', 'SWITCH_TIMEOUT', 'HISTORY_ROOT_MISSING', 'HISTORY_EMPTY', 'MALFORMED_DOM']
+        const reasons = [...new Set((Array.isArray(source.reasons) ? source.reasons : []).filter(value => safeReasons.includes(value)).concat('MAX_JOURNAL_NOT_PERSISTED'))]
+        const safeCode = typeof source.code === 'string' && safeReasons.includes(source.code) ? source.code : (source.status === 'error' ? 'MAX_COLLECT_FAILED' : null)
+        return { messages: Array.isArray(source.messages) ? source.messages.slice() : [], status: ['ok', 'error', 'skipped'].includes(source.status) ? source.status : 'error',
+          acquisition: ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(source.acquisition) ? source.acquisition : 'unknown',
+          ...(source.acquisition === 'limited' ? { limited: true, messageLimit: chatMessageLimit } : {}),
+          coverage: 'truncated', truncated: true, scope: 'all_history', cutoffMs, runId, code: safeCode, reasons,
+          eof: { proven: false, method: 'unverified_dom', contractVersion: null }, snapshot: { proven: false, method: 'unverified_dom' } }
+      }
+      control.capture = (chat, entry) => {
+        if (mcpExportActive !== active || active.cancelled || control.cancelled || active.service !== 'max') return
+        checkpoint.set(chat.pinId, maxPublicEntry(entry))
+      }
+      const run = await mcpPrefetchRun(collectMaxPrefetched(event.sender, maxChats, control, maxPrefetchProgress(active, selectedChats.filter(chat => chat.service === 'max'))), MAX_PREFETCH_TOTAL_MS, () => { control.cancelled = true; if (typeof control.cancel === 'function') control.cancel() })
+      if (run.status !== 'ok' && checkpoint.has(control.currentPin)) {
+        const saved = checkpoint.get(control.currentPin)
+        const code = run.status === 'cancelled' ? 'MAX_CANCELLED' : (run.status === 'timeout' ? 'MAX_HOST_TIMEOUT' : 'MAX_HOST_FAILED')
+        checkpoint.set(control.currentPin, { ...saved, messages: saved.messages.slice(), acquisition: run.status === 'cancelled' ? 'cancelled' : 'partial', code, reasons: [...new Set(saved.reasons.concat(code))] })
+      }
+      const collected = run.status === 'ok' && run.value
+        ? run.value
+        : { prefetched: checkpoint, notes: [run.status === 'cancelled' ? 'MAX: EXPORT_CANCELLED' : (run.status === 'timeout' ? 'MAX: MAX_HOST_TIMEOUT' : 'MAX: MAX_HOST_FAILED')] }
+      for (const chat of maxChats) {
+        chat.prefetched = maxPublicEntry(collected.prefetched.get(chat.pinId) || maxPrefetchedFailure())
+      }
+      // Один host-повтор для MAX: новый сбор того же пина со свежим control,
+      // без checkpoint и прогресса — файл и уведомления остаются однократными.
+      for (const chat of maxChats) {
+        if (active.cancelled) break
+        if (!hostRetryablePrefetchedCode(chat.prefetched)) continue
+        const retryControl = hostRetryPrefetchControl(control)
+        const collectRetry = async () => {
+          const retryRun = await mcpPrefetchRun(
+            collectMaxPrefetchedOne(event.sender, [chat], retryControl),
+            HOST_RETRY_MAX_STEP_MS,
+            () => { retryControl.cancelled = true; if (typeof retryControl.cancel === 'function') retryControl.cancel() }
+          )
+          if (retryRun.status === 'cancelled' || active.cancelled) return hostRetryCancelledEntry()
+          if (retryRun.status !== 'ok' || !retryRun.value) return null
+          return maxPublicEntry(retryRun.value.prefetched.get(chat.pinId) || maxPrefetchedFailure())
+        }
+        const record = await hostRetryPrefetchedOnce(chat.prefetched, collectRetry, { deadlineMs: maxRetryDeadlineMs, cancelled: active.cancelled })
+        chat.prefetched = record.entry
+        if (record.note || record.attempts > 1) mcpPrefetchRetryRecords.set(String(chat.pinId), record)
+        if (record.cancelled) { active.cancelled = true; break }
+      }
+      if (collected.notes.length) manifest.maxNotes = collected.notes
+      for (const chat of maxChats) {
+        const detail = chat.prefetched && chat.prefetched.detail
+        if (chat.prefetched && chat.prefetched.status === 'error' && detail && detail.phase) {
+          const title = String(chat.title || '').replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || String(chat.pinId)
+          manifest.maxNotes = (manifest.maxNotes || []).concat('MAX: пин «' + title + '»: ' + String(chat.prefetched.code || 'MAX_ERROR') + ' (phase ' + String(detail.phase).slice(0, 40) + ')')
+        }
+      }
+    }
+    // Telegram собирается так же — из вкладки, где пользователь уже вошёл.
+    const tgChats = manifest.chats.filter(chat => chat && chat.service === 'tg')
+    if (tgChats.length && !active.cancelled) {
+      active.service = 'tg'
+      const control = tgPrefetchControl(active)
+      const checkpoint = new Map()
+      Object.assign(control, { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit, exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit } })
+      // Дедлайн прогона TG для host-повтора: < 5 с остатка — без второго вызова.
+      const tgRetryDeadlineMs = Date.now() + TG_PREFETCH_TOTAL_MS
+      control.capture = (chat, entry) => {
+        if (mcpExportActive !== active || active.cancelled || control.cancelled || active.service !== 'tg') return
+        checkpoint.set(chat.pinId, { ...entry, messages: Array.isArray(entry.messages) ? entry.messages.slice() : [] })
+      }
+      const progress = tgPrefetchProgress(active, selectedChats.filter(chat => chat.service === 'tg'))
+      const run = await mcpPrefetchRun(
+        collectTelegramPrefetched(event.sender, tgChats, control, progress),
+        TG_PREFETCH_TOTAL_MS,
+        () => {
+          control.cancelled = true
+          if (typeof control.cancel === 'function') control.cancel()
+        }
+      )
+      if (run.status !== 'ok' && checkpoint.has(control.currentPin)) {
+        const saved = checkpoint.get(control.currentPin)
+        const code = run.status === 'cancelled' ? 'TG_CANCELLED' : (run.status === 'timeout' ? 'TG_HOST_TIMEOUT' : 'TG_HOST_FAILED')
+        checkpoint.set(control.currentPin, { ...saved, messages: saved.messages.slice(), acquisition: run.status === 'cancelled' ? 'cancelled' : 'partial', code, reasons: [code], coverage: 'truncated', truncated: true })
+      }
+      const collected = run.status === 'ok' && run.value
+        ? run.value
+        : { prefetched: checkpoint, notes: [run.status === 'cancelled' ? 'TG: TG_CANCELLED' : (run.status === 'timeout' ? 'TG: TG_HOST_TIMEOUT' : 'TG: TG_HOST_FAILED')] }
+      for (const chat of tgChats) {
+        chat.prefetched = collected.prefetched.get(chat.pinId)
+          || { messages: [], coverage: 'window', status: 'error', code: 'TG_COLLECT_FAILED' }
+      }
+      // Один host-повтор для TG: тот же пин перечитывается заново, свежим
+      // control'ом, без capture и прогресса.
+      for (const chat of tgChats) {
+        if (active.cancelled) break
+        if (!hostRetryablePrefetchedCode(chat.prefetched)) continue
+        const retryControl = hostRetryPrefetchControl(control)
+        const collectRetry = async () => {
+          const retryRun = await mcpPrefetchRun(
+            collectTelegramPrefetchedOne(event.sender, chat, retryControl),
+            TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() + 5000,
+            () => { retryControl.cancelled = true; if (typeof retryControl.cancel === 'function') retryControl.cancel() }
+          )
+          if (retryRun.status === 'cancelled' || active.cancelled) return hostRetryCancelledEntry()
+          if (retryRun.status !== 'ok' || !retryRun.value) return null
+          return retryRun.value.prefetched.get(chat.pinId) || null
+        }
+        const record = await hostRetryPrefetchedOnce(chat.prefetched, collectRetry, { deadlineMs: tgRetryDeadlineMs, cancelled: active.cancelled })
+        chat.prefetched = record.entry
+        if (record.note || record.attempts > 1) mcpPrefetchRetryRecords.set(String(chat.pinId), record)
+        if (record.cancelled) { active.cancelled = true; break }
+      }
+      if (collected.notes.length) manifest.maxNotes = (manifest.maxNotes || []).concat(collected.notes)
+      for (const chat of tgChats) {
+        const detail = chat.prefetched && chat.prefetched.detail
+        if (chat.prefetched && chat.prefetched.status === 'error' && detail && detail.phase) {
+          const title = String(chat.title || '').replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || String(chat.pinId)
+          manifest.maxNotes = (manifest.maxNotes || []).concat('TG: пин «' + title + '»: ' + String(chat.prefetched.code || 'TG_ERROR') + ' (phase ' + String(detail.phase).slice(0, 40) + ')')
+        }
+      }
+    }
+    active.phase = 'bridge'
+    active.service = ''
+    // Токен Яндекса нужен только при наличии ydx-чатов. Ошибка чтения не
+    // блокирует выгрузку: MM/MAX идут как обычно, ydx-чаты получат TOKEN_MISSING.
+    let ydxToken = ''
+    if (!active.cancelled && manifest.chats.some(chat => chat && chat.service === 'ydx')) {
+      ydxToken = await readYandexToken()
+    }
+    if (mcpExportActive !== active) return { ok: false, code: 'EXPORT_CANCELLED', runId }
+    if (active.cancelled) {
+      // Do not start another source after cancellation. Publish only already
+      // accepted prefixes; all remaining chats carry an explicit cancellation.
+      ydxToken = ''
+      for (const chat of manifest.chats) {
+        if (!chat.prefetched || !Array.isArray(chat.prefetched.messages) || !chat.prefetched.messages.length) {
+          chat.prefetched = { messages: [], status: 'error', acquisition: 'cancelled', coverage: 'truncated', code: 'EXPORT_CANCELLED', reasons: ['SOURCE_CANCELLED'], scope: 'all_history', cutoffMs, runId }
+        }
+      }
+    }
+    let registryPath = ''
+    try { registryPath = modules.registry.defaultRegistryPath() } catch { registryPath = '' }
+    try {
+      const result = await runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLimit)
+      acceptBatch(selected, applyHostRetryRecords(result, mcpPrefetchRetryRecords))
+    } catch {
+      batchError(selected, active.cancelled ? 'EXPORT_CANCELLED' : 'EXPORT_FAILED')
+    }
+      } catch {
+        batchError(selected, active.cancelled ? 'EXPORT_CANCELLED' : 'EXPORT_FAILED')
+      } finally {
+        delete selected.prefetched
+      }
+    }
+    for (const skipped of plannerSkipped) aggregate.chats.push({ ...skipped, status: 'skipped', count: 0, undated: 0 })
+    const { buildReport } = require('./mcp-export/bridge/report')
+    const report = buildReport({ exportedAt: manifest.exportedAt, files: aggregate.files, chats: aggregate.chats, errors: aggregate.errors, notes: [...new Set(aggregate.notes)] })
+    const complete = !active.cancelled && report.chats.length > 0 && report.errors.length === 0 && report.chats.every(chat => chat.status === 'ok' && chat.complete === true) && report.files.length > 0 && aggregate.fileOutcomes.length === report.files.length && aggregate.fileOutcomes.every(file => file.readback === 'verified')
+    Object.assign(report, { schemaVersion: 2, scope: 'all_history', runId, cutoffMs, fileOutcomes: aggregate.fileOutcomes, complete, truncated: !complete })
+    if (aggregate.warnings.length) report.warnings = aggregate.warnings
+    if (active.cancelled) Object.assign(report, { ok: false, code: 'EXPORT_CANCELLED', cancelled: true })
+    return report
   } finally {
-    // временный manifest не переживает запуск, ни успешный, ни аварийный
-    if (manifestPath) { try { fs.unlinkSync(manifestPath) } catch {} }
-    if (manifestPath) forgetMcpManifest(manifestPath)
+    restoreGuestsAudio()
+    if (mcpExportActive === active) mcpExportActive = null
   }
 })
 
-ipcMain.handle('mcp:cancel', event => {
+ipcMain.handle('mcp:cancel', (event, runId) => {
   requireShellSender(event)
+  if (runId !== undefined && (!mcpExportActive || runId !== mcpExportActive.runId)) return false
+  if (!mcpExportActive) return false
+  mcpExportActive.cancelled = true
   // Фаза сбора MAX/TG идёт до запуска моста: ребёнка ещё нет, но отмена должна
   // срабатывать и здесь, иначе «Выгрузка идёт…» нельзя остановить.
   if (mcpPrefetchCancel) {
@@ -1151,7 +2343,8 @@ ipcMain.handle('mcp:cancel', event => {
     return true
   }
   const state = mcpExportState
-  if (!state || state.cancelled || state.finished) return false
+  if (!state) return true
+  if (state.cancelled || state.finished) return false
   if (!killMcpTree(state.child)) return false
   state.cancelled = true
   return true
@@ -1161,11 +2354,20 @@ ipcMain.handle('mcp:cancel', event => {
 // остальное — общий EXPORT_FAILED.
 const FAVORITES_EXPORT_CODES = ['EXPORT_DIR_MISSING', 'EXPORT_DIR_NOT_DIR', 'EXPORT_DIR_NOT_WRITABLE', 'EXPORT_NAME_INVALID']
 function favoritesExportErrorCode(error) {
-  const message = error && typeof error.message === 'string' ? error.message : ''
+  let message = ''
+  try { message = error && typeof error.message === 'string' ? error.message : '' } catch {}
   for (const code of FAVORITES_EXPORT_CODES) {
     if (message.startsWith(code)) return code
   }
   return 'EXPORT_FAILED'
+}
+
+function favoritesReadback(target, content) {
+  try {
+    const expected = crypto.createHash('sha256').update(content, 'utf8').digest('hex')
+    const actual = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex')
+    return expected === actual ? { readback: 'verified', sha256: actual } : { readback: 'failed' }
+  } catch { return { readback: 'failed' } }
 }
 
 // «Избранное» → Markdown: выгружается только локальный список (config.pinned),
@@ -1173,6 +2375,7 @@ function favoritesExportErrorCode(error) {
 // настроек MCP-выгрузки; если не задана, путь выбирается диалогом сохранения.
 ipcMain.handle('favorites:export', async event => {
   requireShellSender(event)
+  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
   let favoritesCore, writeCore
   try {
     favoritesCore = require('./mcp-export/core/favorites')
@@ -1210,8 +2413,15 @@ ipcMain.handle('favorites:export', async event => {
   }
   try {
     const written = writeCore.writeFileAtomic(directory, name, content)
-    return { ok: true, path: written, count: pins.length }
+    return { ok: true, path: written, count: pins.length, ...favoritesReadback(written, content) }
   } catch (error) {
+    const detail = writeCore.describeWriteError(error)
+    if (detail && detail.code === 'EXPORT_RECOVERY_CLEANUP_FAILED' && detail.committed === true && typeof detail.path === 'string' && typeof detail.recoveryPath === 'string') {
+      return { ok: true, path: detail.path, count: pins.length, ...favoritesReadback(detail.path, content), warning: { code: detail.code, recoveryPath: detail.recoveryPath, cleanupCode: detail.cleanupCode } }
+    }
+    if (detail) {
+      return { ok: false, code: detail.code, detail: detail.message }
+    }
     return { ok: false, code: favoritesExportErrorCode(error) }
   }
 })
@@ -1252,6 +2462,11 @@ function createWindow() {
       webviewTag: true
     }
   })
+  if (qaMvpIsTargetDev()) {
+    const devTitle = process.env.CHATHUB_QA_EXPLICIT_MM_TEST === '1' ? 'ChatHub DEV — тестирование · ТОЛЬКО 2 MM' : 'ChatHub DEV — тестирование'
+    win.setTitle(devTitle)
+    win.on('page-title-updated', event => { event.preventDefault(); win.setTitle(devTitle) })
+  }
   shellContents.add(win.webContents)
   // Windows taskbar overlays belong to a window, not app.setBadgeCount().
   // Clear a stale overlay left from an earlier notification at each launch.
@@ -1427,6 +2642,7 @@ function safeOrigin(raw) {
   try { return new URL(raw).origin } catch { return '' }
 }
 function logOpen(kind, targetUrl, sourceUrl) {
+  if (process.env.CHATHUB_DEV_DATA) return
   try {
     const target = safeOrigin(targetUrl)
     const source = safeOrigin(sourceUrl)
@@ -1588,10 +2804,10 @@ app.on('browser-window-created', (_e, win) => {
   wc.on('did-redirect-navigation', onNavigation)
 })
 
-if (!app.requestSingleInstanceLock()) {
+if (!process.env.CHATHUB_DEV_DATA && !app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  app.on('second-instance', () => {
+  if (!process.env.CHATHUB_DEV_DATA) app.on('second-instance', () => {
     const win = BrowserWindow.getAllWindows()[0]
     if (win) {
       if (win.isMinimized()) win.restore()
@@ -1600,6 +2816,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.whenReady().then(() => {
+    if (process.env.CHATHUB_DEV_DATA) fs.writeFileSync(path.join(app.getPath('userData'), 'qa-runtime.json'), JSON.stringify({pid: process.pid, appName: app.getName(), userData: app.getPath('userData'), sessionData: app.getPath('sessionData'), appPath: app.getAppPath(), version: app.getVersion(), electron: process.versions.electron, registry: process.env.CHATHUB_MCP_REGISTRY}))
     // скрываем штатное меню Electron (File/Edit/View…) — окно полностью наше
     Menu.setApplicationMenu(null)
     // Temporary containment: ALL guest toasts (favorites too) are blocked.

@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(path.join(root, 'renderer.js'), 'utf8')
 const css = readFileSync(path.join(root, 'styles.css'), 'utf8')
+const shell = readFileSync(path.join(root, 'index.html'), 'utf8')
 
 function extract(name) {
   const match = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\([^)]*\\)\\s*\\{').exec(source)
@@ -100,7 +101,7 @@ before(async () => {
     'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'refreshMcpConnectorStatuses',
     'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpSyncRunControls', 'mcpRenderRunResult',
-    'renderMcpSettings', 'initMcpSettings'
+    'renderMcpSettings', 'initMcpSettings', 'pollUnread'
   ].map(extract).join('\n') + '\n' + source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
 
   await evaluate(`
@@ -141,6 +142,59 @@ before(async () => {
     function ensurePinView(p) { return state.pinViews[p.id] ||= Object.assign(document.createElement('div'), { executeJavaScript() {} }) }
     function destroyPinView(id) { delete state.pinViews[id] }
     ${functions}
+    var __schedulerCounts = { poll:0, job:0, service:0, export:0, probe:0 };
+    var runUnreadJob = async (key, service, work) => { __schedulerCounts.job++; await work({}) };
+    var pollUnreadService = async () => { __schedulerCounts.service++ };
+    var refreshUnreadPresentation = () => {};
+    var refreshSelectedUnread = async () => { __schedulerCounts.probe++ };
+    var __actualPollUnread = pollUnread;
+    pollUnread = async (...args) => { __schedulerCounts.poll++; return __actualPollUnread(...args) };
+    window.__aboutSchedulerCheck = async () => {
+      document.querySelectorAll('body > section').forEach(x => x.remove());
+      const sec = document.createElement('section'); document.body.appendChild(sec);
+      state.activePinId = ''; state.svcViews = {}; state.cfg.priorityPollingEnabled = false;
+      state.settingsTab = ''; buildSettings(sec); await Promise.resolve();
+      window.hub.mcpExport = async () => { __schedulerCounts.export++ };
+      queueSelectedUnread = async () => { __schedulerCounts.probe++ };
+      await pollUnread();
+      const positiveControl = __schedulerCounts.poll === 1 && __schedulerCounts.job === state.cfg.services.length &&
+        __schedulerCounts.service === state.cfg.services.length && state.cfg.services.length > 0;
+      Object.keys(__schedulerCounts).forEach(key => { __schedulerCounts[key] = 0 });
+      const switches = [];
+      const originalInterval = window.setInterval;
+      let intervals = 0;
+      window.setInterval = (...args) => { intervals++; return originalInterval(...args) };
+      for (const button of sec.querySelectorAll('.settings-tab')) {
+        sec.querySelector('[data-settings-tab="about"]').click();
+        button.click();
+        const visible = [...sec.querySelectorAll('.settings-pane:not(.hidden)')];
+        switches.push(visible.length === 1 && visible[0].dataset.settingsPane === button.dataset.settingsTab);
+        await Promise.resolve();
+      }
+      window.setInterval = originalInterval;
+      const sideEffects = { ...__schedulerCounts }; sec.remove();
+      return { available:true, positiveControl, switches, sideEffects, intervals };
+    };
+    window.__aboutDocumentCheck = async () => {
+      const parsed = new DOMParser().parseFromString(${JSON.stringify(shell)}, 'text/html');
+      parsed.querySelectorAll('script').forEach(x => x.remove());
+      document.body.replaceChildren(...parsed.body.childNodes);
+      const sec = document.createElement('section'); sec.dataset.tab = 'settings';
+      document.getElementById('content').appendChild(sec);
+      state.settingsTab = ''; buildSettings(sec); await Promise.resolve();
+      const nodes = [...document.querySelectorAll('[id]')], ids = nodes.map(x => x.id);
+      const attrs = ['aria-labelledby','aria-describedby','aria-controls','aria-owns','aria-activedescendant'];
+      const missing = [...document.querySelectorAll(attrs.map(x => '[' + x + ']').join(','))].flatMap(e =>
+        attrs.flatMap(a => (e.getAttribute(a) || '').trim().split(/\\s+/).filter(Boolean).filter(id => !document.getElementById(id)).map(id => a + ':' + id)));
+      const pane = sec.querySelector('[data-settings-pane="about"]'), summary = pane.querySelector('summary');
+      const button = sec.querySelector('[data-settings-tab="about"]');
+      const hiddenInitially = getComputedStyle(pane).display === 'none' && summary.getClientRects().length === 0;
+      button.click(); const shown = getComputedStyle(pane).display !== 'none' && summary.getClientRects().length > 0 && button.textContent === 'О программе';
+      sec.querySelector('[data-settings-tab="view"]').click();
+      const hiddenAfter = getComputedStyle(pane).display === 'none' && summary.getClientRects().length === 0;
+      return { available:true, hasMcp:!!sec.querySelector('[data-settings-pane="mcp"] [data-mcp-card]'),
+        duplicate:ids.filter((id,i) => ids.indexOf(id)!==i), missing, hiddenInitially, shown, hiddenAfter };
+    };
     renderChatList();
   `)
 })
@@ -198,7 +252,7 @@ test('MCP: вкладка открывается, видны четыре кар
       readProbes: window.__readProbes || 0
     };
   })()`)
-  assert.deepEqual(result.tabs, ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'mcp', 'diagnostics'])
+  assert.deepEqual(result.tabs, ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'mcp', 'diagnostics', 'about'])
   assert.deepEqual(result.visible, ['mcp'])
   assert.deepEqual(result.cards, ['mm', 'max', 'tg', 'ydx'])
   assert.deepEqual(result.headings, ['Mattermost', 'MAX', 'Telegram', 'Яндекс Телемост'])
@@ -226,6 +280,60 @@ test('MCP: вкладка открывается, видны четыре кар
   assert.equal(statuses.tg, 'встроенное чтение')
   assert.equal(statuses.ydx, 'не установлен')
   assert.deepEqual(statuses.calls, ['mm', 'ydx'])
+})
+
+test('About: отдельная вкладка содержит единственный исходный блок, не видимый в обзоре', async () => {
+  const result = await evaluate(`(() => {
+    const sec = document.createElement('section'); document.body.appendChild(sec);
+    state.settingsTab = ''; buildSettings(sec);
+    const box = sec.querySelector('.about-box');
+    const pane = sec.querySelector('[data-settings-pane="about"]');
+    return { tabs: [...sec.querySelectorAll('.settings-tab')].map(x => x.dataset.settingsTab),
+      boxes: sec.querySelectorAll('.about-box').length, hasPane: !!pane,
+      inside: !!pane && pane.contains(box), hiddenInitially: !!pane && pane.classList.contains('hidden'),
+      summary: box?.querySelector('summary')?.textContent };
+  })()`)
+  assert.ok(result.tabs.includes('about'), 'about tab exists')
+  assert.equal(result.boxes, 1)
+  assert.equal(result.hasPane, true)
+  assert.equal(result.inside, true)
+  assert.equal(result.hiddenInitially, true)
+  assert.equal(result.summary, 'Как пользоваться')
+})
+
+test('About: keyboard activation and dynamic version', async () => {
+  const stateBefore = await evaluate(`(() => {
+    const scroll = { x: scrollX, y: scrollY };
+    const sec = document.createElement('section'); document.body.appendChild(sec); window.__aboutSec = sec;
+    state.settingsTab = '';
+    window.hub.getVersion = async () => '7.8.9';
+    buildSettings(sec);
+    const button = sec.querySelector('[data-settings-tab="about"]');
+    button.focus();
+    return { focused: document.activeElement === button, scroll, config: JSON.stringify(state.cfg), active: state.activePinId, views: Object.keys(state.pinViews), probes: window.__readProbes || 0 };
+  })()`)
+  assert.equal(stateBefore.focused, true)
+  const key = async (name, code, windowsVirtualKeyCode) => {
+    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code, windowsVirtualKeyCode })
+    if (name === 'Enter' || name === ' ') await call('Input.dispatchKeyEvent', { type: 'char', key: name, code, text: name === 'Enter' ? String.fromCharCode(13) : ' ', windowsVirtualKeyCode })
+    await call('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code, windowsVirtualKeyCode })
+  }
+  await key('Enter', 'Enter', 13)
+  const selected = await evaluate(`(() => {
+    const sec = window.__aboutSec;
+    const button = sec.querySelector('[data-settings-tab="about"]');
+    const pane = sec.querySelector('[data-settings-pane="about"]');
+    return { selected: button.getAttribute('aria-selected'), visible: !pane.classList.contains('hidden'), version: sec.querySelector('#about-version').textContent };
+  })()`)
+  assert.deepEqual(selected, { selected: 'true', visible: true, version: 'v7.8.9' })
+  await evaluate(`window.__aboutSec.querySelector('[data-settings-pane="about"] summary').focus()`)
+  await key(' ', 'Space', 32)
+  assert.equal(await evaluate(`window.__aboutSec.querySelector('[data-settings-pane="about"] details').open`), true)
+  await key('Enter', 'Enter', 13)
+  assert.equal(await evaluate(`window.__aboutSec.querySelector('[data-settings-pane="about"] details').open`), false)
+  const after = await evaluate(`({ config: JSON.stringify(state.cfg), active: state.activePinId, views: Object.keys(state.pinViews), probes: window.__readProbes || 0 })`)
+  assert.deepEqual(after, { config: stateBefore.config, active: stateBefore.active, views: stateBefore.views, probes: stateBefore.probes })
+  await evaluate(`window.__aboutSec.remove(); window.scrollTo(${stateBefore.scroll.x}, ${stateBefore.scroll.y})`)
 })
 
 test('MCP: переключение вкладки не смещает геометрию списка избранного', async () => {
@@ -279,4 +387,149 @@ test('MCP: у поля глубины и кнопки выбора папки е
   assert.ok(slider, 'в дереве доступности есть ползунок')
   assert.equal(slider.name?.value, 'Глубина выгрузки')
   assert.ok(button, 'в дереве доступности есть кнопка выбора папки')
+})
+
+async function aboutKey(key, code, windowsVirtualKeyCode) {
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode })
+  if (key === 'Enter' || key === ' ') await call('Input.dispatchKeyEvent', { type: 'char', key, code, text: key === 'Enter' ? String.fromCharCode(13) : ' ', windowsVirtualKeyCode })
+  await call('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode })
+}
+
+async function aboutSetup() {
+  return evaluate(`(async () => {
+    document.querySelectorAll('body > section').forEach(x => x.remove());
+    const sec = document.createElement('section'); document.body.appendChild(sec); window.__hardAbout = sec;
+    state.settingsTab = ''; window.hub.getVersion = async () => '91.2.3';
+    buildSettings(sec); await Promise.resolve();
+    return sec.querySelector('#about-version')?.textContent;
+  })()`)
+}
+
+test('About hardening: target AX, IDs and hidden inactive content', async () => {
+  assert.equal(await aboutSetup(), 'v91.2.3')
+  const initial = await evaluate(`(() => {
+    const s = window.__hardAbout, ids = [...s.querySelectorAll('[id]')].map(e => e.id);
+    const refs = [...s.querySelectorAll('[aria-labelledby],[aria-describedby],[aria-controls]')].flatMap(e => ['aria-labelledby','aria-describedby','aria-controls'].flatMap(a => (e.getAttribute(a) || '').split(/\\s+/).filter(Boolean)));
+    return { boxes:s.querySelectorAll('.about-box').length, versions:s.querySelectorAll('#about-version').length,
+      duplicate: ids.filter((id,i) => ids.indexOf(id)!==i), missing: refs.filter(id => !document.getElementById(id)),
+      hidden:getComputedStyle(s.querySelector('[data-settings-pane="about"]')).display };
+  })()`)
+  assert.deepEqual(initial, { boxes: 1, versions: 1, duplicate: [], missing: [], hidden: 'none' })
+  const { root } = await call('DOM.getDocument', { depth: -1 })
+  const query = async selector => (await call('DOM.querySelector', { nodeId: root.nodeId, selector })).nodeId
+  const button = await query('[data-settings-tab="about"]')
+  const summary = await query('[data-settings-pane="about"] summary')
+  const btnAX = (await call('Accessibility.getPartialAXTree', { nodeId: button, fetchRelatives: false })).nodes[0]
+  assert.equal(btnAX.role.value, 'button')
+  assert.equal(btnAX.name.value, 'О программе')
+  const hiddenAX = (await call('Accessibility.getPartialAXTree', { nodeId: summary, fetchRelatives: false })).nodes[0]
+  assert.equal(hiddenAX.ignored, true)
+  await evaluate(`window.__hardAbout.querySelector('[data-settings-tab="about"]').click()`)
+  const summaryAX = (await call('Accessibility.getPartialAXTree', { nodeId: summary, fetchRelatives: false })).nodes[0]
+  assert.equal(summaryAX.ignored, false)
+  assert.equal(summaryAX.name.value, 'Как пользоваться')
+  await evaluate(`window.__hardAbout.remove()`)
+})
+
+test('About hardening: CDP traversal, keyboard and narrow themes', async () => {
+  await call('Emulation.setDeviceMetricsOverride', { width: 360, height: 760, deviceScaleFactor: 1, mobile: false })
+  await aboutSetup()
+  for (const theme of ['dark', 'light']) {
+    await evaluate(`(() => { document.body.classList.toggle('theme-light', ${theme === 'light'}); const s=window.__hardAbout; s.querySelector('[data-settings-tab="view"]').click(); s.tabIndex=-1; s.focus(); })()`)
+    let found = false
+    for (let i=0; i<20; i++) {
+      await aboutKey('Tab', 'Tab', 9)
+      const focused = await evaluate(`(() => { const s=window.__hardAbout,e=document.activeElement; return { inside:s.contains(e), about:e===s.querySelector('[data-settings-tab="about"]') } })()`)
+      assert.equal(focused.inside, true, 'Tab remains in target settings until About')
+      if (focused.about) { found = true; break }
+    }
+    assert.equal(found, true, 'About is reached by Tab')
+    const geometry = await evaluate(`(() => {
+      const s=window.__hardAbout, b=s.querySelector('[data-settings-tab="about"]'), bar=b.parentElement, r=b.getBoundingClientRect(), br=bar.getBoundingClientRect(), st=getComputedStyle(b);
+      return { overflow:bar.scrollWidth>bar.clientWidth, within:r.left>=br.left-1&&r.right<=br.right+1, inViewport:r.left>=0&&r.right<=innerWidth, focus:document.activeElement===b, outline:st.outlineStyle, outlineWidth:st.outlineWidth, shadow:st.boxShadow, color:st.color, background:st.backgroundColor };
+    })()`)
+    assert.equal(geometry.overflow, true)
+    assert.equal(geometry.within && geometry.inViewport && geometry.focus, true)
+    assert.ok((geometry.outline !== 'none' && geometry.outlineWidth !== '0px') || geometry.shadow !== 'none', 'focused button has visible CSS focus')
+    assert.notEqual(geometry.color, geometry.background)
+    await aboutKey(theme === 'dark' ? 'Enter' : ' ', theme === 'dark' ? 'Enter' : 'Space', theme === 'dark' ? 13 : 32)
+    assert.equal(await evaluate(`window.__hardAbout.querySelector('[data-settings-tab="about"]').getAttribute('aria-selected')`), 'true')
+    await aboutKey('Tab','Tab',9)
+    const summary = await evaluate(`(() => { const s=window.__hardAbout,e=document.activeElement,r=e.getBoundingClientRect(),c=getComputedStyle(e); return { target:s.contains(e)&&e===s.querySelector('[data-settings-pane="about"] summary'), visible:r.width>0&&r.height>0&&r.left>=0&&r.right<=innerWidth, focus:e.matches(':focus-visible'), color:c.color, background:getComputedStyle(s.querySelector('.about-box')).backgroundColor }; })()`)
+    assert.equal(summary.target && summary.visible && summary.focus, true)
+    assert.notEqual(summary.color, summary.background)
+    await aboutKey('Enter','Enter',13)
+    assert.equal(await evaluate(`window.__hardAbout.querySelector('details').open`), true)
+    await aboutKey(' ','Space',32)
+    assert.equal(await evaluate(`window.__hardAbout.querySelector('details').open`), false)
+  }
+  await evaluate(`window.__hardAbout.remove(); document.body.classList.remove('theme-light')`)
+  await call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 760, deviceScaleFactor: 1, mobile: false })
+})
+
+test('About hardening: versions rebuild fallback and switches do not trigger work', async () => {
+  await aboutSetup()
+  const result = await evaluate(`(async () => {
+    const s=window.__hardAbout; await Promise.resolve();
+    const v1=s.querySelector('#about-version').textContent;
+    const counts={save:0,export:0,probe:0,view:0};
+    window.hub.saveConfig=async()=>{counts.save++}; window.hub.mcpExport=async()=>{counts.export++};
+    queueSelectedUnread=async()=>{counts.probe++}; ensurePinView=()=>{counts.view++};
+    const before={cfg:JSON.stringify(state.cfg),active:state.activePinId,views:Object.keys(state.pinViews)};
+    const control=s.querySelector('[data-settings-pane="view"] input[type="checkbox"]'); control.checked=!control.checked; const checked=control.checked;
+    s.querySelector('[data-settings-tab="about"]').click(); const details=s.querySelector('[data-settings-pane="about"] details'); details.open=true;
+    const switches=[...s.querySelectorAll('.settings-tab')].map(button=>{button.click(); const visible=[...s.querySelectorAll('.settings-pane:not(.hidden)')];return visible.length===1&&visible[0].dataset.settingsPane===button.dataset.settingsTab&&button.getAttribute('aria-selected')==='true'});
+    s.querySelector('[data-settings-tab="view"]').click(); s.querySelector('[data-settings-tab="about"]').click();
+    const preserved=details.open&&control.checked===checked;
+    const after={cfg:JSON.stringify(state.cfg),active:state.activePinId,views:Object.keys(state.pinViews)};
+    state.settingsTab='about'; window.hub.getVersion=async()=> '11.22.33'; buildSettings(s); await Promise.resolve();
+    const v2=s.querySelector('#about-version').textContent, rebuilt=s.querySelector('.settings-tab.active').dataset.settingsTab;
+    state.settingsTab='unknown'; window.hub.getVersion=async()=>{throw new Error('fixture')}; buildSettings(s); await Promise.resolve(); await Promise.resolve();
+    const fallback=s.querySelector('.settings-tab.active').dataset.settingsTab, rejected=s.querySelector('#about-version').textContent;
+    s.querySelector('[data-settings-tab="about"]').click(); const usable=s.querySelector('.settings-tab.active').dataset.settingsTab;
+    return {v1,v2,rebuilt,fallback,rejected,usable,switches,preserved,before,after,counts};
+  })()`)
+  assert.equal(result.v1, 'v91.2.3'); assert.equal(result.v2, 'v11.22.33')
+  assert.equal(result.rebuilt, 'about'); assert.equal(result.fallback, 'view'); assert.equal(result.rejected, ''); assert.equal(result.usable, 'about')
+  assert.ok(result.switches.every(Boolean)); assert.equal(result.preserved, true); assert.deepEqual(result.after, result.before)
+  assert.deepEqual(result.counts, { save:0, export:0, probe:0, view:0 })
+  await evaluate(`window.__hardAbout.remove()`)
+})
+
+test('About follow-up: actual scheduler is instrumented and tab selection triggers no work', async () => {
+  const result = await evaluate(`(async () => {
+    if (typeof window.__aboutSchedulerCheck !== 'function') return { available: false };
+    return await window.__aboutSchedulerCheck();
+  })()`)
+  assert.equal(result.available, true, 'production pollUnread scheduler instrumentation is installed')
+  assert.equal(result.positiveControl, true, 'real scheduler reaches the service job')
+  assert.deepEqual(result.sideEffects, { poll: 0, job: 0, service: 0, export: 0, probe: 0 })
+  assert.equal(result.intervals, 0, 'tab selection schedules no intervals')
+  assert.equal(result.switches.length, 10)
+  assert.ok(result.switches.every(Boolean))
+})
+
+test('About follow-up: full settings document has unique IDs and resolved ARIA references', async () => {
+  const result = await evaluate(`(async () => {
+    if (typeof window.__aboutDocumentCheck !== 'function') return { available: false };
+    return await window.__aboutDocumentCheck();
+  })()`)
+  assert.equal(result.available, true, 'full production shell document fixture is installed')
+  assert.equal(result.hasMcp, true)
+  assert.deepEqual(result.duplicate, [])
+  assert.deepEqual(result.missing, [])
+  assert.equal(result.hiddenInitially, true)
+  assert.equal(result.shown, true)
+  assert.equal(result.hiddenAfter, true)
+  const { root: documentRoot } = await call('DOM.getDocument', { depth: -1 })
+  const button = (await call('DOM.querySelector', { nodeId: documentRoot.nodeId, selector: '[data-settings-tab="about"]' })).nodeId
+  const summary = (await call('DOM.querySelector', { nodeId: documentRoot.nodeId, selector: '[data-settings-pane="about"] summary' })).nodeId
+  const buttonAX = (await call('Accessibility.getPartialAXTree', { nodeId: button, fetchRelatives: false })).nodes[0]
+  assert.equal(buttonAX.role.value, 'button')
+  assert.equal(buttonAX.name.value, 'О программе')
+  assert.equal((await call('Accessibility.getPartialAXTree', { nodeId: summary, fetchRelatives: false })).nodes[0].ignored, true)
+  await evaluate(`document.querySelector('[data-settings-tab="about"]').click()`)
+  const summaryAX = (await call('Accessibility.getPartialAXTree', { nodeId: summary, fetchRelatives: false })).nodes[0]
+  assert.equal(summaryAX.ignored, false)
+  assert.equal(summaryAX.name.value, 'Как пользоваться')
 })

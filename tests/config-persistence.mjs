@@ -50,6 +50,29 @@ function fixture(t, initial, backup, faults = {}) {
 }
 const good = JSON.stringify({ services: [], pinned: [], future: { nested: ['keep'] } })
 
+test('priority polling defaults are disabled with a global count of 50 for old configs', t => {
+  const f = fixture(t, good)
+  assert.equal(f.get().priorityPollingEnabled, false)
+  assert.equal(f.get().priorityPollingCount, 50)
+})
+
+test('priority polling rejects invalid values without changing saved config', t => {
+  const f = fixture(t, good)
+  for (const bad of [null, 1, 'true']) assert.throws(() => f.save({ ...f.get(), priorityPollingEnabled: bad }))
+  for (const bad of [0, 501, 1.5, '50', null, true]) assert.throws(() => f.save({ ...f.get(), priorityPollingCount: bad }))
+  assert.equal(fs.readFileSync(f.target, 'utf8'), good)
+})
+
+test('priority polling settings persist and can be disabled again', t => {
+  const f = fixture(t, good)
+  assert.equal(f.save({ ...f.get(), priorityPollingEnabled: true, priorityPollingCount: 100 }), true)
+  assert.equal(f.get().priorityPollingEnabled, true)
+  assert.equal(f.get().priorityPollingCount, 100)
+  assert.equal(f.save({ ...f.get(), priorityPollingEnabled: false }), true)
+  assert.equal(f.get().priorityPollingEnabled, false)
+  assert.equal(JSON.parse(fs.readFileSync(f.target, 'utf8')).priorityPollingCount, 100)
+})
+
 test('mcpExportDir: пустая строка принимается и сохраняется', t => {
   const f = fixture(t, good)
   assert.equal(f.save({ ...f.get(), mcpExportDir: '' }), true)

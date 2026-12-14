@@ -1,6 +1,7 @@
 'use strict'
 
 const { URL } = require('node:url')
+const { createHash } = require('node:crypto')
 const { parseProjects } = require('./projects')
 
 // Сервисы, которые экспорт умеет выгружать. ydx адресуется точным названием из
@@ -66,7 +67,13 @@ function buildManifest(pins, options) {
       title: pin.title || '',
       url: pin.url
     }
-    const { projects } = parseProjects(hasProject ? rawProject : '')
+    const { projects, rejected } = parseProjects(hasProject ? rawProject : '')
+    // Поля пина для имени файла и шапки MD: проект MCP целиком (сегмент имени)
+    // и локальный комментарий. Ключа нет — поля нет: путь без них не меняется.
+    const pinMeta = {
+      ...(hasProject ? { mcpProject: String(rawProject).trim() } : {}),
+      ...(typeof pin.annotation === 'string' && pin.annotation.trim() !== '' ? { annotation: pin.annotation.trim() } : {})
+    }
     if (!EXPORT_SERVICES.has(pin.serviceId)) {
       skipped.push({ ...base, code: 'unsupported_service' })
       continue
@@ -76,16 +83,30 @@ function buildManifest(pins, options) {
       skipped.push({ ...base, code: 'bad_url' })
       continue
     }
+    rejected.forEach((value, index) => {
+      const label = String(value)
+      const identity = label.length <= 120 && /^[\p{L}\p{N} /._-]+$/u.test(label)
+        ? JSON.stringify(label)
+        : `sha256:${createHash('sha256').update(label).digest('hex')}`
+      skipped.push({ ...base, code: 'bad_project', reason: `Недопустимая метка проекта ${identity} (${index + 1} из ${rejected.length})` })
+    })
     if (hasProject && !projects.length) {
-      skipped.push({ ...base, code: 'bad_project' })
+      if (!rejected.length) skipped.push({ ...base, code: 'bad_project', reason: 'Не задана допустимая метка проекта' })
       continue
     }
-    chats.push(hasProject ? { ...base, projects } : { ...base, projects, projectless: true })
+    chats.push(hasProject ? { ...base, projects, ...pinMeta } : { ...base, projects, projectless: true, ...pinMeta })
   }
   return {
     exportedAt: formatExportedAt(options.now),
-    depthDays: options.depthDays,
+    ...(options.schemaVersion === 2 ? {
+      schemaVersion: 2,
+      scope: 'all_history',
+      cutoffMs: options.cutoffMs,
+      runId: options.runId,
+      depthDays: null
+    } : { depthDays: options.depthDays }),
     exportDir: options.exportDir,
+    ...(options.schemaVersion === 2 ? { selectedChats: chats } : {}),
     chats,
     skipped
   }
@@ -102,4 +123,41 @@ function groupByProject(chats) {
   return groups
 }
 
-module.exports = { buildManifest, deriveChatId, groupByProject }
+// Список pinId из запроса повтора: только непустые строки, без дублей, не
+// больше 500. Числа и прочий мусор отбрасываются, а не приводятся к строке.
+function normalizePinIds(value) {
+  const ids = []
+  const seen = new Set()
+  for (const item of Array.isArray(value) ? value : []) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+    if (ids.length >= 500) break
+  }
+  return ids
+}
+
+// Повтор только выбранных чатов: готовый план (со всеми проверками проектов,
+// URL и сервисов) сужается до pinIds. Неизвестные pinId игнорируются; пустой
+// или полностью неизвестный выбор — безопасный отказ без запуска выгрузки.
+// Обычный запуск и ALL этот путь не используют и остаются прежними.
+function selectPins(manifest, pinIds) {
+  const ids = normalizePinIds(pinIds)
+  if (!ids.length) return { ok: false, code: 'PINS_EMPTY' }
+  if (!manifest || typeof manifest !== 'object') return { ok: false, code: 'PINS_EMPTY' }
+  const allowed = new Set(ids)
+  const chats = (Array.isArray(manifest.chats) ? manifest.chats : [])
+    .filter(chat => chat && allowed.has(String(chat.pinId)))
+  if (!chats.length) return { ok: false, code: 'PINS_NOT_FOUND' }
+  const selectedChats = Array.isArray(manifest.selectedChats)
+    ? manifest.selectedChats.filter(chat => chat && allowed.has(String(chat.pinId)))
+    : chats
+  const skipped = Array.isArray(manifest.skipped)
+    ? manifest.skipped.filter(chat => chat && allowed.has(String(chat.pinId)))
+    : []
+  return { ok: true, manifest: { ...manifest, chats, selectedChats, skipped } }
+}
+
+module.exports = { buildManifest, deriveChatId, groupByProject, normalizePinIds, selectPins }
