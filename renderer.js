@@ -2182,9 +2182,159 @@ function restoreFavFocus(saved) {
   try { target.focus({ preventScroll: true }) } catch (error) { try { target.focus() } catch (error2) {} }
 }
 
+/* ---------- P2-08: инкрементальное обновление списка ----------
+   Опрос нескольких сервисов завершается почти одновременно, и каждое
+   завершение просило полный пересчёт «строки — порядок — значок». Теперь
+   запросы складываются в один кадр (scheduleUnreadPresentation), строки и
+   повторяющиеся подписи ищутся по индексу, а смена порядка переставляет
+   существующие DOM-узлы вместо пересоздания списка. Счётчики listPerfStats
+   читают тесты и живой замер (window.__chatHubListPerf). */
+
+function listPerfStats() {
+  if (!state.listPerf) {
+    state.listPerf = {
+      requests: 0, paints: 0, builds: 0, reorders: 0, moves: 0,
+      signatures: 0, signatureCacheHits: 0, guestScriptBuilds: 0, guestScriptReuses: 0
+    }
+  }
+  return state.listPerf
+}
+
+function listPerfReset() {
+  state.listPerf = null
+  return listPerfStats()
+}
+
+// Запрос «обновить представление непрочитанного». В пределах кадра выполняется
+// один раз, сколько бы сервисов ни завершили опрос: rAF в окне, микрозадача на
+// стенде без rAF — тогда к следующему await состояние уже свежее, как при
+// прежнем синхронном вызове.
+function scheduleUnreadPresentation() {
+  const stats = typeof listPerfStats === 'function' ? listPerfStats() : null
+  if (stats) stats.requests += 1
+  if (state.unreadPresentationPending) return false
+  state.unreadPresentationPending = true
+  let done = false
+  const flush = () => {
+    if (done) return
+    done = true
+    state.unreadPresentationPending = false
+    if (typeof refreshUnreadPresentation === 'function') refreshUnreadPresentation()
+  }
+  let scheduled = false
+  try {
+    if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(flush); scheduled = true }
+  } catch (e) {}
+  // Страховка для скрытого окна: кадры не рисуются, а значок панели задач и
+  // счётчики обязаны обновляться и в фоне. Кто первый — тот и пересчитывает.
+  if (typeof setTimeout === 'function') { setTimeout(flush, 100); scheduled = true }
+  if (!scheduled) Promise.resolve().then(flush)
+  return true
+}
+
+// Индекс строк избранного по pin.id: один проход по списку вместо поиска
+// каждой строки в документе (на пересчёт было O(n²) запросов).
+function chatRowIndex() {
+  const rows = new Map()
+  const api = typeof document === 'undefined' ? null : document
+  let list = null
+  try {
+    if (api && typeof api.getElementById === 'function') list = api.getElementById('chat-list')
+  } catch (e) { list = null }
+  if (list && list.children) {
+    for (const row of list.children) {
+      if (row && row.classList && row.classList.contains('chat-row') && row.dataset && row.dataset.pin) rows.set(row.dataset.pin, row)
+    }
+    return { rows, list }
+  }
+  try {
+    if (api && typeof api.querySelectorAll === 'function') {
+      for (const row of api.querySelectorAll('.chat-row')) {
+        if (row && row.dataset && row.dataset.pin) rows.set(row.dataset.pin, row)
+      }
+    }
+  } catch (e) {}
+  return { rows, list: null }
+}
+
+// Повторяющиеся подписи (одинаковые названия в одном сервисе) и имена сервисов
+// считаются один раз на поколение избранного, а не фильтром всего массива на
+// каждую строку списка.
+function favoritesLabelIndex() {
+  const pinned = (state.cfg && Array.isArray(state.cfg.pinned)) ? state.cfg.pinned : []
+  const key = pinned.map(p => String(p.id) + '\u0000' + String(p.serviceId) + '\u0000' + String(p.title || '')).join('\u0001')
+  const cached = state.labelIndex
+  if (cached && cached.key === key) return cached
+  const counts = new Map()
+  for (const p of pinned) {
+    const k = String(p.serviceId) + '|' + String(p.title || '').trim().toLowerCase()
+    counts.set(k, (counts.get(k) || 0) + 1)
+  }
+  const names = new Map()
+  for (const svc of ((state.cfg && state.cfg.services) || [])) if (svc && svc.id) names.set(svc.id, svc.name)
+  const index = {
+    key,
+    duplicates: (serviceId, title) => counts.get(String(serviceId) + '|' + String(title || '').trim().toLowerCase()) || 0,
+    serviceName: svcId => names.get(svcId)
+  }
+  state.labelIndex = index
+  return index
+}
+
+// Перестановка существующих строк под порядок state.cfg.pinned. false — набора
+// строк не хватает (строка появилась/исчезла), вызывающему нужна пересборка.
+// Фокус и прокрутка пользователя при перестановке сохраняются (P2-15).
+function reorderChatRows() {
+  const stats = typeof listPerfStats === 'function' ? listPerfStats() : null
+  const api = typeof document === 'undefined' ? null : document
+  let list = null
+  try {
+    if (api && typeof api.getElementById === 'function') list = api.getElementById('chat-list')
+  } catch (e) { list = null }
+  if (!list || !list.children) return false
+  const pinned = (state.cfg && Array.isArray(state.cfg.pinned)) ? state.cfg.pinned : []
+  const index = typeof chatRowIndex === 'function' ? chatRowIndex() : null
+  if (!index) return false
+  const wanted = []
+  for (const p of pinned) {
+    const row = index.rows.get(p.id)
+    if (!row) return false
+    wanted.push(row)
+  }
+  const live = []
+  for (const row of list.children) {
+    if (row && row.classList && row.classList.contains('chat-row')) live.push(row)
+  }
+  if (live.length !== wanted.length) return false
+  let inOrder = true
+  for (let i = 0; i < live.length; i++) if (live[i] !== wanted[i]) { inOrder = false; break }
+  if (inOrder) return true
+  const savedFocus = typeof favFocusSnapshot === 'function' ? favFocusSnapshot() : null
+  const savedScrollTop = Number(list.scrollTop) || 0
+  let reference = list.firstChild
+  let moved = 0
+  for (const row of wanted) {
+    while (reference && !(reference.classList && reference.classList.contains('chat-row'))) reference = reference.nextSibling
+    if (reference === row) { reference = row.nextSibling; continue }
+    list.insertBefore(row, reference || null)
+    moved += 1
+  }
+  if (stats) { stats.reorders += 1; stats.moves += moved }
+  if (Number.isFinite(list.scrollHeight) && Number.isFinite(list.clientHeight)) {
+    list.scrollTop = Math.min(savedScrollTop, Math.max(0, list.scrollHeight - list.clientHeight))
+  }
+  if (typeof restoreFavFocus === 'function') restoreFavFocus(savedFocus)
+  return true
+}
+
 function renderChatList() {
   const list = document.getElementById('chat-list')
   if (!list) return
+  const stats = typeof listPerfStats === 'function' ? listPerfStats() : null
+  if (stats) stats.builds += 1
+  // Поколение подписи unread-задачи двигается здесь: пересборка списка идёт
+  // после реальных изменений избранного/сервисов, а не на каждый опрос.
+  if (typeof noteUnreadSignatureFields === 'function') noteUnreadSignatureFields()
   const savedScrollTop = list.scrollTop
   // Частичные стенды (и старые сборки) могут не знать про фокус-помощники.
   const savedFocus = typeof favFocusSnapshot === 'function' ? favFocusSnapshot() : null
@@ -2198,7 +2348,9 @@ function renderChatList() {
   const cnt = document.getElementById('fav-count')
   if (cnt) cnt.textContent = has ? String(favs.length) : ''
 
-  for (const p of favs) list.appendChild(makeChatRow(p))
+  // Повторяющиеся названия и имена сервисов — один индекс на всю пересборку.
+  const labels = typeof favoritesLabelIndex === 'function' ? favoritesLabelIndex() : null
+  for (const p of favs) list.appendChild(makeChatRow(p, labels))
   applyFavFilter() // фильтр поиска живёт и после перерисовки списка
   // Фоновые обновления времени/аватаров не должны выкидывать пользователя
   // наверх длинного списка избранного во время ручной прокрутки.
@@ -2274,7 +2426,7 @@ function applyFavFilter() {
   if (nores) nores.classList.toggle('hidden', shown > 0 || !q)
 }
 
-function makeChatRow(p) {
+function makeChatRow(p, labels) {
   const svc = state.cfg.services.find(s => s.id === p.serviceId)
   const svcName = svc ? svc.name : '?'
   const row = document.createElement('div')
@@ -2333,8 +2485,13 @@ function makeChatRow(p) {
   try {
     const lc = s => String(s || '').trim().toLowerCase()
     const baseTitle = draftHas('title') ? pinDraft.title : p.title
-    const same = state.cfg.pinned.filter(q => q.serviceId === p.serviceId && lc(q.title) === lc(baseTitle))
-    if (same.length > 1) {
+    // Индекс подписей передаёт renderChatList: иначе на каждую строку
+    // приходилось бы фильтровать весь массив избранного.
+    const labelIndex = labels || (typeof favoritesLabelIndex === 'function' ? favoritesLabelIndex() : null)
+    const same = labelIndex
+      ? labelIndex.duplicates(p.serviceId, baseTitle)
+      : state.cfg.pinned.filter(q => q.serviceId === p.serviceId && lc(q.title) === lc(baseTitle)).length
+    if (same > 1) {
       const um = String(p.url || '').match(/#@([A-Za-z0-9_]{3,})/)
       const ip = um ? null : String(p.url || '').match(/#(-?\d+)/)
       if (um) dispTitle = baseTitle + ' (@' + um[1] + ')'
@@ -2699,7 +2856,12 @@ function selectChat(pinId, opts) {
     if (typeof runUnreadJob === 'function' && typeof pollUnreadService === 'function') {
       runUnreadJob('poll:' + svc.id, svc.id, async job => {
         try { await pollUnreadService(svc, job) }
-        finally { if (typeof refreshUnreadPresentation === 'function') refreshUnreadPresentation() }
+        finally {
+          // Один кадр — один пересчёт: несколько сервисов завершают опрос
+          // почти одновременно (P2-08).
+          if (typeof scheduleUnreadPresentation === 'function') scheduleUnreadPresentation()
+          else if (typeof refreshUnreadPresentation === 'function') refreshUnreadPresentation()
+        }
       }).catch(() => {})
     }
   }
@@ -3464,6 +3626,49 @@ function tgPidSafe(pin, pid, rowTitle) {
 
 // One logical job per service/task. A deadline releases the scheduler, not the
 // underlying Electron promise: unreadGuestCall keeps that physical call single-flight.
+
+// Значимые поля подписи unread-задачи: сервис и его избранное. Поколение
+// двигается только при их реальном изменении (зовётся из renderChatList), а не
+// на каждый job.wait: фильтрация, сортировка и JSON.stringify ушли из горячего
+// пути проверки актуальности задачи.
+function noteUnreadSignatureFields() {
+  const services = (((state.cfg && state.cfg.services) || []))
+    .map(s => [s.id, s.url, s.name, s.partition, s.icon].join('\u0000')).join('\u0001')
+  const pins = (((state.cfg && state.cfg.pinned) || []))
+    .map(p => [p.id, p.serviceId, p.url, p.title].join('\u0000')).join('\u0001')
+  const key = services + '\u0002' + pins
+  if (state.unreadSignatureKey === key) return Number(state.cfgGeneration) || 0
+  state.unreadSignatureKey = key
+  state.unreadSignatureCache = null
+  state.cfgGeneration = (Number(state.cfgGeneration) || 0) + 1
+  return state.cfgGeneration
+}
+
+function unreadJobSignature(svcId, key) {
+  const stats = typeof listPerfStats === 'function' ? listPerfStats() : null
+  const active = (key === 'mm:read' || String(key).indexOf('read:') === 0) ? (state.activePinId || '') : ''
+  const generation = Number(state.cfgGeneration) || 0
+  const serviceCount = (((state.cfg && state.cfg.services) || [])).length
+  const pinCount = (((state.cfg && state.cfg.pinned) || [])).length
+  const cache = state.unreadSignatureCache || (state.unreadSignatureCache = new Map())
+  const hit = cache.get(svcId)
+  // Счётчики набора ловят появление/удаление сервиса или пина даже там, где
+  // пересборка списка не успела объявить новое поколение (тестовые стенды).
+  if (hit && hit.generation === generation && hit.active === active &&
+      hit.serviceCount === serviceCount && hit.pinCount === pinCount) {
+    if (stats) stats.signatureCacheHits += 1
+    return hit.value
+  }
+  if (stats) stats.signatures += 1
+  const svc = (((state.cfg && state.cfg.services) || [])).find(s => s.id === svcId) || null
+  const pins = (((state.cfg && state.cfg.pinned) || [])).filter(p => p.serviceId === svcId)
+    .map(p => [p.id, p.url, p.title])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+  const value = JSON.stringify([svc, pins, active])
+  cache.set(svcId, { generation, active, serviceCount, pinCount, value })
+  return value
+}
+
 function runUnreadJob(key, svcId, work, budget = 4500) {
   const jobs = state.unreadJobs || (state.unreadJobs = new Map())
   const previous = jobs.get(key)
@@ -3472,9 +3677,11 @@ function runUnreadJob(key, svcId, work, budget = 4500) {
   const view = state.svcViews[svcId]
   const viewState = view && unreadViewState(view)
   const epoch = viewState && viewState.epoch
-  const signature = () => JSON.stringify([state.cfg.services.find(s => s.id === svcId),
-    state.cfg.pinned.filter(p => p.serviceId === svcId).map(p => [p.id, p.url, p.title]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
-    key.startsWith('read:') || key === 'mm:read' ? state.activePinId : ''])
+  const signature = typeof unreadJobSignature === 'function'
+    ? () => unreadJobSignature(svcId, key)
+    : () => JSON.stringify([state.cfg.services.find(s => s.id === svcId),
+      state.cfg.pinned.filter(p => p.serviceId === svcId).map(p => [p.id, p.url, p.title]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      key.startsWith('read:') || key === 'mm:read' ? state.activePinId : ''])
   const initial = signature()
   const revisions = state.unreadRevisions || (state.unreadRevisions = {})
   let revision = revisions[svcId] || 0
@@ -4191,7 +4398,9 @@ function eventFastpathSweep(serviceId, rows, duplicateTitles) {
     try {
       await pollUnreadService(svc, job, pinIds, { noScroll: true, eventFastpath: true, source: 'event' })
     } finally {
-      refreshUnreadPresentation()
+      // Событие тоже просит один пересчёт на кадр, а не по одному на сервис.
+      if (typeof scheduleUnreadPresentation === 'function') scheduleUnreadPresentation()
+      else refreshUnreadPresentation()
     }
   }).then(() => pinIds)
 }
@@ -4994,6 +5203,14 @@ if (typeof window !== 'undefined') {
     })),
     counterAgeMs: () => unreadCounterAges(Date.now())
   }
+  // Живой замер P2-08: сколько запросов на пересчёт пришло, сколько реально
+  // выполнено за кадр, сколько было полных пересборок списка и перестановок
+  // строк, сколько раз считалась подпись unread-задачи и собирался гостевой
+  // статический код. Только числа — ни названий чатов, ни адресов.
+  window.__chatHubListPerf = {
+    stats: () => Object.assign({}, listPerfStats()),
+    reset: () => Object.assign({}, listPerfReset())
+  }
 }
 
 // options.services — опросить только эти сервисы (планировщик зовёт те, чей
@@ -5023,7 +5240,11 @@ async function pollUnread(options) {
     return runUnreadJob('poll:' + svc.id, svc.id, async job => {
       job.slowIds = slowIds
       try { await pollUnreadService(svc, job, ids) }
-      finally { refreshUnreadPresentation() }
+      finally {
+        // Сервисы одного кадра складываются в один пересчёт строк/порядка.
+        if (typeof scheduleUnreadPresentation === 'function') scheduleUnreadPresentation()
+        else refreshUnreadPresentation()
+      }
     })
   }))
 }
@@ -5103,7 +5324,10 @@ async function refreshSelectedUnread(pinId) {
     const row = document.querySelector('.chat-row[data-pin="' + pinId + '"]')
     if (row) setRowBadge(row, { count: observed.count, mentions: observed.mentions,
       unread: observed.count > 0 || observed.mentions > 0 || !!observed.unread })
-    refreshUnreadPresentation()
+    // Чтение выбранного чата идёт перед опросом сервиса: пересчёт строк
+    // складывается с ним в один кадр (P2-08).
+    if (typeof scheduleUnreadPresentation === 'function') scheduleUnreadPresentation()
+    else refreshUnreadPresentation()
   })
 }
 
@@ -5280,8 +5504,10 @@ function mergeMaxChatTail(pinId, tail) {
     state.lastMsgPreview[pinId] = formatMaxPreview(text, tail.author || '').slice(0, 110)
   }
   // Строка и порядок — существующими функциями: refreshUnreadPresentation
-  // переписывает время/превью и вызывает sortFavoritesByActivity.
-  if (typeof refreshUnreadPresentation === 'function') refreshUnreadPresentation()
+  // переписывает время/превью и вызывает sortFavoritesByActivity. Хвост ленты
+  // приходит редко, поэтому один кадр задержки ничего не меняет.
+  if (typeof scheduleUnreadPresentation === 'function') scheduleUnreadPresentation()
+  else if (typeof refreshUnreadPresentation === 'function') refreshUnreadPresentation()
   return true
 }
 
@@ -5311,7 +5537,9 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     const documentUnchanged = typeof guestDocumentUnchanged === 'function' ? guestDocumentUnchanged : () => true
     const sessionMatches = typeof guestSessionMatches === 'function' ? guestSessionMatches : () => true
     const loginProbe = typeof probeGuestLoginState === 'function' ? probeGuestLoginState : async () => 'unknown'
-    // Состояние сеанса mm/ydx по ответу их экстрактора: страница входа —
+    // Счётчики P2-08: сколько раз статический код гостя собран и сколько раз
+    // переиспользован (см. guestStaticScripts ниже).
+    const perfStats = typeof listPerfStats === 'function' ? listPerfStats() : null
     // «auth», любой разобранный ответ со списком строк — живой сеанс «ok»,
     // всё остальное — «unknown». Тоже внутри функции: тот же срез исполняется
     // в тестовых харнессах.
@@ -5478,8 +5706,35 @@ async function pollUnreadService(svc, job, optionalIds, options) {
               const pending = unreadViewState(cand).pending.get('extract')
               if (pending) pending.slowIds = [...(job.slowIds || [])]
             }
-            return cand.executeJavaScript(
-            `(async () => {
+            // Параметры вызова: список избранного, разрешение прокрутки и режим
+            // сканирования. Всё остальное — статический код, он кэшируется.
+            const params = JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, remoteTitle: (state.maxRemoteTitle || {})[f.id] || '', pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg && !blindService && !partialService, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !eventMode && !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && (optionalIds !== undefined || (state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))
+              + ',' + JSON.stringify(allowScroll)
+              + (sweepOptions ? ',' + JSON.stringify(sweepOptions) : '')
+            // Статический код гостя (текст функций и пролог) готовится один раз
+            // на поколение документа: повторный опрос того же документа шлёт
+            // только параметры, а не заново собранный текст восьми функций.
+            // Поколение — эпоха вьюхи (растёт на навигации/перезагрузке), а не
+            // адрес: SPA-мессенджеры меняют хэш на каждом чате, и кэш по адресу
+            // рос бы без границы. Сами функции сверяются по идентичности —
+            // подменённый в стенде помощник сбрасывает кэш.
+            const staticParts = [__chatHubGrabAvatar, __chatHubScanRows, __chatHubBoundedAvatar, formatMaxPreview,
+              typeof parseChatTime === 'function' ? parseChatTime : null,
+              typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession : null,
+              typeof __chatHubTgAuthScreen === 'function' ? __chatHubTgAuthScreen : null,
+              typeof __chatHubMmAuthScreen === 'function' ? __chatHubMmAuthScreen : null,
+              typeof __chatHubYdxAuthScreen === 'function' ? __chatHubYdxAuthScreen : null,
+              ext]
+            const staticCache = state.guestStaticScripts || (state.guestStaticScripts = new Map())
+            const documentGeneration = (() => { try { return unreadViewState(cand).epoch || 0 } catch (e) { return 0 } })()
+            const staticKey = svc.id + '\u0000' + documentGeneration
+            let staticEntry = staticCache.get(staticKey)
+            const staticSame = !!staticEntry && staticEntry.parts.length === staticParts.length &&
+              staticParts.every((part, i) => staticEntry.parts[i] === part)
+            if (!staticSame) {
+              staticEntry = {
+                parts: staticParts,
+                text: `(async () => {
               const __grabAvatar = ${__chatHubGrabAvatar.toString()};
               const __chatHubScanRows = ${__chatHubScanRows.toString()};
               const __chatHubBoundedAvatar = ${__chatHubBoundedAvatar.toString()};
@@ -5489,7 +5744,12 @@ async function pollUnreadService(svc, job, optionalIds, options) {
               const __chatHubTgAuthScreen = ${typeof __chatHubTgAuthScreen === 'function' ? __chatHubTgAuthScreen.toString() : 'null'};
               const __chatHubMmAuthScreen = ${typeof __chatHubMmAuthScreen === 'function' ? __chatHubMmAuthScreen.toString() : 'null'};
               const __chatHubYdxAuthScreen = ${typeof __chatHubYdxAuthScreen === 'function' ? __chatHubYdxAuthScreen.toString() : 'null'};
-              return (${ext.toString()})(${JSON.stringify(favs.map(f => ({ id: f.id, url: f.url, title: f.title, remoteTitle: (state.maxRemoteTitle || {})[f.id] || '', pid: (svc.id === 'tg' && state.tgPeerOf[f.id]) || null, identityKey: (svc.id === 'tg' && state.tgIdentityKeys?.[f.id]) || '', needDialogMetadata: svc.id === 'tg' && cand === state.svcViews.tg && !blindService && !partialService, needMessageMetadata: svc.id === 'tg' && cand === state.svcViews.tg, needMessagePreview: svc.id === 'tg' && cand === state.svcViews.tg, needMetadataAvatar: svc.id === 'tg' && cand === state.svcViews.tg, needAvatar: !eventMode && !state.pinAvatars[f.id], needUnread: (svc.id === 'tg' || svc.id === 'max' || svc.id === 'ydx') && (optionalIds !== undefined || (state.activePinId && f.id === state.activePinId) || !state.unreadTotals[f.id] || Date.now() - ((state.unreadTotalsAt || {})[f.id] || 0) > 10000) })))},${JSON.stringify(allowScroll)}${sweepOptions ? ',' + JSON.stringify(sweepOptions) : ''});
+              return (${ext.toString()})(`
+              }
+              staticCache.set(staticKey, staticEntry)
+              if (perfStats) perfStats.guestScriptBuilds += 1
+            } else if (perfStats) perfStats.guestScriptReuses += 1
+            return cand.executeJavaScript(staticEntry.text + params + `);
             })()`
           ) }))
           const r = JSON.parse(out)
@@ -5834,6 +6094,16 @@ async function pollUnreadService(svc, job, optionalIds, options) {
 }
 
 function refreshUnreadPresentation() {
+  const stats = typeof listPerfStats === 'function' ? listPerfStats() : null
+  if (stats) stats.paints += 1
+  // Индексы на один пересчёт: строки по pin.id и сервисы по id. Раньше на
+  // каждый пин был отдельный querySelector и services.find — O(n²) за кадр.
+  const index = typeof chatRowIndex === 'function' ? chatRowIndex() : null
+  const svcById = new Map()
+  for (const svc of (state.cfg.services || [])) if (svc && svc.id) svcById.set(svc.id, svc)
+  const rowOf = index
+    ? (id => index.rows.get(id) || null)
+    : (id => document.querySelector('.chat-row[data-pin="' + id + '"]'))
   let favSumT = 0, favSumM = 0
   for (const p of state.cfg.pinned) {
     const total = (state.unreadTotals || {})[p.id]
@@ -5859,9 +6129,9 @@ function refreshUnreadPresentation() {
   // время последнего сообщения в строках: «Мессенджер · 17:30»
   // (в т.ч. MM — из API; полный текст времени — в подсказке)
   for (const p of state.cfg.pinned) {
-    const row = document.querySelector('.chat-row[data-pin="' + p.id + '"]')
+    const row = rowOf(p.id)
     if (!row) continue
-    const svc = state.cfg.services.find(s => s.id === p.serviceId)
+    const svc = svcById.get(p.serviceId) || null
     const tEl = row.querySelector('.row-time')
     if (tEl) {
       const want = state.lastMsgAt[p.id] ? fmtRowTime(state.lastMsgAt[p.id], state.lastMsgDayOnly?.[p.id] === true) : ''
@@ -6313,7 +6583,9 @@ function sortFavoritesByActivity() {
     .map(x => x.p)
   if (sorted.map(p => p.id).join('|') !== before) {
     state.cfg.pinned = sorted
-    renderChatList()
+    // Порядок изменился, набор строк — нет: переставляем существующие узлы.
+    // Полная пересборка нужна только если строки разошлись с избранным.
+    if (typeof reorderChatRows !== 'function' || reorderChatRows() !== true) renderChatList()
   }
 }
 
