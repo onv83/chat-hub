@@ -423,7 +423,12 @@ test('window autosave failure retains the previous in-memory window state', asyn
   vm.runInContext('createWindow()', f.ctx)
   f.faults['async.open'] = async () => { throw Error('private') }
   f.windows[0].events.resize()
-  await new Promise(resolve => setTimeout(resolve, 450))
+  // Очередь сохранения асинхронная: ждём уведомление с запасом, а не фиксированные
+  // 450 мс, иначе тест ловит ложное падение под нагрузкой параллельного прогона.
+  const noticeDeadline = Date.now() + 2000
+  while (!f.notices.length && Date.now() < noticeDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
   assert.equal(JSON.stringify(f.get()), before)
   assert.equal(fs.readFileSync(f.target, 'utf8'), good)
   assert.ok(f.notices.length)
