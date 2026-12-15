@@ -94,7 +94,7 @@ before(async () => {
   const functions = [
     'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'showAnnotationDialog', 'closeAllRowMenus',
     'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection',
-    'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePin', 'applyFavouriteDensity',
+    'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePinsTransaction', 'removePin', 'removeServiceTransaction', 'applyFavouriteDensity',
     'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows',
     'favFocusSnapshot', 'restoreFavFocus', 'configWriteErrorText', 'settingStatusNode', 'setStatusText',
     'showSettingStatus', 'clearSettingStatus', 'saveSettingFrom', 'setPinRowWriteStatus',

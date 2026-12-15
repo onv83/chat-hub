@@ -429,7 +429,7 @@ const pinMaps = ['liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'lastMsgAt', 'l
 test('lifecycle: 100 removed pins leave no cache keys or persisted activity', async () => {
   const state = { cfg: { pinned: [], activity: {}, selectedPinId: '' }, pinViews: {}, svcIcons: { tg: 'keep-icon' }, mmUserIds: { user: 'keep-user' } }
   for (const key of pinMaps) { state[key] = { keep: 'retained' }; state.cfg.activity[key] = { keep: 'persisted' } }
-  const ctx = context(['cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'removePin', 'activitySnapshot'], {
+  const ctx = context(['cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'removePinsTransaction', 'removePin', 'activitySnapshot'], {
     state, window: { hub: { saveConfig: async () => {} } },
     renderChatList() {}, updateSvcBar() {}, toast() {}
   })

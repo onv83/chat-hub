@@ -63,7 +63,8 @@ function fixture() {
   const toasts = []
   const ctx = sandbox([
     'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig',
-    'renderSvcRows', 'renderPinRows', 'favoritesExportErrorText'
+    'renderSvcRows', 'renderPinRows', 'favoritesExportErrorText',
+    'removePinsTransaction', 'removeServiceTransaction'
   ], {
     state,
     // P2-15 добавляет inline-статус строки; в этом узком стенде он не нужен.

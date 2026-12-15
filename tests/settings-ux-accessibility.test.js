@@ -395,7 +395,7 @@ function createSettingsEnv(options = {}) {
   for (const name of [
     'configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus',
     'clearSettingStatus', 'saveSettingFrom', 'initSettingsTabs', 'buildSettings',
-    'flushSettingsDrafts'
+    'flushSettingsDrafts', 'removePinsTransaction'
   ]) vm.runInContext(extractFunction(name), ctx)
 
   vm.runInContext('buildSettings', ctx)(sec)
@@ -552,6 +552,41 @@ test('отказ записи возвращает избранное и ост�
   const sticky = env.toasts.find(call => /очистить избранное/i.test(String(call[0])))
   assert.ok(sticky, 'тост об ошибке показан')
   assert.equal(sticky[1] && sticky[1].sticky, true, 'тост ошибки не исчезает сам')
+})
+
+test('очистка избранного снимает предпросмотр, авторство и вьюхи, а не только строки', async () => {
+  const pins = [
+    { id: 'p1', serviceId: 'mm', title: 'A', url: 'https://mm.fixture.invalid/a' },
+    { id: 'p2', serviceId: 'mm', title: 'B', url: 'https://mm.fixture.invalid/b' }
+  ]
+  const env = createSettingsEnv({ pinned: pins })
+  const removed = []
+  env.state.lastMsgAt = { p1: 1, p2: 2 }
+  env.state.lastMsgPreview = { p1: 'секрет', p2: 'живое' }
+  env.state.msgAuth = { p1: { text: 'секрет' }, p2: { text: 'живое' } }
+  env.state.cfg.activity = {
+    lastMsgAt: { p1: 1, p2: 2 },
+    lastMsgPreview: { p1: 'секрет', p2: 'живое' },
+    msgAuth: { p1: { text: 'секрет' }, p2: { text: 'живое' } }
+  }
+  env.state.pinViews = {
+    p1: { remove() { removed.push('p1') } },
+    p2: { remove() { removed.push('p2') } }
+  }
+  env.state.activePinId = 'p1'
+  env.setConfirm(true)
+  await env.resetButton().onclick()
+
+  assert.equal(env.state.cfg.pinned.length, 0, 'список очищен')
+  assert.equal(env.state.cfg.selectedPinId, '')
+  assert.equal(env.state.activePinId, '')
+  assert.deepEqual(Object.keys(env.state.lastMsgPreview), [], 'предпросмотр не остался')
+  assert.deepEqual(Object.keys(env.state.msgAuth), [], 'авторство не осталось')
+  assert.deepEqual(removed.sort(), ['p1', 'p2'], 'обе вьюхи уничтожены')
+  assert.deepEqual(Object.keys(env.state.pinViews), [])
+  assert.equal(env.state.cfg.activity.lastMsgPreview.p1, undefined, 'активность удалённой записи снята')
+  assert.equal(env.state.cfg.activity.lastMsgPreview.p2, undefined, 'активность второй удалённой записи снята')
+  assert.equal(env.saves.length, 1, 'сброс сохраняется ровно один раз')
 })
 
 /* ---------- 2. вкладки: явные ключи, tab/tabpanel, стрелки ---------- */

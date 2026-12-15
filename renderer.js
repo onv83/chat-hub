@@ -558,32 +558,43 @@ function ensureKeys(cfg) {
   if (!state.activityRestored) {
     state.activityRestored = true
     const A = cfg.activity || {}
+    // P2-01: активность восстанавливаем только для живых записей. Иначе
+    // предпросмотр удалённого чата снова попадал бы в память и в следующую
+    // запись activity (становился «вечным»).
+    const liveIds = new Set((Array.isArray(cfg.pinned) ? cfg.pinned : []).map(p => p && p.id).filter(Boolean))
     const merge = (dst, src) => { if (src && typeof src === 'object') for (const k of Object.keys(src)) { try { dst[k] = src[k] } catch (e) {} } }
-    merge(state.lastMsgAt, A.lastMsgAt)
+    const mergeLive = (dst, src) => {
+      if (!src || typeof src !== 'object') return
+      for (const k of Object.keys(src)) {
+        if (!liveIds.has(k)) continue
+        try { dst[k] = src[k] } catch (e) {}
+      }
+    }
+    mergeLive(state.lastMsgAt, A.lastMsgAt)
     state.lastMsgDayOnly = state.lastMsgDayOnly || {}
-    merge(state.lastMsgDayOnly, A.lastMsgDayOnly)
+    mergeLive(state.lastMsgDayOnly, A.lastMsgDayOnly)
     state.lastMsgSource = state.lastMsgSource || {}
-    merge(state.lastMsgSource, A.lastMsgSource)
-    merge(state.lastMsgText, A.lastMsgText)
-    merge(state.lastMsgPreview, A.lastMsgPreview)
-    merge(state.msgAuth, A.msgAuth)
+    mergeLive(state.lastMsgSource, A.lastMsgSource)
+    mergeLive(state.lastMsgText, A.lastMsgText)
+    mergeLive(state.lastMsgPreview, A.lastMsgPreview)
+    mergeLive(state.msgAuth, A.msgAuth)
     // The preview is authoritative; cached authors may enrich only the same message.
     for (const k of Object.keys(state.lastMsgPreview)) {
       state.lastMsgPreview[k] = restorePreviewAuthor(state.lastMsgPreview[k], (state.msgAuth || {})[k])
     }
-    merge(state.liveAct, A.liveAct)
+    mergeLive(state.liveAct, A.liveAct)
     // liveAct — время сообщения, а не момент обнаружения: старые значения
     // Date.now() нормализуем к lastMsgAt, иначе старые чаты всплывают наверх
     for (const k of Object.keys(state.liveAct)) {
       const msgAt = state.lastMsgAt[k] || 0
       if (msgAt && state.liveAct[k] > msgAt) state.liveAct[k] = msgAt
     }
-    merge(state.tgPeerOf, A.tgPeerOf)
-    merge(state.prevUnread, A.prevUnread)
+    mergeLive(state.tgPeerOf, A.tgPeerOf)
+    mergeLive(state.prevUnread, A.prevUnread)
     // база «новых» непрочитанных переживает перезапуск: без неё после
     // рестарта первый замер принимал весь запас за базу и счётчик пропадал
-    merge(state.unreadBaseC, A.unreadBaseC)
-    merge(state.unreadBaseM, A.unreadBaseM)
+    mergeLive(state.unreadBaseC, A.unreadBaseC)
+    mergeLive(state.unreadBaseM, A.unreadBaseM)
     // Журнал сеансов и журнал фолбэков времени строки: белый список —
     // только известные сервисы и проверенные поля записей, лимиты те же.
     if (typeof restoreServiceSessionLog === 'function') {
@@ -592,10 +603,12 @@ function ensureKeys(cfg) {
     if (typeof restoreServiceTimeFallbackLog === 'function') {
       state.serviceTimeFallbackLog = restoreServiceTimeFallbackLog(A.serviceTimeFallbackLog)
     }
-    for (const key of ['unreadTotals', 'unreadTotalsAt', 'unreadDots', 'svcTabTotals']) {
+    for (const key of ['unreadTotals', 'unreadTotalsAt', 'unreadDots']) {
       state[key] = state[key] || {}
-      merge(state[key], A[key])
+      mergeLive(state[key], A[key])
     }
+    state.svcTabTotals = state.svcTabTotals || {}
+    merge(state.svcTabTotals, A.svcTabTotals)
     // Older versions persisted virtual-list totals without marking them as a
     // partial lower bound. They must not block a fresh observation forever.
     let droppedLegacyTabTotal = false
@@ -606,6 +619,40 @@ function ensureKeys(cfg) {
       }
     }
     if (droppedLegacyTabTotal && state.cfg.activity) state.cfg.activity.svcTabTotals = { ...state.svcTabTotals }
+    // P2-01: предыдущая версия конфига не должна возвращать активность
+    // удалённых записей. Карты cfg.activity чистим по живому списку; текст
+    // превью/авторства храним только при явно включённой опции и не дольше
+    // TTL. Изменение уходит в main ближайшим debounce-сохранением.
+    let droppedOldActivity = droppedLegacyTabTotal
+    const storedMaps = ['lastMsgAt', 'lastMsgDayOnly', 'lastMsgText', 'lastMsgSource', 'lastMsgPreview', 'msgAuth', 'liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'tgPeerOf', 'tgIdentityKeys', 'pinAvatars', 'unreadBaseC', 'unreadBaseM', 'unreadTotals', 'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle']
+    for (const key of storedMaps) {
+      const map = A[key]
+      if (!map || typeof map !== 'object') continue
+      for (const id of Object.keys(map)) if (!liveIds.has(id)) { delete map[id]; droppedOldActivity = true }
+    }
+    if (cfg.activity && cfg.activityTextCache !== true) {
+      if (cfg.activity.lastMsgPreview) { delete cfg.activity.lastMsgPreview; droppedOldActivity = true }
+      if (cfg.activity.msgAuth) { delete cfg.activity.msgAuth; droppedOldActivity = true }
+    } else if (cfg.activity) {
+      const ttl = typeof ACTIVITY_TEXT_CACHE_TTL_MS === 'number' ? ACTIVITY_TEXT_CACHE_TTL_MS : 604800000
+      const now = Date.now()
+      const stale = id => {
+        const at = Number((state.lastMsgAt || {})[id] || 0)
+        return at > 0 && now - at > ttl
+      }
+      for (const id of Object.keys(state.lastMsgPreview || {})) {
+        if (stale(id)) { delete state.lastMsgPreview[id]; droppedOldActivity = true }
+      }
+      for (const id of Object.keys(state.msgAuth || {})) {
+        if (stale(id)) { delete state.msgAuth[id]; droppedOldActivity = true }
+      }
+      for (const key of ['lastMsgPreview', 'msgAuth']) {
+        const map = cfg.activity[key]
+        if (!map || typeof map !== 'object') continue
+        for (const id of Object.keys(map)) if (stale(id)) { delete map[id]; droppedOldActivity = true }
+      }
+    }
+    if (droppedOldActivity && typeof scheduleActSave === 'function') scheduleActSave()
     console.log('[hub] активность восстановлена из конфига:', Object.keys(A.lastMsgAt || {}).length, 'времён')
   }
   // РАЗОВЫЙ сброс испорченной активности: баг «дельт» записал backlog как новые
@@ -679,14 +726,18 @@ function ensureKeys(cfg) {
 // П.13: сохранение накопленной активности в config.json — дебаунс 20 с,
 // пишем только когда что-то реально накопили (времена/pid/liveAct)
 let actSaveTimer = 0
+// P2-01: долговременный кэш ТЕКСТА — отдельная опция. По умолчанию в снимке
+// остаются только время и счётчики: lastMsgPreview/msgAuth не пишутся вовсе.
+// При включении текст хранится только для живых избранных чатов, обрезается
+// по длине и устаревает через 7 дней без новых сообщений.
+const ACTIVITY_TEXT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const ACTIVITY_TEXT_CACHE_MAX_CHARS = 300
 function activitySnapshot() {
   const snapshot = {
     lastMsgAt: { ...state.lastMsgAt },
     lastMsgDayOnly: { ...state.lastMsgDayOnly },
     lastMsgSource: { ...state.lastMsgSource },
     lastMsgText: { ...state.lastMsgText },
-    lastMsgPreview: { ...state.lastMsgPreview },
-    msgAuth: { ...state.msgAuth },
     liveAct: { ...state.liveAct },
     tgPeerOf: { ...state.tgPeerOf },
     prevUnread: { ...state.prevUnread },
@@ -696,6 +747,32 @@ function activitySnapshot() {
     unreadTotalsAt: { ...state.unreadTotalsAt },
     unreadDots: { ...state.unreadDots },
     svcTabTotals: { ...state.svcTabTotals }
+  }
+  // Текстовая часть — только по явной опции. Список живых записей и TTL
+  // проверяются здесь же: удалённый чат не должен воскресать после перезапуска.
+  if (state.cfg && state.cfg.activityTextCache === true) {
+    const ttl = typeof ACTIVITY_TEXT_CACHE_TTL_MS === 'number' ? ACTIVITY_TEXT_CACHE_TTL_MS : 604800000
+    const maxChars = typeof ACTIVITY_TEXT_CACHE_MAX_CHARS === 'number' ? ACTIVITY_TEXT_CACHE_MAX_CHARS : 300
+    const live = new Set((state.cfg.pinned || []).map(p => p && p.id).filter(Boolean))
+    const now = Date.now()
+    const isFresh = id => {
+      const at = Number((state.lastMsgAt || {})[id] || 0)
+      return !(at > 0) || now - at <= ttl
+    }
+    const preview = {}
+    for (const [id, text] of Object.entries(state.lastMsgPreview || {})) {
+      if (!live.has(id) || !isFresh(id) || !text) continue
+      preview[id] = String(text).slice(0, maxChars)
+    }
+    const auth = {}
+    for (const [id, entry] of Object.entries(state.msgAuth || {})) {
+      if (!live.has(id) || !isFresh(id) || !entry || typeof entry !== 'object') continue
+      const copy = { ...entry }
+      if (typeof copy.text === 'string') copy.text = copy.text.slice(0, maxChars)
+      auth[id] = copy
+    }
+    snapshot.lastMsgPreview = preview
+    snapshot.msgAuth = auth
   }
   // Журналы сеансов и фолбэков времени входят в накопленную активность, но
   // пустыми config.json не засоряют: ключи появляются только с записями.
@@ -2863,29 +2940,170 @@ function renderViewHead(p, svc) {
   head.querySelector('#vh-close').onclick = () => removePin(p.id)
 }
 
-async function removePin(pinId) {
-  const removed = state.cfg.pinned.find(x => x.id === pinId)
-  state.cfg.pinned = state.cfg.pinned.filter(x => x.id !== pinId)
-  if (state.cfg.selectedPinId === pinId) {
-    state.cfg.selectedPinId = ''
-  }
-  // гигиена: не оставляем записи удалённых чатов в картах состояния
-  for (const k of ['liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'lastMsgAt', 'lastMsgDayOnly', 'lastMsgSource', 'lastMsgText', 'tgPeerOf', 'tgIdentityKeys', 'pinAvatars', 'lastMsgPreview', 'msgAuth', 'unreadBaseC', 'unreadBaseM', 'unreadTotals', 'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle']) {
-    try { delete state[k][pinId] } catch (e) {}
-  }
-  // ...и в сохранённой активности конфига (п.13)
-  if (state.cfg.activity) {
-    for (const k of Object.keys(state.cfg.activity)) {
-      // журналы сеансов/фолбэков — массивы и карты сервисов, а не pinId:
-      // удаление пина к ним не относится, по pinId их чистить нечего
-      if (k === 'serviceSessionLog' || k === 'serviceTimeFallbackLog') continue
-      try { delete state.cfg.activity[k][pinId] } catch (e) {}
+// P2-01: единая транзакция удаления набора записей избранного.
+// Один проход меняет массив записей, выбор, карты предпросмотра/авторства и
+// служебные карты, отложенные задачи (черновики, очереди правок, таймеры и
+// очередь предзагрузки webview) и оба списка. Активность снимается только с
+// фактически живых записей: id, которых не было в cfg.pinned на входе, не
+// трогаются. persist:false — вызывающий сохраняет конфиг сам (сброс списка,
+// удаление сервиса до «Сохранить и перезапустить»).
+async function removePinsTransaction(pinIds, opts = {}) {
+  const options = opts && typeof opts === 'object' ? opts : {}
+  const requested = new Set((Array.isArray(pinIds) ? pinIds : [pinIds])
+    .map(id => String(id == null ? '' : id)).filter(Boolean))
+  const current = Array.isArray(state.cfg.pinned) ? state.cfg.pinned : []
+  const removed = current.filter(p => p && requested.has(String(p.id)))
+  const removedIds = new Set(removed.map(p => String(p.id)))
+  if (!removedIds.size) return { removed: [], serviceIds: [], removedIds }
+
+  // 1. Массив записей.
+  state.cfg.pinned = current.filter(p => !(p && removedIds.has(String(p.id))))
+
+  // 2. Выбор: удалённая запись не должна оставаться выбранной; заодно снимаем
+  // ссылку на запись, которой уже нет в списке (устаревший selectedPinId).
+  const liveIds = new Set(state.cfg.pinned.map(p => p && String(p.id)).filter(Boolean))
+  const selected = String(state.cfg.selectedPinId || '')
+  if (removedIds.has(selected) || (selected && !liveIds.has(selected))) state.cfg.selectedPinId = ''
+  const active = String(state.activePinId || '')
+  if (removedIds.has(active) || (active && !liveIds.has(active))) state.activePinId = ''
+
+  // 3. Карты предпросмотра, авторства и служебные карты — только для
+  // удалённых записей. Остальные живые записи не теряют данные.
+  const stateMaps = ['liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'lastMsgAt', 'lastMsgDayOnly',
+    'lastMsgSource', 'lastMsgText', 'lastMsgPreview', 'msgAuth', 'tgPeerOf', 'tgIdentityKeys',
+    'pinAvatars', 'unreadBaseC', 'unreadBaseM', 'unreadTotals', 'unreadTotalsAt', 'unreadDots',
+    'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle']
+  for (const id of removedIds) {
+    for (const key of stateMaps) {
+      const map = state[key]
+      if (map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, id)) delete map[id]
     }
   }
-  await saveConfig(state.cfg)
-  renderChatList()
-  if (removed) updateSvcBar(removed.serviceId)
+
+  // 4. Активность в конфиге. Если текущая версия activity ещё не содержит,
+  // берём предыдущую подтверждённую версию — иначе удаление не попадёт в патч
+  // config:save (main мержит его с уже сохранённым конфигом).
+  let activity = state.cfg.activity
+  const confirmedActivity = state.confirmedCfg && state.confirmedCfg.activity
+  if ((!activity || typeof activity !== 'object') && confirmedActivity && typeof confirmedActivity === 'object') {
+    activity = JSON.parse(JSON.stringify(confirmedActivity))
+    state.cfg.activity = activity
+  }
+  const activityMaps = ['lastMsgAt', 'lastMsgDayOnly', 'lastMsgText', 'lastMsgSource',
+    'lastMsgPreview', 'msgAuth', 'liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'tgPeerOf',
+    'tgIdentityKeys', 'pinAvatars', 'unreadBaseC', 'unreadBaseM', 'unreadTotals',
+    'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle']
+  if (activity && typeof activity === 'object') {
+    // Не мутируем подтверждённую версию: иначе diff не увидит очистку.
+    if (confirmedActivity === activity) {
+      activity = JSON.parse(JSON.stringify(activity))
+      state.cfg.activity = activity
+    }
+    // Текущая версия могла содержать лишь часть карт (например, только
+    // unreadBase после открытия чата). Недостающие берём из предыдущей
+    // подтверждённой версии, чтобы патч не потерял активность живых записей.
+    if (confirmedActivity && typeof confirmedActivity === 'object') {
+      for (const key of Object.keys(confirmedActivity)) {
+        if (key in activity) continue
+        const value = confirmedActivity[key]
+        if (value && typeof value === 'object') activity[key] = JSON.parse(JSON.stringify(value))
+      }
+    }
+    for (const key of activityMaps) {
+      const map = activity[key]
+      if (!map || typeof map !== 'object') continue
+      for (const id of removedIds) if (Object.prototype.hasOwnProperty.call(map, id)) delete map[id]
+    }
+    // Текст живых записей здесь не трогаем: при выключенной опции его
+    // вычищает снимок activitySnapshot и main при каждой записи конфига.
+  }
+
+  // 5. Отложенные задачи записи: черновики и очереди правок удалённого пина.
+  for (const id of removedIds) {
+    for (const key of ['pinDrafts', 'pinEditSeq', 'pinCommitQueues', 'pinEditBaseline']) {
+      const map = state[key]
+      if (map && typeof map === 'object') delete map[id]
+    }
+  }
+
+  // 6. webview: уничтожаем сразу, не надеясь на перерисовку списка (она может
+  // не выполниться, если «Сборная» ещё не построена или её DOM уже снят).
+  for (const id of removedIds) {
+    const view = state.pinViews && state.pinViews[id]
+    if (!view) continue
+    if (typeof destroyPinView === 'function') destroyPinView(id, view)
+    else {
+      try { view.remove() } catch (e) {}
+      try { delete state.pinViews[id] } catch (e) {}
+    }
+  }
+
+  // 7. Оба списка: «Сборная» и таблица «Настройки → Избранное».
+  if (options.render !== false) {
+    try { if (typeof renderChatList === 'function') renderChatList() } catch (e) {}
+    try {
+      if (typeof renderPinRows === 'function' && typeof document !== 'undefined') {
+        renderPinRows(document.getElementById ? document.getElementById('pin-rows') : undefined)
+      }
+    } catch (e) {}
+  }
+
+  // 8. Запись. Сброс списка и удаление сервиса сами управляют сохранением.
+  if (options.persist !== false) await saveConfig(state.cfg)
+
+  return {
+    removed,
+    removedIds,
+    serviceIds: Array.from(new Set(removed.map(p => p.serviceId).filter(Boolean)))
+  }
+}
+
+// Удаление сервиса: его вкладка/вьюха и все его избранные записи уходят
+// вместе. Возвращает результат транзакции записей.
+function removeServiceTransaction(serviceId, opts = {}) {
+  const services = Array.isArray(state.cfg.services) ? state.cfg.services : []
+  const service = services.find(s => s && s.id === serviceId)
+  if (!service) return Promise.resolve({ removed: [], serviceIds: [], removedIds: new Set() })
+  const pinIds = (Array.isArray(state.cfg.pinned) ? state.cfg.pinned : [])
+    .filter(p => p && p.serviceId === serviceId).map(p => p.id)
+  state.cfg.services = services.filter(s => s !== service)
+  // Как и в транзакции записей: подтверждённый снимок не мутируем, иначе
+  // config:save не увидит изменения и сервисные журналы останутся в конфиге.
+  if (state.cfg.activity && state.confirmedCfg && state.cfg.activity === state.confirmedCfg.activity) {
+    state.cfg.activity = JSON.parse(JSON.stringify(state.cfg.activity))
+  }
+  // Сервисные карты и журналы не должны переживать удалённый мессенджер.
+  for (const key of ['svcTabTotals', 'svcIdleAt', 'svcGuardCooldown', 'svcIcons']) {
+    const map = state[key]
+    if (map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, serviceId)) delete map[serviceId]
+  }
+  if (state.serviceSessionLog && typeof state.serviceSessionLog === 'object') delete state.serviceSessionLog[serviceId]
+  if (state.cfg.activity && state.cfg.activity.serviceSessionLog) delete state.cfg.activity.serviceSessionLog[serviceId]
+  if (state.cfg.activity && state.cfg.activity.svcTabTotals) delete state.cfg.activity.svcTabTotals[serviceId]
+  // Сначала закрываем сервисную вкладку (её процесс), затем — пин-вьюхи.
+  if (typeof retireServiceView === 'function') {
+    try { retireServiceView(serviceId) } catch (e) {}
+  } else if (state.svcViews && state.svcViews[serviceId]) {
+    try { state.svcViews[serviceId].remove() } catch (e) {}
+    delete state.svcViews[serviceId]
+  }
+  if (typeof document !== 'undefined' && document.querySelector) {
+    const tab = document.querySelector('#tabs .tab[data-tab="svc:' + serviceId + '"]')
+    if (tab && typeof tab.remove === 'function') tab.remove()
+    const sec = document.querySelector('section[data-tab="svc:' + serviceId + '"]')
+    if (sec && typeof sec.remove === 'function') sec.remove()
+  }
+  return removePinsTransaction(pinIds, opts)
+}
+
+async function removePin(pinId) {
+  const result = await removePinsTransaction([pinId])
+  if (!result.removed.length) return result
+  for (const serviceId of result.serviceIds) {
+    try { updateSvcBar(serviceId) } catch (e) {}
+  }
   toast('Убрано из избранного')
+  return result
 }
 
 // 📌 как в Telegram: клик по пину закрепляет чат группой сверху автосортировки
@@ -5521,13 +5739,10 @@ async function pollUnreadService(svc, job, optionalIds, options) {
           if (lb && lb.text) {
             state.msgAuth = state.msgAuth || {}
             state.msgAuth[r.id] = { ...lb }
-            // сохраняем выученное авторство — переживает перезапуск
-            state.cfg.activity = state.cfg.activity || {}
-            state.cfg.activity.msgAuth = state.msgAuth
-            if (!state.msgAuthSaveAt || Date.now() - state.msgAuthSaveAt > 10000) {
-              state.msgAuthSaveAt = Date.now()
-              try { saveConfig(state.cfg).catch(() => {}) } catch (e) {}
-            }
+            // P2-01: текст авторства сохраняется только через activitySnapshot
+            // (опция activityTextCache + живой список записей). Прямая запись
+            // в cfg.activity обходила бы политику и держала текст удалённых чатов.
+            if (typeof scheduleActSave === 'function') scheduleActSave()
             state.lastMsgPreview[r.id] = restorePreviewAuthor(r.preview, lb, r.messageId)
           }
         } catch (e) {}
@@ -5540,12 +5755,8 @@ async function pollUnreadService(svc, job, optionalIds, options) {
           if (lb && lb.text) {
             state.msgAuth = state.msgAuth || {}
             state.msgAuth[r.id] = { ...lb }
-            state.cfg.activity = state.cfg.activity || {}
-            state.cfg.activity.msgAuth = state.msgAuth
-            if (!state.msgAuthSaveAt || Date.now() - state.msgAuthSaveAt > 10000) {
-              state.msgAuthSaveAt = Date.now()
-              try { saveConfig(state.cfg).catch(() => {}) } catch (e) {}
-            }
+            // P2-01: см. ветку TG выше — текст живёт только в activitySnapshot.
+            if (typeof scheduleActSave === 'function') scheduleActSave()
             state.lastMsgPreview[r.id] = restorePreviewAuthor(state.lastMsgPreview[r.id], lb, r.messageId)
           }
         } catch (e) {}
@@ -13576,6 +13787,11 @@ function buildSettings(sec) {
         <label>Число активных чатов: <input type="number" id="priority-polling-count" min="1" max="500" step="1"></label>
         <p class="hint">Самые активные чаты из всех мессенджеров проверяются каждые 5 секунд; остальные — по очереди примерно за 5 минут. Если настройка выключена, проверяются все чаты.</p>
       </fieldset>
+      <fieldset class="setting-group" data-setting-group="activity-text-cache">
+        <legend>Превью последних сообщений</legend>
+        <label><input type="checkbox" id="activity-text-cache"> Сохранять текст превью и автора между запусками</label>
+        <p class="hint">По умолчанию между запусками сохраняются только время последнего сообщения и счётчики непрочитанного; текст превью и авторство живут в памяти до закрытия ChatHub. При включении они хранятся только для живых избранных чатов, обрезаются до 300 символов и удаляются через 7 дней без новых сообщений, при удалении чата или отключении настройки.</p>
+      </fieldset>
       <div id="pin-rows"></div>
 
       <div class="form-row">
@@ -13666,6 +13882,21 @@ function buildSettings(sec) {
       }
       state.cfg.priorityPollingCount = value
       saveSettingFrom(priorityCount)
+    }
+  }
+  // P2-01: долговременный кэш текста — отдельная опция. Выключение сразу
+  // убирает ранее сохранённый текст из конфига; в памяти превью доживают
+  // текущую сессию и перезапуск уже не переживают.
+  const activityTextCacheCb = sec.querySelector('#activity-text-cache')
+  if (activityTextCacheCb) {
+    activityTextCacheCb.checked = state.cfg.activityTextCache === true
+    activityTextCacheCb.onchange = () => {
+      state.cfg.activityTextCache = activityTextCacheCb.checked
+      if (!activityTextCacheCb.checked && state.cfg.activity) {
+        delete state.cfg.activity.lastMsgPreview
+        delete state.cfg.activity.msgAuth
+      }
+      saveSettingFrom(activityTextCacheCb)
     }
   }
   // «Показывать @упоминания отдельно в избранном»: отдельный бейдж @N рядом
@@ -13952,13 +14183,19 @@ function buildSettings(sec) {
     resetBtn.disabled = true
     const previousPins = state.cfg.pinned
     const previousSelected = state.cfg.selectedPinId
-    state.cfg.pinned = []
-    state.cfg.selectedPinId = ''
+    // P2-01: сброс — та же транзакция, что и удаление одной записи: массив,
+    // выбор, предпросмотр/авторство, вьюхи и оба списка. Запись конфига — одна.
     try {
+      const ids = (Array.isArray(previousPins) ? previousPins : []).map(p => p && p.id).filter(Boolean)
+      removePinsTransaction(ids, { persist: false, render: false })
       await saveConfig(state.cfg)
     } catch (error) {
       state.cfg.pinned = previousPins
       state.cfg.selectedPinId = previousSelected
+      // Отказ записи возвращает список и оба его представления; данные
+      // предпросмотра уже сняты — в config.json они тоже не вернутся.
+      try { renderPinRows(sec.querySelector('#pin-rows')) } catch (e) {}
+      try { renderChatList() } catch (e) {}
       setStatusText(resetStatus, 'Не удалось очистить: ' + configWriteErrorText(error))
       toast('Не удалось очистить избранное', { sticky: true })
       resetBtn.disabled = false
@@ -14021,12 +14258,12 @@ function renderSvcRows(host, settingsRoot) {
     row.querySelector('.f-proxy').onblur = () => commit('proxy')
     row.querySelector('.del').onclick = () => {
       if (!confirm('Удалить «' + s.name + '» вместе с его избранными чатами?')) return
-      state.cfg.services.splice(i, 1)
-      state.cfg.pinned = state.cfg.pinned.filter(p => p.serviceId !== s.id)
+      // P2-01: сервис, его вкладка/вьюха, избранные записи и их предпросмотр
+      // удаляются одной транзакцией; сохранение — по «Сохранить и перезапустить».
+      removeServiceTransaction(s.id, { persist: false })
       renderSvcRows(host, settingsRoot)
       renderCssRows(settingsRoot.querySelector('#css-rows'))
       renderZoomRows(settingsRoot.querySelector('#zoom-rows'))
-      renderPinRows(settingsRoot.querySelector('#pin-rows'))
     }
     host.appendChild(row)
   })
@@ -14380,11 +14617,9 @@ function renderPinRows(host) {
     row.querySelector('.del').onclick = async () => {
       // Записи уже нет в актуальном конфиге — кнопка устарела, ничего не делаем.
       if (!state.cfg.pinned.some(item => item.id === pinId)) return
-      state.cfg.pinned = state.cfg.pinned.filter(item => item.id !== pinId)
-      // Оба списка сразу в одном состоянии: таблица настроек и основной список.
-      renderPinRows(host)
-      renderChatList()
-      await saveConfig(state.cfg)
+      // P2-01: общая транзакция — массив, выбор, предпросмотр/авторство,
+      // вьюха и оба списка в одном состоянии.
+      await removePinsTransaction([pinId])
     }
     host.appendChild(row)
   })

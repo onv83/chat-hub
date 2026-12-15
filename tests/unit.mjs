@@ -553,7 +553,7 @@ function startupSandbox(interactive = false) {
   }
   if (interactive) {
     Object.assign(ctx, { setRowAvatar: noop, setRowPreview: noop, toast: noop, clearInterval: noop, applyColumnTweaks: noop })
-    for (const name of ['setRowBadge', 'makeChatRow', 'selectChat', 'ensurePinView', 'renderViewHead', 'removePin', 'destroyPinView']) {
+    for (const name of ['setRowBadge', 'makeChatRow', 'selectChat', 'ensurePinView', 'renderViewHead', 'removePinsTransaction', 'removePin', 'destroyPinView']) {
       vm.runInContext(extractFunction(name), ctx)
     }
   }

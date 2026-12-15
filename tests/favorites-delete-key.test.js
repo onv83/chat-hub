@@ -207,7 +207,7 @@ function createEnv(pins = fixturePins()) {
     confirm: () => true
   })
 
-  for (const name of ['renderPinRows', 'sortFavoritesByActivity', 'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig']) {
+  for (const name of ['renderPinRows', 'sortFavoritesByActivity', 'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'removePinsTransaction']) {
     vm.runInContext(extractFunction(name), ctx)
   }
   return { document, host, state, saves, renders, ctx }

@@ -129,6 +129,10 @@ const DEFAULT_CONFIG = {
   },
   zoom: { mm: 1, tg: 1, max: 1, ydx: 1 },
   favBadgeAlways: false,
+  // P2-01: по умолчанию в activity хранятся только время и счётчики.
+  // Текст превью и авторство — отдельная опция; при выключенной опции main
+  // вычищает их из любой сохраняемой версии конфига.
+  activityTextCache: false,
   pinned: []
 }
 
@@ -189,6 +193,7 @@ function validateConfig(value) {
   if ('favCommentStyle' in value && !['muted', 'title'].includes(value.favCommentStyle)) invalid()
   if ('favCommentPlacement' in value && !['inline', 'right'].includes(value.favCommentPlacement)) invalid()
   if ('favoritesMentionBadge' in value && typeof value.favoritesMentionBadge !== 'boolean') invalid()
+  if ('activityTextCache' in value && typeof value.activityTextCache !== 'boolean') invalid()
   if ('serviceMemorySaver' in value && typeof value.serviceMemorySaver !== 'boolean') invalid()
   if ('serviceBackgroundThrottling' in value && typeof value.serviceBackgroundThrottling !== 'boolean') invalid()
   if ('serviceIdleUnload' in value && typeof value.serviceIdleUnload !== 'boolean') invalid()
@@ -207,6 +212,38 @@ function validateConfig(value) {
     if ('maximized' in value.windowState && typeof value.windowState.maximized !== 'boolean') invalid()
   }
   return value // Unknown keys are intentionally retained, including nested fields.
+}
+
+// P2-01: карты активности с ключом pinId. Сервисные карты (svcTabTotals,
+// журналы сеансов) сюда не входят: их ключ — id мессенджера, а не записи.
+const PIN_ACTIVITY_MAPS = [
+  'lastMsgAt', 'lastMsgDayOnly', 'lastMsgText', 'lastMsgSource', 'lastMsgPreview',
+  'msgAuth', 'liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'tgPeerOf',
+  'tgIdentityKeys', 'pinAvatars', 'unreadBaseC', 'unreadBaseM', 'unreadTotals',
+  'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle'
+]
+
+// Удалённая запись не должна оставлять активность ни в одной версии конфига:
+// при каждой записи main сверяет activity с итоговым списком избранного.
+// Предыдущая версия (config:save мержит патч с текущим config) уже не может
+// вернуть предпросмотр удалённого чата; текстовая часть хранится только при
+// явно включённой опции activityTextCache.
+function pruneActivityForLivePins(cfg) {
+  if (!configObject(cfg)) return cfg
+  const live = new Set((Array.isArray(cfg.pinned) ? cfg.pinned : [])
+    .map(item => item && item.id).filter(id => typeof id === 'string' && id))
+  const activity = cfg.activity
+  if (!configObject(activity)) return cfg
+  for (const key of PIN_ACTIVITY_MAPS) {
+    const map = activity[key]
+    if (!configObject(map)) continue
+    for (const id of Object.keys(map)) if (!live.has(id)) delete map[id]
+  }
+  if (cfg.activityTextCache !== true) {
+    delete activity.lastMsgPreview
+    delete activity.msgAuth
+  }
+  return cfg
 }
 
 function loadConfig() {
@@ -255,7 +292,9 @@ function loadConfig() {
     merged.columnCss = { ...merged.columnCss, ...base.columnCss }
     merged.cssDefaultsVersion = base.cssDefaultsVersion
   }
-  return merged
+  // Старая версия конфига могла хранить предпросмотр чатов, которых уже нет
+  // в избранном (и текст при выключенной опции). В память не пускаем.
+  return pruneActivityForLivePins(merged)
 }
 
 let config = loadConfig()
@@ -382,7 +421,10 @@ function enqueueConfigChange(buildNext) {
   const run = configSaveChain.then(async () => {
     const previous = config
     const previousTransport = snapshotServiceTransport(previous)
-    const next = buildNext(previous)
+    // P2-01: activity чистится по ИТОГОВОМУ списку избранного, а не по патчу
+    // рендерера. Поэтому удаление записи/сервиса не оставляет предпросмотр
+    // даже если какой-то путь UI забыл очистить свою карту.
+    const next = pruneActivityForLivePins(buildNext(previous))
     await persistConfig(next)
     config = next
     applyServiceChanges(previousTransport, next)

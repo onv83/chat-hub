@@ -631,3 +631,64 @@ test('write failure rejects the IPC promise asynchronously and keeps the previou
   assert.equal(JSON.stringify(f.get()), before, 'подтверждённое состояние в памяти не изменилось')
   assert.deepEqual(fs.readdirSync(f.dir).sort(), ['config.json', 'config.json.bak'])
 })
+
+/* ---------- P2-01: предпросмотр не живёт дольше записи избранного ---------- */
+
+const activityConfig = JSON.stringify({
+  services: [],
+  pinned: [{ id: 'p', serviceId: 'mm', url: 'https://example.test/p' }],
+  activity: {
+    lastMsgAt: { p: 1, dead: 2 },
+    lastMsgPreview: { p: 'живой текст', dead: 'мёртвый текст' },
+    msgAuth: { p: { text: 'живой текст' }, dead: { text: 'мёртвый текст' } },
+    svcTabTotals: { mm: { t: 1, m: 0 } }
+  }
+})
+
+test('P2-01: по умолчанию activity хранит только время/счётчики и чистится от удалённых записей', async t => {
+  const f = fixture(t, activityConfig)
+  const loaded = f.get()
+  assert.equal(loaded.activityTextCache, false, 'текстовый кэш по умолчанию выключен')
+  assert.deepEqual(JSON.parse(JSON.stringify(loaded.activity.lastMsgAt)), { p: 1 }, 'активность удалённой записи не попала в память')
+  assert.equal('lastMsgPreview' in loaded.activity, false, 'текст не хранится по умолчанию')
+  assert.equal('msgAuth' in loaded.activity, false, 'авторство не хранится по умолчанию')
+
+  assert.equal(await f.save({ ...loaded, pinned: [] }), true)
+  const saved = JSON.parse(fs.readFileSync(f.target, 'utf8'))
+  assert.deepEqual(saved.activity.lastMsgAt, {}, 'при удалении записи её активность стёрта')
+  assert.deepEqual(saved.activity.svcTabTotals, { mm: { t: 1, m: 0 } }, 'счётчики сервиса сохранены')
+  assert.equal('lastMsgPreview' in saved.activity, false)
+  assert.equal('msgAuth' in saved.activity, false)
+})
+
+test('P2-01: activityTextCache сохраняет текст только живых записей', async t => {
+  const initial = JSON.stringify({
+    services: [],
+    pinned: [{ id: 'p', serviceId: 'mm', url: 'https://example.test/p' }],
+    activityTextCache: true,
+    activity: {
+      lastMsgAt: { p: 1, dead: 2 },
+      lastMsgPreview: { p: 'живой текст', dead: 'мёртвый текст' },
+      msgAuth: { p: { text: 'живой текст' }, dead: { text: 'мёртвый текст' } }
+    }
+  })
+  const f = fixture(t, initial)
+  const loaded = f.get()
+  assert.deepEqual(JSON.parse(JSON.stringify(loaded.activity.lastMsgPreview)), { p: 'живой текст' }, 'текст живой записи сохранён')
+  assert.deepEqual(JSON.parse(JSON.stringify(loaded.activity.msgAuth)), { p: { text: 'живой текст' } }, 'мёртвая запись вычищена')
+  assert.equal(await f.save({ ...loaded, pinned: [] }), true)
+  const saved = JSON.parse(fs.readFileSync(f.target, 'utf8'))
+  assert.deepEqual(saved.activity.lastMsgPreview, {}, 'после удаления записи текст стёрт')
+  assert.deepEqual(saved.activity.msgAuth, {})
+})
+
+test('P2-01: activityTextCache принимает только boolean', async t => {
+  const f = fixture(t, good)
+  assert.equal(f.get().activityTextCache, false)
+  for (const bad of ['true', 1, null, {}]) {
+    await assert.rejects(f.save({ ...f.get(), activityTextCache: bad }))
+    assert.equal(fs.readFileSync(f.target, 'utf8'), good)
+  }
+  assert.equal(await f.save({ ...f.get(), activityTextCache: true }), true)
+  assert.equal(f.get().activityTextCache, true)
+})
