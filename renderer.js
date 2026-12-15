@@ -353,6 +353,7 @@ async function init() {
   applyFavouriteDensity()
   refreshTabIcons()
   activateTab('combined')
+  initServiceOpenListener()
   // Сразу очистить старый системный badge или восстановить сохранённый итог
   // избранного, не дожидаясь первого опроса через пять секунд.
   refreshUnreadPresentation()
@@ -1144,6 +1145,8 @@ function buildSection(id, deferSrc) {
   wv.className = 'svc-webview'
   sec.appendChild(wv)
   state.svcViews[svc.id] = wv
+  // Поколение документа: смена навигации инвалидирует результат прежнего DOM.
+  if (typeof trackGuestDocumentGeneration === 'function') trackGuestDocumentGeneration(wv)
   // событийный наблюдатель списка (TG/MAX/YDX): переарминг на загрузку/навигацию,
   // снятие при уничтожении вьюхи
   if (typeof eventFastpathAttach === 'function') eventFastpathAttach(svc.id, wv)
@@ -1880,6 +1883,9 @@ async function pinCurrentChat(svc) {
   // прямо со страницы — он всегда актуален.
   try { url = (await wv.executeJavaScript('location.href')) || url } catch (e) {}
   if (!url || url === 'about:blank') { toast('Чат ещё не открыт'); return }
+  // Закрепляем только документ ЭТОГО сервиса: страница входа, чужой origin
+  // или подменённый адрес не должны попадать в избранное.
+  if (typeof isUrlOnServiceOrigin === 'function' && !isUrlOnServiceOrigin(svc, url)) { toast('Откройте страницу сервиса'); return }
   // webk иногда живёт на URL без хеша (открыт список чатов) — закреплять нечего
   if (svc.id === 'tg' && !/#.+/.test(url)) { toast('Сначала откройте чат в Telegram'); return }
   // защита от закрепления «списка чатов» (корня мессенджера): пин без
@@ -2603,6 +2609,7 @@ function ensurePinView(p) {
   const stack = document.getElementById('chat-view-stack')
   if (stack) stack.appendChild(wv)
   state.pinViews[p.id] = wv
+  if (typeof trackGuestDocumentGeneration === 'function') trackGuestDocumentGeneration(wv)
   // A previously loaded view must be recognisable as ready by the exporter.
   // Reset on every navigation; dom-ready only describes the current document.
   wv.__chatHubDomReady = false
@@ -2812,6 +2819,36 @@ async function openInServiceTab(p) {
     return await settleTgDeepLink(wv, p.url)
   } catch { return false }
 }
+// Ссылка на ДРУГОЙ сервис приходит из main уже проверенной по origin;
+// повторная проверка здесь — защита от устаревших/подменённых сообщений и
+// гонки с настройками. Открываем в собственной вкладке сервиса, не навигируя
+// текущий чужой webview.
+function openConfiguredServiceUrl(serviceId, raw) {
+  const svc = (state.cfg.services || []).find(s => s && s.id === serviceId)
+  if (!svc || !isUrlOnServiceOrigin(svc, raw)) return false
+  const existing = state.svcViews[svc.id]
+  if (existing) existing.__hubPendingUrl = raw
+  activateTab('svc:' + svc.id)
+  const wv = state.svcViews[svc.id]
+  if (!wv) return false
+  // Очередь могла уже поставить эту ссылку — вторую навигацию не запускаем.
+  const go = () => {
+    if (typeof requestedUrlReached === 'function' && requestedUrlReached(svc, wv, raw)) return
+    try { wv.loadURL(raw) } catch (e) {}
+  }
+  if (typeof wv.getURL === 'function' && wv.getURL() && wv.getURL() !== 'about:blank') go()
+  else if (typeof wv.addEventListener === 'function') wv.addEventListener('dom-ready', go, { once: true })
+  return true
+}
+function initServiceOpenListener() {
+  try {
+    if (!window.hub || typeof window.hub.onOpenService !== 'function') return
+    window.hub.onOpenService(payload => {
+      if (!payload || typeof payload.id !== 'string' || typeof payload.url !== 'string') return
+      openConfiguredServiceUrl(payload.id, payload.url)
+    })
+  } catch (e) {}
+}
 // hash TG-чата: #123, #@username, #-100…
 function tgChatHash(url) {
   const m = String(url || '').match(/#([-\w@]+)/)
@@ -2970,7 +3007,7 @@ async function updateSvcBar(svcId) {
     cnt.textContent = n ? String(n) : ''
   }
   const url = wv.getURL()
-  if (!url || url === 'about:blank') {
+  if (!url || url === 'about:blank' || (typeof isUrlOnServiceOrigin === 'function' && !isUrlOnServiceOrigin(svc, url))) {
     btn.textContent = '⭐ В избранное'
     btn.classList.remove('pinned')
     delete btn.dataset.pin
@@ -3159,6 +3196,154 @@ function unreadViewState(view) {
     }
   }
   return entry
+}
+
+/* ---------- принадлежность документа гостя сервису ----------
+   Один и тот же guest используется и страницей сервиса, и страницей входа.
+   Показ/навигация могут допускать страницы входа, но ЧТЕНИЕ DOM и передача
+   списка избранного — только когда текущий HTTPS-origin документа совпадает
+   с ожидаемым origin сервиса, сессия (partition) та же, а документ не сменился
+   во время гостевого вызова. Иначе результат прежнего документа не должен
+   попадать в счётчики. */
+
+function configuredServiceOf(serviceId) {
+  return ((state.cfg && state.cfg.services) || []).find(s => s && s.id === serviceId) || null
+}
+
+function serviceOriginOf(serviceId) {
+  const svc = configuredServiceOf(serviceId)
+  if (!svc || typeof svc.url !== 'string') return null
+  try {
+    const url = new URL(svc.url)
+    return url.protocol === 'https:' ? url.origin : null
+  } catch (e) { return null }
+}
+
+function isUrlOnServiceOrigin(svcOrId, raw) {
+  const svc = typeof svcOrId === 'string' ? configuredServiceOf(svcOrId) : svcOrId
+  if (!svc || typeof svc.url !== 'string' || typeof raw !== 'string' || !raw) return false
+  try {
+    const base = new URL(svc.url), target = new URL(raw)
+    return base.protocol === 'https:' && target.protocol === 'https:' && base.origin === target.origin
+  } catch (e) { return false }
+}
+
+// URL текущего документа guest. '' — документ ещё не получил адрес.
+function guestDocumentUrl(view) {
+  try {
+    if (view && typeof view.getURL === 'function') {
+      const current = String(view.getURL() || '')
+      if (current && current !== 'about:blank') return current
+    }
+  } catch (e) {}
+  try {
+    if (view && typeof view.getAttribute === 'function') {
+      const src = String(view.getAttribute('src') || '')
+      if (src && src !== 'about:blank') return src
+    }
+  } catch (e) {}
+  return ''
+}
+
+// 'service' — документ принадлежит ожидаемому HTTPS-origin; 'login' — страница
+// входа или чужой origin (список избранного туда не передаётся); 'blank' —
+// документ ещё не загружен; 'foreign' — не HTTPS/битый адрес.
+// Макет без getURL (тестовый харнесс) считается сервисным: адреса нет, но и
+// подменить документ он не может.
+function guestDocumentKind(view, serviceId) {
+  if (!view || typeof view.getURL !== 'function') return 'service'
+  const raw = guestDocumentUrl(view)
+  if (!raw) return 'blank'
+  const expected = serviceOriginOf(serviceId)
+  if (!expected) return 'foreign'
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'https:') return 'foreign'
+    if (url.origin !== expected) return 'login'
+    // Страницы входа бывают и на своём origin (Mattermost /login): путь
+    // распознаём до чтения DOM, чтобы не передавать туда список избранного.
+    if (/^\/(?:login|signup|signin|auth)(?:\/|$)/i.test(url.pathname)) return 'login'
+    return 'service'
+  } catch (e) { return 'foreign' }
+}
+
+// Сессия раздела: partition webview обязан совпадать с partition сервиса.
+// Макет без getAttribute (тесты) сессию не подменяет — проверка пропускается.
+function guestSessionMatches(view, serviceId) {
+  const svc = configuredServiceOf(serviceId)
+  if (!svc) return false
+  if (typeof svc.partition !== 'string' || !svc.partition) return true
+  if (!view || typeof view.getAttribute !== 'function') return true
+  return String(view.getAttribute('partition') || '') === svc.partition
+}
+
+function guestDocumentState(view) {
+  return {
+    url: guestDocumentUrl(view),
+    generation: Math.max(0, Number(view && view.__chatHubDocumentGeneration) || 0),
+    epoch: Math.max(0, Number(view && view.__chatHubNavigationEpoch) || 0)
+  }
+}
+
+// Документ не сменился с момента снятия состояния. Нет адреса у макета —
+// доверяем только поколению; в реальном webview адрес обязан остаться
+// HTTPS-origin'ом того же сервиса.
+function guestDocumentUnchanged(view, snapshot, serviceId) {
+  if (!snapshot) return false
+  const current = guestDocumentState(view)
+  if (current.generation !== snapshot.generation || current.epoch !== snapshot.epoch) return false
+  if (!current.url) return !snapshot.url
+  return guestDocumentKind(view, serviceId) === 'service'
+}
+
+// Поколение документа: растёт на каждой новой навигации. Один счётчик для
+// сервисных и пин-вьюх; снимается до гостевого вызова, сверяется после.
+function trackGuestDocumentGeneration(view) {
+  if (!view || typeof view.addEventListener !== 'function') return view
+  if (typeof view.__chatHubDocumentGeneration !== 'number') view.__chatHubDocumentGeneration = 0
+  if (view.__chatHubGenerationTracked === true) return view
+  view.__chatHubGenerationTracked = true
+  const bump = () => {
+    view.__chatHubDocumentGeneration = (Number(view.__chatHubDocumentGeneration) || 0) + 1
+  }
+  view.addEventListener('did-start-loading', bump)
+  view.addEventListener('did-navigate', bump)
+  return view
+}
+
+function guestLoginHost(raw) {
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'https:') return ''
+    return ['passport.yandex.ru', 'passport.yandex.com', 'accounts.google.com',
+      'login.microsoftonline.com', 'oauth.telegram.org', 'connect.login.ru', 'login.max.ru']
+      .includes(url.hostname) ? url.hostname : ''
+  } catch (e) { return '' }
+}
+
+// Минимальная проверка состояния на странице входа: только детектор сеанса,
+// без списка избранного, аватарок и скролла. Возвращает 'auth' | 'unknown'.
+function probeGuestLoginState(view, serviceId) {
+  const knownLogin = !!guestLoginHost(guestDocumentUrl(view))
+  const detector = serviceId === 'tg' && typeof __chatHubTgAuthScreen === 'function' ? __chatHubTgAuthScreen
+    : serviceId === 'mm' && typeof __chatHubMmAuthScreen === 'function' ? __chatHubMmAuthScreen
+    : serviceId === 'ydx' && typeof __chatHubYdxAuthScreen === 'function' ? __chatHubYdxAuthScreen
+    : serviceId === 'max' && typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession
+    : null
+  if (!detector) return Promise.resolve(knownLogin ? 'auth' : 'unknown')
+  const source = serviceId === 'max'
+    ? `(() => { try { const probe = ${detector.toString()}; return JSON.stringify({ session: probe() }) } catch (e) { return '' } })()`
+    : `(() => { try { const probe = ${detector.toString()}; return JSON.stringify({ auth: probe() === true }) } catch (e) { return '' } })()`
+  return Promise.resolve()
+    .then(() => unreadGuestCall(view, 'session', () => view.executeJavaScript(source)))
+    .then(raw => {
+      const parsed = JSON.parse(raw)
+      if (serviceId === 'max') {
+        return parsed && parsed.session && parsed.session.state === 'auth' ? 'auth' : (knownLogin ? 'auth' : 'unknown')
+      }
+      return parsed && parsed.auth === true ? 'auth' : (knownLogin ? 'auth' : 'unknown')
+    })
+    .catch(() => knownLogin ? 'auth' : 'unknown')
 }
 
 function unreadGuestCall(view, key, operation) {
@@ -4363,6 +4548,13 @@ async function pollUnread() {
 // A single bounded probe may bypass a slow background sweep; it never assumes
 // that opening a chat means its newest messages have actually been read.
 async function refreshSelectedUnread(pinId) {
+  // Срез этой функции тоже исполняется в тестовых харнессах: без помощников
+  // проверки документа поведение остаётся прежним (в приложении они есть).
+  const documentKindOf = typeof guestDocumentKind === 'function' ? guestDocumentKind : () => 'service'
+  const documentStateOf = typeof guestDocumentState === 'function' ? guestDocumentState : () => null
+  const documentUnchanged = typeof guestDocumentUnchanged === 'function' ? guestDocumentUnchanged : () => true
+  const sessionMatches = typeof guestSessionMatches === 'function' ? guestSessionMatches : () => true
+  const loginProbe = typeof probeGuestLoginState === 'function' ? probeGuestLoginState : async () => 'unknown'
   const pin = state.cfg.pinned.find(p => p.id === pinId)
   if (!pin || state.activePinId !== pinId) return
   // MAX has no verified immutable row ID yet. The single-pin lane must not
@@ -4383,6 +4575,15 @@ async function refreshSelectedUnread(pinId) {
         ? [state.svcViews.tg]
         : [state.pinViews[pinId], state.svcViews[pin.serviceId]]).filter(Boolean))]
       for (const view of candidates) {
+        // Страница входа или чужой origin: список не передаём, только
+        // минимальная проверка состояния (и никаких счётчиков).
+        const documentKind = documentKindOf(view, pin.serviceId)
+        if (documentKind === 'login') {
+          await loginProbe(view, pin.serviceId)
+          continue
+        }
+        if (documentKind !== 'service' || !sessionMatches(view, pin.serviceId)) continue
+        const documentState = documentStateOf(view)
         try {
           const source = `(async () => {
             const __grabAvatar = async () => null;
@@ -4396,6 +4597,8 @@ async function refreshSelectedUnread(pinId) {
               needAvatar: false, needUnread: false }])}, false);
           })()`
           const raw = await job.wait(() => unreadGuestCall(view, 'read', () => view.executeJavaScript(source)))
+          // Результат прежнего документа не должен менять счётчики.
+          if (!documentUnchanged(view, documentState, pin.serviceId)) continue
           const res = JSON.parse(raw)
           const result = (res.favs || []).find(r => r.id === pinId)
           if (pin.serviceId === 'tg' && (result?.identityScoped || result?.dialogIdentity)) applyTgIdentityObservation(pin, result)
@@ -4440,10 +4643,24 @@ function queueSelectedUnread(pinId) {
 // время и превью в Избранном старые»). Досматриваем её ТЕМ ЖЕ экстрактором,
 // но без счётчиков и аватарок: у пин-вьюхи нет ни полного списка, ни бейджей.
 async function probeActivePinView(serviceId) {
+  const documentKindOf = typeof guestDocumentKind === 'function' ? guestDocumentKind : () => 'service'
+  const documentStateOf = typeof guestDocumentState === 'function' ? guestDocumentState : () => null
+  const documentUnchanged = typeof guestDocumentUnchanged === 'function' ? guestDocumentUnchanged : () => true
+  const sessionMatches = typeof guestSessionMatches === 'function' ? guestSessionMatches : () => true
+  const loginProbe = typeof probeGuestLoginState === 'function' ? probeGuestLoginState : async () => 'unknown'
   const pin = state.cfg.pinned.find(p => p.id === state.activePinId && p.serviceId === serviceId)
   const view = pin && state.pinViews[pin.id]
   const ext = UNREAD_EXTRACTORS[serviceId]
   if (!pin || !ext || !view || view === state.svcViews[serviceId]) return null
+  // Пин-вьюха могла уйти на страницу входа/чужой origin: только минимальная
+  // проверка состояния, список избранного не передаём.
+  const documentKind = documentKindOf(view, serviceId)
+  if (documentKind === 'login') {
+    await loginProbe(view, serviceId)
+    return null
+  }
+  if (documentKind !== 'service' || !sessionMatches(view, serviceId)) return null
+  const documentState = documentStateOf(view)
   const source = `(async () => {
     const __grabAvatar = async () => null;
     const __chatHubScanRows = ${__chatHubScanRows.toString()};
@@ -4455,6 +4672,7 @@ async function probeActivePinView(serviceId) {
   })()`
   try {
     const raw = await unreadGuestCall(view, 'pin-time', () => view.executeJavaScript(source))
+    if (!documentUnchanged(view, documentState, serviceId)) return null
     return (JSON.parse(raw).favs || []).find(r => r.id === pin.id) || null
   } catch { return null }
 }
@@ -4602,6 +4820,13 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     const SLOW_SWEEP_STEPS = 20
     const SLOW_SWEEP_STEP_MS = 150
     const SLOW_SWEEP_BUDGET_MS = 3300
+    // Проверки документа — тоже через локальные имена: срез в старом харнессе
+    // может не содержать помощников. В приложении они всегда определены.
+    const documentKindOf = typeof guestDocumentKind === 'function' ? guestDocumentKind : () => 'service'
+    const documentStateOf = typeof guestDocumentState === 'function' ? guestDocumentState : () => null
+    const documentUnchanged = typeof guestDocumentUnchanged === 'function' ? guestDocumentUnchanged : () => true
+    const sessionMatches = typeof guestSessionMatches === 'function' ? guestSessionMatches : () => true
+    const loginProbe = typeof probeGuestLoginState === 'function' ? probeGuestLoginState : async () => 'unknown'
     // Состояние сеанса mm/ydx по ответу их экстрактора: страница входа —
     // «auth», любой разобранный ответ со списком строк — живой сеанс «ok»,
     // всё остальное — «unknown». Тоже внутри функции: тот же срез исполняется
@@ -4646,6 +4871,10 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     // при пустом favs просто не обновятся
     if (!ext || !wv) return
     let res = null
+    // Победивший результат запоминает свой документ: перед применением
+    // счётчиков повторно сверяем origin/сессию/поколение.
+    let resView = null
+    let resDoc = null
     // кандидатные вьюхи: вкладка мессенджера ПЕРВОЙ — у неё полный живой
     // список и бейджи обновляются в реальном времени. Пин-вьюха (открытый
     // чат Сборной) показывает укороченный список и в скрытом состоянии
@@ -4664,6 +4893,9 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     // сервисной вкладки: пин-вьюха одного чата для решения о разлогине не
     // годится.
     let svcSessionObs = null
+    // Наблюдение со страницы входа: сюда попадает только минимальная проверка
+    // состояния, без списка избранного.
+    let loginSessionObs = null
     if (state.svcViews[svc.id]) candidates.push(state.svcViews[svc.id])
     if (wv && candidates.indexOf(wv) < 0) candidates.push(wv)
     for (const [pvId, pvView] of Object.entries(state.pinViews)) {
@@ -4686,6 +4918,20 @@ async function pollUnreadService(svc, job, optionalIds, options) {
         // virtualized/stale rows when the service execution itself is unavailable.
         if (svc.id === 'tg' && cand !== state.svcViews.tg &&
             favs.some(f => /^https:\/\/web\.telegram\.org\/k\/#(?:@[A-Za-z0-9_]+|[1-9]\d*)$/.test(f.url || ''))) continue
+        // Документ обязан принадлежать ожидаемому сервису ДО передачи списка:
+        // страница входа/чужой origin получает только минимальную проверку
+        // состояния, а не избранное. Если сервисная вкладка на странице входа,
+        // пин-вьюхи того же сервиса не читаем: их DOM мог остаться от прежней
+        // сессии и не должен обновлять счётчики.
+        const documentKind = documentKindOf(cand, svc.id)
+        if (documentKind === 'blank' || documentKind === 'foreign') continue
+        if (documentKind === 'login') {
+          const observedLogin = await loginProbe(cand, svc.id)
+          if (cand === state.svcViews[svc.id]) { loginSessionObs = observedLogin; break }
+          continue
+        }
+        if (!sessionMatches(cand, svc.id)) continue
+        const documentState = documentStateOf(cand)
         try {
           // второй аргумент экстрактора: можно ли скроллить список. Скрытая
           // сервисная вкладка доскролливается ВСЕГДА, независимо от фокуса окна:
@@ -4764,6 +5010,9 @@ async function pollUnreadService(svc, job, optionalIds, options) {
           ) }))
           const r = JSON.parse(out)
           if (!r || !Array.isArray(r.favs)) throw new Error('Invalid unread response')
+          // Пока гость исполнял скрипт, документ мог смениться (переход на
+          // вход/другой адрес). Результат прежнего документа не применяем.
+          if (!documentUnchanged(cand, documentState, svc.id)) throw new Error('Stale document')
           // Срок следующего полного обхода двигает только ПОДТВЕРЖДЁННОЕ
           // сканирование: экстрактор возвращает sweep.didSweep по факту
           // выполненной прокрутки (шаги и причина остановки — рядом). Отказ по
@@ -4801,10 +5050,10 @@ async function pollUnreadService(svc, job, optionalIds, options) {
               }
             }
           }
-          if (!res) res = r
+          if (!res) { res = r; resView = cand; resDoc = documentState }
           const useful = r && r.favs && r.favs.some(f => f.time || f.found || (typeof f.rank === 'number' && f.rank < 9999))
-          if (svc.id === 'tg' && cand === state.svcViews.tg && r.favs.some(f => f.dialogScoped)) { res = r; break }
-          if (useful) { res = r; break }
+          if (svc.id === 'tg' && cand === state.svcViews.tg && r.favs.some(f => f.dialogScoped)) { res = r; resView = cand; resDoc = documentState; break }
+          if (useful) { res = r; resView = cand; resDoc = documentState; break }
         } catch {}
         job.check()
       }
@@ -4819,6 +5068,14 @@ async function pollUnreadService(svc, job, optionalIds, options) {
       }
     }
     job.check()
+    // Страница входа: наблюдение получено минимальной проверкой состояния,
+    // списка избранного там не было. MAX/TG получают своё наблюдение, mm/ydx —
+    // запись в общий журнал; счётчики в любом случае не трогаем.
+    if (loginSessionObs) {
+      if (svc.id === 'max') maxSessionObs = { state: loginSessionObs }
+      else if (svc.id === 'tg') tgSessionObs = { state: loginSessionObs }
+      else svcSessionObs = loginSessionObs
+    }
     // mm/ydx: в общий журнал пишем состояние, которое вернул экстрактор, —
     // экран входа «auth», живой список «ok», нет разобранного ответа
     // «unknown». Раньше здесь безусловно писалось «неизвестно» на КАЖДОМ
@@ -4842,6 +5099,9 @@ async function pollUnreadService(svc, job, optionalIds, options) {
       const transition = applyTgSession(tgSessionObs)
       if (transition && transition.state === 'auth') return
     }
+    // Страница входа — не источник даже времени/превью: активную пин-вьюху
+    // не досматриваем, пока сервис не вернётся на свой документ.
+    if (loginSessionObs) return
     // Активный пин: после наблюдения сервисной вкладки досматриваем его
     // открытую пин-вьюху — она может показать более свежее время/превью.
     // Событийный проход этого не делает: он обязан остаться одним вызовом
@@ -4862,10 +5122,20 @@ async function pollUnreadService(svc, job, optionalIds, options) {
       if (maxTail && typeof mergeMaxChatTail === 'function') mergeMaxChatTail(state.activePinId, maxTail)
       return
     }
+    // Перед применением результата ещё раз сверяем документ: за время
+    // ожидания сервисная вкладка могла уйти на вход/другой origin.
+    if (!documentUnchanged(resView, resDoc, svc.id)) {
+      mergeActivePinViewMetadata(svc.id, pinObservation)
+      if (maxTail && typeof mergeMaxChatTail === 'function') mergeMaxChatTail(state.activePinId, maxTail)
+      return
+    }
     let mentions = res.dmMentions || 0     // mm: упоминания во ВСЕХ личных сообщениях
     let unreadChats = res.dmUnread ? 1 : 0
     let countSum = 0
     for (const r of (res.favs || [])) {
+      // Навигация/вход во время применения: остальные строки прежнего
+      // документа уже не должны менять счётчики.
+      if (!documentUnchanged(resView, resDoc, svc.id)) break
       const pin = state.cfg.pinned.find(p => p.id === r.id && p.serviceId === svc.id)
       if (!pin) continue
       // Карта реального имени не нашла строку (чат в MAX переименовали) —

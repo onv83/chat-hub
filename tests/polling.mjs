@@ -96,14 +96,15 @@ function harness(ids = ['mm', 'max']) {
     } }
   }
   for (const id of ids) { state.svcViews[id] = view(id); replies[id] = () => Promise.resolve(result(id, 2)) }
-  const ctx = vm.createContext({ state, Date: class extends Date { static now() { return now } }, console,
+  const ctx = vm.createContext({ state, URL, Date: class extends Date { static now() { return now } }, console,
     setTimeout(fn, delay) { const id = ++sequence; timers.set(id, { fn, at: now + delay }); return id }, clearTimeout(id) { timers.delete(id) },
     favoritesOf: (id, ids) => state.cfg.pinned.filter(p => p.serviceId === id && (ids === undefined || ids.includes(p.id))), svcViewFor: id => state.svcViews[id],
     document: { querySelector() { return null } }, updateBadge2: (...args) => badges.push(args), updateBadge: (...args) => badges.push(args),
     sortFavoritesByActivity() {}, scheduleActSave() {}, mmTabCounts: async () => {}, mmLastPosts: async () => {},
+    mergeActivePinViewMetadata() {},
     __chatHubGrabAvatar: function () {}, formatMaxPreview: function () {}, tgSearchResolve: async () => null,
     UNREAD_EXTRACTORS: Object.fromEntries(ids.map(id => [id, function () {}])) })
-  for (const name of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','recoverStaleMmGuest','priorityPins','slowBatch','recoverPriorityGuest','pollUnread','pollUnreadService','refreshUnreadPresentation','refreshSelectedUnread','queueSelectedUnread','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','mmTabCounts','mmLastPosts','fmtChatWhen','mergeLastMessageTime','restorePreviewAuthor']) {
+  for (const name of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','recoverStaleMmGuest','priorityPins','slowBatch','recoverPriorityGuest','pollUnread','pollUnreadService','refreshUnreadPresentation','refreshSelectedUnread','queueSelectedUnread','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','mmTabCounts','mmLastPosts','fmtChatWhen','mergeLastMessageTime','restorePreviewAuthor','configuredServiceOf','serviceOriginOf','isUrlOnServiceOrigin','guestDocumentUrl','guestDocumentKind','guestSessionMatches','guestDocumentState','guestDocumentUnchanged','trackGuestDocumentGeneration','guestLoginHost','probeGuestLoginState']) {
     if (name.startsWith('mm')) continue
     vm.runInContext(extract(name), ctx)
   }
@@ -863,3 +864,65 @@ for (const change of ['replace', 'navigate', 'remove-pin', 'config']) {
     assert.equal(h.state.unreadTotals.max?.c, change === 'replace' || change === 'navigate' ? 0 : undefined)
   })
 }
+
+test('login page stops the guest list transfer and keeps prior counters', async () => {
+  const h = harness(['max'])
+  h.state.cfg.services = [{ id: 'max', url: 'https://max.example/', partition: 'persist:max' }]
+  h.state.cfg.pinned = [{ id: 'p1', serviceId: 'max', url: 'https://max.example/-1' }]
+  h.state.unreadTotals.p1 = { c: 5, m: 1 }
+  h.state.unreadTotalsAt.p1 = 50000
+  const view = h.state.svcViews.max
+  let url = 'https://login.example/sso'
+  view.getURL = () => url
+  view.getAttribute = name => name === 'partition' ? 'persist:max' : null
+  let extracts = 0
+  view.executeJavaScript = async script => {
+    extracts++
+    assert.doesNotMatch(script, /"id":"p1"/)
+    return JSON.stringify({ favs: [] })
+  }
+  await h.ctx.pollUnread()
+  assert.equal(extracts, 0, 'login page must not receive the favourites list')
+  assert.equal(JSON.stringify(h.state.unreadTotals.p1), JSON.stringify({ c: 5, m: 1 }))
+  assert.equal(h.state.unreadTotalsAt.p1, 50000)
+
+  // Возврат на страницу сервиса возобновляет передачу списка и счётчики.
+  url = 'https://max.example/'
+  view.executeJavaScript = async script => {
+    extracts++
+    assert.match(script, /"id":"p1"/)
+    return JSON.stringify({ favs: [{ id: 'p1', count: 3, mentions: 0, found: true }], svcTotals: { total: 3, mentions: 0 } })
+  }
+  await h.ctx.pollUnread()
+  assert.equal(extracts, 1)
+  assert.equal(JSON.stringify(h.state.unreadTotals.p1), JSON.stringify({ c: 3, m: 0 }))
+
+  // Другая сессия (partition) того же адреса — не документ этого раздела.
+  view.getAttribute = name => name === 'partition' ? 'persist:other' : null
+  await h.ctx.pollUnread()
+  assert.equal(extracts, 1, 'foreign partition must not receive the favourites list')
+  assert.equal(JSON.stringify(h.state.unreadTotals.p1), JSON.stringify({ c: 3, m: 0 }))
+})
+
+test('result from a previous document does not change counters', async () => {
+  const h = harness(['max'])
+  h.state.cfg.services = [{ id: 'max', url: 'https://max.example/', partition: 'persist:max' }]
+  h.state.cfg.pinned = [{ id: 'p1', serviceId: 'max', url: 'https://max.example/-1' }]
+  h.state.unreadTotals.p1 = { c: 4, m: 0 }
+  h.state.unreadTotalsAt.p1 = 50000
+  const view = h.state.svcViews.max
+  let url = 'https://max.example/'
+  view.getURL = () => url
+  view.getAttribute = name => name === 'partition' ? 'persist:max' : null
+  let release
+  view.executeJavaScript = () => new Promise(resolve => { release = resolve })
+  const poll = h.ctx.pollUnread()
+  await flush()
+  // Документ перезагрузился, пока результат экстрактора ещё в пути:
+  // поколение выросло, хотя адрес остался тем же.
+  view.__chatHubDocumentGeneration = 1
+  release(JSON.stringify({ favs: [{ id: 'p1', count: 9, mentions: 2, found: true }], svcTotals: { total: 9, mentions: 2 } }))
+  await poll
+  assert.equal(JSON.stringify(h.state.unreadTotals.p1), JSON.stringify({ c: 4, m: 0 }))
+  assert.equal(h.state.unreadTotalsAt.p1, 50000)
+})

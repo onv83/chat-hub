@@ -16,9 +16,10 @@ const childProcessStub = {
   execFile: () => {}
 }
 
-function fixture(t) {
+function fixture(t, savedConfig) {
   const dir = fs.mkdtempSync(path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'chathub-navigation-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  if (savedConfig) fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(savedConfig))
   const handlers = new Map(), windows = []
   let ready
   const on = (name, fn) => handlers.set(name, [...(handlers.get(name) || []), fn])
@@ -82,7 +83,7 @@ function fixture(t) {
   })
   vm.runInContext(source, context)
   ready()
-  return { Contents, emit, shell: windows[0].webContents }
+  return { Contents, emit, shell: windows[0].webContents, sessions }
 }
 
 function event() {
@@ -111,4 +112,45 @@ test('only the local shell may embed configured guests and it cannot navigate aw
   const blockedGuest = event(), blockedPrefs = {}
   foreignWindow.emit('will-attach-webview', blockedGuest, blockedPrefs, { src: 'https://mattermost.example.com/', partition: 'persist:mm' })
   assert.equal(blockedGuest.prevented, true)
+})
+
+test('ambiguous service partitions and foreign attachment origins are rejected', t => {
+  const duplicate = fixture(t, { services: [
+    { id: 'a', name: 'A', url: 'https://a.example/', partition: 'persist:dup' },
+    { id: 'b', name: 'B', url: 'https://b.example/', partition: 'persist:dup' }
+  ] })
+  const ambiguous = event()
+  duplicate.shell.emit('will-attach-webview', ambiguous, {}, { src: 'https://a.example/', partition: 'persist:dup' })
+  assert.equal(ambiguous.prevented, true, 'duplicate partition must not bind a guest')
+
+  const unique = fixture(t, { services: [
+    { id: 'a', name: 'A', url: 'https://a.example/', partition: 'persist:a' }
+  ] })
+  const foreign = event()
+  unique.shell.emit('will-attach-webview', foreign, {}, { src: 'https://b.example/', partition: 'persist:a' })
+  assert.equal(foreign.prevented, true, 'attachment source must belong to the same service')
+  const own = event()
+  unique.shell.emit('will-attach-webview', own, {}, { src: 'https://a.example/channels/x', partition: 'persist:a' })
+  assert.equal(own.prevented, false)
+})
+
+test('a link to another service opens its own tab instead of the current guest', t => {
+  const f = fixture(t)
+  const sent = []
+  const guest = new f.Contents('webview', 'https://mattermost.example.com/')
+  guest.session = f.sessions.get('persist:mm')
+  guest.hostWebContents = { send(channel, payload) { sent.push({ channel, payload }) } }
+  f.emit('web-contents-created', {}, guest)
+  f.shell.emit('did-attach-webview', {}, guest)
+
+  const foreign = event()
+  guest.emit('will-navigate', foreign, 'https://web.telegram.org/k/', false, true)
+  assert.equal(foreign.prevented, true, 'another service must not replace the guest document')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].channel, 'service:open')
+  assert.equal(sent[0].payload.id, 'tg')
+
+  const own = event()
+  guest.emit('will-navigate', own, 'https://mattermost.example.com/channels/room', false, true)
+  assert.equal(own.prevented, false, 'same-service navigation stays in its guest')
 })

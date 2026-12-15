@@ -29,6 +29,13 @@ contextBridge.exposeInMainWorld('hub', {
   mcpPrefetchProgress: (payload) => ipcRenderer.invoke('mcp:prefetch-progress', payload),
   // «Избранное» → Markdown: только локальный список, аргументы не принимаются
   favoritesExport: () => ipcRenderer.invoke('favorites:export'),
+  // Ссылка на другой настроенный сервис из гостя: main уже проверил origin,
+  // renderer открывает её в собственной вкладке сервиса.
+  onOpenService: (cb) => {
+    const handler = (_event, payload) => cb(payload)
+    ipcRenderer.on('service:open', handler)
+    return () => ipcRenderer.removeListener('service:open', handler)
+  },
   onMcpProgress: (cb) => {
     const handler = (_event, payload) => cb(payload)
     ipcRenderer.on('mcp:progress', handler)

@@ -2766,10 +2766,42 @@ const shellDocumentUrl = pathToFileURL(path.join(__dirname, 'index.html')).href
 function isShellDocumentUrl(raw) {
   try { return new URL(raw).href === shellDocumentUrl } catch { return false }
 }
+// Раздел сервиса определяется ровно одним partition. Дубликат partition —
+// неоднозначная привязка: такому разделу guest не подключается вовсе, иначе
+// один и тот же guest мог бы «оказаться» в чужом сервисе.
+function configuredServicesForPartition(partition) {
+  if (typeof partition !== 'string' || !partition) return []
+  return (config.services || []).filter(svc => svc && svc.partition === partition)
+}
+function configuredServiceForPartition(partition) {
+  const matches = configuredServicesForPartition(partition)
+  return matches.length === 1 ? matches[0] : null
+}
+
+// Сервисы, которым принадлежит HTTPS-origin. Для обработки данных origin
+// обязан давать РОВНО один настроенный сервис: общий origin двух разделов —
+// тоже неоднозначность и обрабатываться не должен.
+function configuredServicesForUrl(raw) {
+  try {
+    const target = new URL(raw)
+    if (target.protocol !== 'https:') return []
+    return (config.services || []).filter(svc => {
+      try {
+        const base = new URL(svc.url)
+        return base.protocol === 'https:' && base.origin === target.origin
+      } catch { return false }
+    })
+  } catch { return [] }
+}
+function configuredServiceForUrl(raw) {
+  const matches = configuredServicesForUrl(raw)
+  return matches.length === 1 ? matches[0] : null
+}
+
 function isConfiguredGuestAttachment(params) {
   const src = String(params?.src || 'about:blank')
   const partition = String(params?.partition || '')
-  const service = (config.services || []).find(svc => svc.partition === partition)
+  const service = configuredServiceForPartition(partition)
   if (!service) return false
   if (src === 'about:blank') return true
   try {
@@ -2849,17 +2881,12 @@ const CONFIGURED_HOSTS = (config.services || []).map(svc => {
 }).filter(Boolean)
 const SERVICE_HOSTS = [...new Set([...CONFIGURED_HOSTS, ...MESSENGER_HOSTS])]
 const AUTH_HOSTS = ['passport.yandex.ru', 'passport.yandex.com', 'accounts.google.com', 'login.microsoftonline.com', 'oauth.telegram.org', 'connect.login.ru', 'login.max.ru']
+// «Разрешено показывать» и «разрешено обрабатывать как сервис» — разные
+// проверки. Показ/навигация допускают любой настроенный origin и страницы
+// входа; обработка данных — только HTTPS-origin ТОГО сервиса, которому
+// принадлежит guest (привязка по уникальной сессии/partition).
 function isConfiguredServiceUrl(raw) {
-  try {
-    const target = new URL(raw)
-    if (target.protocol !== 'https:') return false
-    return (config.services || []).some(svc => {
-      try {
-        const base = new URL(svc.url)
-        return base.protocol === 'https:' && base.origin === target.origin
-      } catch { return false }
-    })
-  } catch { return false }
+  return configuredServicesForUrl(raw).length > 0
 }
 function isAuthUrl(raw) {
   try {
@@ -2869,6 +2896,16 @@ function isAuthUrl(raw) {
 }
 function isAllowedGuestUrl(raw) {
   return isConfiguredServiceUrl(raw) || isAuthUrl(raw)
+}
+function guestServiceIdOf(contents) {
+  const bound = guestServiceIds.get(contents)
+  if (bound) return bound
+  return serviceIdForGuestSession(contents) || ''
+}
+function isServiceProcessingUrl(contents, raw) {
+  const service = configuredServiceForUrl(raw)
+  if (!service) return false
+  return service.id === guestServiceIdOf(contents)
 }
 
 // Привязка guest↔сервис для диагностики памяти. will-attach-webview
@@ -2881,6 +2918,9 @@ function isAllowedGuestUrl(raw) {
 // PID и «заявления» сервисов никогда не используются — брошенное вложение
 // не может отравить следующего guest.
 const guestServiceIds = new WeakMap()       // guest webContents -> id настроенного сервиса
+// guest webContents -> webContents окна-оболочки, в который он вложен.
+// Нужен для передачи ссылки в чужой раздел, если hostWebContents недоступен.
+const guestHostContents = new WeakMap()
 function serviceIdForGuestSession(guest) {
   let ses = null
   try { ses = guest && typeof guest === 'object' ? guest.session : null } catch { return null }
@@ -2901,7 +2941,9 @@ const guestPendingServiceOrigins = new WeakMap()
 function rememberConfiguredServiceNavigation(contents, raw) {
   try {
     const target = new URL(raw)
-    if (!isConfiguredServiceUrl(target.toString())) return false
+    // Запоминаем переход только по СВОЕМУ сервису guest, а не по любому
+    // настроенному origin: иначе чужой раздел открыл бы окно входа.
+    if (!isServiceProcessingUrl(contents, target.toString())) return false
     guestPendingServiceOrigins.set(contents, { origin: target.origin, expiresAt: Date.now() + 60 * 1000 })
     return true
   } catch { return false }
@@ -2941,7 +2983,7 @@ function grantRedirectedAuthOrigin(contents, raw) {
     // A custom identity provider is never admitted automatically and cannot
     // chain arbitrary origins. It must be granted explicitly from the
     // configured messenger page, then stays scoped to this one guest view.
-    if (!isConfiguredServiceUrl(current) && !hasPendingConfiguredServiceNavigation(contents)) return false
+    if (!isServiceProcessingUrl(contents, current) && !hasPendingConfiguredServiceNavigation(contents)) return false
     const state = temporaryAuthState(contents, true)
     if (state.origins.size && !state.origins.has(target.origin)) return false
     state.expiresAt = Date.now() + 10 * 60 * 1000
@@ -2953,7 +2995,7 @@ function requestRedirectedAuthOrigin(contents, raw) {
   let target
   try {
     target = new URL(raw)
-    if (target.protocol !== 'https:' || (!isConfiguredServiceUrl(contents.getURL()) && !hasPendingConfiguredServiceNavigation(contents))) return
+    if (target.protocol !== 'https:' || (!isServiceProcessingUrl(contents, contents.getURL()) && !hasPendingConfiguredServiceNavigation(contents))) return
   } catch { return }
   Promise.resolve(dialog.showMessageBox({
     type: 'question',
@@ -2989,10 +3031,41 @@ function logOpen(kind, targetUrl, sourceUrl) {
     fs.appendFileSync(OPEN_LOG, '[' + new Date().toISOString() + '] ' + line + '\n')
   } catch (e) {}
 }
+// Ссылка на ДРУГОЙ настроенный сервис не открывается в текущем webview:
+// она уходит в свой раздел (его partition/сессия), иначе Mattermost-гость
+// показывал бы Telegram и наоборот. Канал — только значение origin/URL,
+// без сообщений и данных чатов.
+function openServiceInOwnTab(contents, raw) {
+  const service = configuredServiceForUrl(raw)
+  if (!service) return false
+  let host = null
+  try { host = contents.hostWebContents || guestHostContents.get(contents) || null } catch { host = guestHostContents.get(contents) || null }
+  if (!host || typeof host.send !== 'function') return false
+  try { host.send('service:open', { id: service.id, url: String(raw) }) } catch { return false }
+  let from = ''
+  try { from = contents.getURL() } catch {}
+  logOpen('service-tab', raw, from)
+  return true
+}
+// Главный фрейм guest не должен уходить в ДРУГОЙ сервис: такая ссылка
+// открывается в собственном разделе целевого сервиса, а текущая навигация
+// отменяется. Неоднозначный origin (два раздела) не открывается нигде.
+function routeForeignServiceNavigation(contents, event, url) {
+  try {
+    if (contents.getType?.() !== 'webview') return false
+    const matches = configuredServicesForUrl(url)
+    if (!matches.length) return false
+    if (matches.length > 1) { try { event.preventDefault() } catch {} ; return true }
+    if (matches[0].id === guestServiceIdOf(contents)) return false
+    try { event.preventDefault() } catch {}
+    openServiceInOwnTab(contents, url)
+    return true
+  } catch { return false }
+}
 app.on('web-contents-created', (_e, contents) => {
   contents.on('will-attach-webview', (event, webPreferences, params) => {
     const partition = String(params?.partition || '')
-    const service = (config.services || []).find(svc => svc.partition === partition)
+    const service = configuredServiceForPartition(partition)
     if (!shellContents.has(contents) || !service || !isConfiguredGuestAttachment(params)) {
       event.preventDefault()
       return
@@ -3011,7 +3084,10 @@ app.on('web-contents-created', (_e, contents) => {
     // guest с session.fromPartition(service.partition); guests без сессии,
     // с неоднозначной или несовпадающей сессией остаются без привязки
     const serviceId = serviceIdForGuestSession(guest)
-    if (serviceId) guestServiceIds.set(guest, serviceId)
+    if (serviceId) {
+      guestServiceIds.set(guest, serviceId)
+      guestHostContents.set(guest, contents)
+    }
   })
   contents.on('will-navigate', (event, url, _inPlace, isMainFrame) => {
     if (isMainFrame === false) return
@@ -3019,7 +3095,9 @@ app.on('web-contents-created', (_e, contents) => {
       if (!isShellDocumentUrl(url)) { try { event.preventDefault() } catch {} }
       return
     }
-    if (contents.getType?.() !== 'webview' || isPermittedGuestUrl(contents, url)) return
+    if (contents.getType?.() !== 'webview') return
+    if (routeForeignServiceNavigation(contents, event, url)) return
+    if (isPermittedGuestUrl(contents, url)) return
     try { event.preventDefault() } catch {}
     try {
       const target = new URL(url)
@@ -3035,12 +3113,14 @@ app.on('web-contents-created', (_e, contents) => {
       if (!isShellDocumentUrl(url)) { try { event.preventDefault() } catch {} }
       return
     }
-    if (contents.getType?.() !== 'webview' || isPermittedGuestUrl(contents, url)) return
+    if (contents.getType?.() !== 'webview') return
+    if (routeForeignServiceNavigation(contents, event, url)) return
+    if (isPermittedGuestUrl(contents, url)) return
     try { event.preventDefault() } catch {}
     requestRedirectedAuthOrigin(contents, url)
   })
   contents.on('did-navigate', (_event, url, _inPlace, isMainFrame) => {
-    if (contents.getType?.() === 'webview' && isMainFrame !== false && isConfiguredServiceUrl(url)) {
+    if (contents.getType?.() === 'webview' && isMainFrame !== false && isServiceProcessingUrl(contents, url)) {
       guestAuthOrigins.delete(contents)
       guestPendingServiceOrigins.delete(contents)
     }
@@ -3049,7 +3129,21 @@ app.on('web-contents-created', (_e, contents) => {
     let from = ''
     try { from = contents.getURL() } catch (e) {}
     try {
-      if (isConfiguredServiceUrl(url)) {
+      const matches = configuredServicesForUrl(url)
+      if (matches.length > 1) {
+        // Два раздела делят origin — непонятно, чей это документ. Не открываем.
+        logOpen('deny', url, from)
+        return { action: 'deny' }
+      }
+      if (matches.length === 1) {
+        const own = contents.getType?.() === 'webview' ? guestServiceIdOf(contents) : ''
+        if (contents.getType?.() === 'webview' && matches[0].id !== own) {
+          // Чужой сервис — только в его собственной вкладке; если передать
+          // ссылку некому, текущий guest не навигируем.
+          if (openServiceInOwnTab(contents, url)) return { action: 'deny' }
+          logOpen('deny', url, from)
+          return { action: 'deny' }
+        }
         // открываем в том же webview, отдельное окно не создаём
         logOpen('in-view', url, from)
         setImmediate(() => { try { contents.loadURL(url) } catch (e) {} })

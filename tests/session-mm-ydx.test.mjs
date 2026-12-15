@@ -314,6 +314,13 @@ const JOURNAL_FUNCS = ['serviceSessionLogStore', 'serviceSessionEntries', 'servi
   'snapshotServiceSessionLog', 'snapshotServiceTimeFallbackLog', 'normalizeServiceSessionEntry',
   'noteServiceSession', 'formatSessionLogTime', 'renderServiceSessionDiagnostics']
 
+// Проверки принадлежности документа сервису: pollUnreadService использует их
+// до передачи списка и после ответа экстрактора.
+const DOCUMENT_FUNCS = ['configuredServiceOf', 'serviceOriginOf', 'isUrlOnServiceOrigin',
+  'guestDocumentUrl', 'guestDocumentKind', 'guestSessionMatches', 'guestDocumentState',
+  'guestDocumentUnchanged', 'trackGuestDocumentGeneration', 'guestLoginHost',
+  'probeGuestLoginState']
+
 function journalState() {
   return { cfg: { activity: {}, services: [{ id: 'mm' }, { id: 'max' }, { id: 'tg' }, { id: 'ydx' }], pinned: [] },
     serviceSessionLog: { mm: [], max: [], tg: [], ydx: [] }, serviceTimeFallbackLog: [] }
@@ -349,7 +356,7 @@ function pollHarness(serviceId, replies, options = {}) {
   state.svcViews[serviceId] = view
   const noop = () => {}
   const sandbox = {
-    console, Date, JSON, Math, Number, String, Object, Array, RegExp, Map, Set, state,
+    console, Date, JSON, Math, Number, String, Object, Array, RegExp, Map, Set, state, URL,
     document: { querySelector: () => null },
     UNREAD_EXTRACTORS: { [serviceId]: function syntheticExtract() {} },
     favoritesOf: () => pins,
@@ -383,6 +390,7 @@ function pollHarness(serviceId, replies, options = {}) {
   const ctx = vm.createContext(sandbox)
   for (const name of Object.keys(SESSION_CONSTS)) ctx[name] = SESSION_CONSTS[name]
   for (const name of JOURNAL_FUNCS) vm.runInContext(extractFunction(name), ctx)
+  for (const name of DOCUMENT_FUNCS) vm.runInContext(extractFunction(name), ctx)
   // Полная цепочка: в набор подаётся настоящий экстрактор сервиса и его
   // помощники (а не заглушка), поэтому гостевая программа собирается так же,
   // как в приложении.
