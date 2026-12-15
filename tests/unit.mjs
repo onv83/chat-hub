@@ -25,6 +25,15 @@ const MCP_VERDICT_FUNCTIONS = [
 ]
 const MCP_REPORT_FUNCTIONS = ['mcpReportLines', ...MCP_VERDICT_FUNCTIONS]
 
+// Блок лимита сообщений объявлен константами и функциями рядом; харнесс панели
+// загружает его целиком, иначе renderMcpSettings падает на mcpChatLimitControl.
+function mcpChatLimitSource() {
+  const begin = SRC.indexOf('/* MCP_CHAT_LIMIT_BEGIN */')
+  const end = SRC.indexOf('/* MCP_CHAT_LIMIT_END */')
+  if (begin < 0 || end < begin) throw new Error('MCP_CHAT_LIMIT block not found')
+  return SRC.slice(begin, end + '/* MCP_CHAT_LIMIT_END */'.length)
+}
+
 function extractFunction(name) {
   const re = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\([^)]*\\)\\s*\\{')
   const m = re.exec(SRC)
@@ -2363,6 +2372,7 @@ class McpDomNode {
     this.children.push(node)
     return node
   }
+  append(...nodes) { for (const node of nodes) this.appendChild(node) }
   removeChild(node) {
     const index = this.children.indexOf(node)
     if (index >= 0) { this.children.splice(index, 1); node.parentElement = null }
@@ -2432,6 +2442,11 @@ function mcpDocument() {
   return {
     roots,
     createElement: tag => new McpDomNode(tag),
+    createTextNode: text => {
+      const node = new McpDomNode('#text')
+      node.textContent = String(text)
+      return node
+    },
     querySelector: () => null,
     querySelectorAll: () => [],
     getElementById(id) {
@@ -2510,12 +2525,23 @@ function mcpPanel(cfg = {}, hub = {}) {
   const ctx = sandbox([
     'saveConfig', 'queueConfigSave', 'cloneConfigForSave',
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
-    'mcpExportBlockedReason', ...MCP_REPORT_FUNCTIONS, 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
+    'mcpExportBlockedReason', ...MCP_REPORT_FUNCTIONS, 'mcpRunHintText', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
     'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'mcpOpenDirErrorText',
     'mcpConnectorErrorText', 'mcpConnectorActionLine',
     'mcpReportSummaryLine', 'mcpReportLimitInfo', 'mcpRetryMergeNote', 'mcpAppendRetryErrors', 'mcpVerdictStyle', 'mcpChatIsOk',
     'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend', 'mcpProgressReplaceLast', 'mcpProgressPush',
+    'mcpProgressBlock', 'mcpProgressReset', 'mcpProgressSync', 'mcpProgressLine', 'mcpRunningStatusLine', 'mcpFormatDuration',
+    'mcpRunTickerStart', 'mcpRunTickerStop', 'renderMcpRunning',
+    'mcpExportScopePinIds', 'mcpFreshExportViews', 'isMcpRetryRequest', 'mcpPrepareExportRun', 'mcpRunExportRequest',
+    'mcpReportProblemChats', 'mcpProblemSeverity', 'mcpReportSummaryLine', 'mcpReportVerdict', 'mcpVerdictStyle',
+    'mcpReportLimitInfo', 'mcpRetryMergeNote', 'mcpAppendRetryErrors', 'mcpChatIsOk', 'mcpReportExtraErrors',
+    'mcpCodeTally', 'mcpReportMessages', 'mcpReportProofNote', 'mcpReportLimitValue', 'mcpIsProofCode',
+    'mcpRetryFailedPins', 'mcpChatExportRequest', 'mcpChatExportLimit', 'normalizeMcpPinIds',
+    'normalizeMcpChatMessageLimit', 'mcpChatLimitControl',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpRenderRunResult', 'mcpSyncRunControls',
+    'mcpPlanBlockedReason', 'mcpPlanSummaryText', 'mcpPlanHintText',
+    'mcpSettingsRefusalText', 'mcpSetFieldStatus', 'mcpAcceptConfirmedPlan', 'mcpApplyConfirmedPlan', 'mcpRefreshPlan',
+    'mcpCommitExportSettings', 'mcpConfirmBeforeRun',
     'renderMcpSettings', 'refreshMcpConnectorStatuses', 'initMcpSettings'
   ], {
     state,
@@ -2523,8 +2549,14 @@ function mcpPanel(cfg = {}, hub = {}) {
     window: { hub: api },
     Promise, Object, Array, String, Number, parseInt, Math, JSON
   })
+  // Константы и функции лимита сообщений: renderMcpSettings строит бегунок.
+  vm.runInContext(mcpChatLimitSource(), ctx)
   ctx.mcpProgressOff = null
+  ctx.mcpRunTicker = null
   ctx.mcpExportRun = { running: false, startedAt: 0, progress: [], progressRepeat: null, report: null }
+  ctx.mcpSettingsSaving = false
+  ctx.mcpConfirmedPlan = null
+  ctx.mcpPlanEpoch = 0
   ctx.renderMcpSettings(host)
   const facadeCalls = []
   const realSaveConfig = ctx.saveConfig
@@ -2715,13 +2747,13 @@ test('MCP: выгрузка вызывает mcpExport без аргументо
     mcpExport: async (...args) => { calls.push(args); return report }
   })
   await panel.byId('mcp-export-run').onclick()
-  assert.deepEqual(calls, [[]], 'renderer не передаёт ни путей, ни чатов')
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[{ chatMessageLimit: 200 }]], 'renderer не передаёт ни путей, ни чатов — только подтверждённый лимит')
   const text = panel.byId('mcp-report').textContent
   assert.match(text, /14544_23112026\.md/)
   assert.match(text, /сообщений: 12/)
   assert.match(text, /без даты: 2/)
   assert.match(text, /Сообщений без даты: 2/)
-  assert.match(text, /Покрытие неполное/)
+  assert.match(text, /полнота истории не подтверждена/i)
   assert.match(text, /пропущен/)
   assert.match(text, /no_messages/)
   assert.equal(panel.byId('mcp-export-run').disabled, false)
@@ -3897,6 +3929,126 @@ test('MCP: подсказка у кнопки выгрузки показыва�
 
   assert.equal(ctx.mcpRunHintText({ mcpExportDir: 'C:\\out', pinned: [] }), 'Заполните проект хотя бы у одного чата в Избранном')
   assert.equal(ctx.mcpRunHintText({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p', mcpProject: '14544' }] }), 'Готово к выгрузке')
+})
+
+/* ---------- P1-02: main — владелец подтверждённых параметров выгрузки ---------- */
+
+const p102Plan = (overrides = {}) => ({
+  ok: true,
+  dir: 'C:\\out',
+  exportAll: false,
+  mode: 'projects',
+  limit: 200,
+  revision: 'rev-1',
+  counts: { mm: 1, max: 0, tg: 0, ydx: 0 },
+  total: 1,
+  skipped: 0,
+  blocked: null,
+  ...overrides
+})
+
+test('P1-02: отказ сохранения при сужении охвата возвращает подтверждённый ALL и причину рядом', async () => {
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    mcpExportAll: true,
+    pinned: [{ id: 'p1', serviceId: 'mm', url: 'https://mm.example.test/team/channels/general' }]
+  }, {
+    mcpSaveExportSettings: async () => ({
+      ok: false,
+      code: 'EXPORT_SCOPE_EMPTY',
+      message: 'Нельзя сузить охват: в избранном нет чатов с проектом.',
+      plan: p102Plan({ exportAll: true, mode: 'all' })
+    })
+  })
+  const checkbox = panel.byId('mcp-export-all')
+  assert.equal(checkbox.checked, true)
+  checkbox.checked = false
+  await checkbox.onchange()
+  assert.equal(checkbox.checked, true, 'main отказал — флажок вернулся к подтверждённому ALL')
+  assert.equal(panel.state.cfg.mcpExportAll, true, 'локальное состояние не хранит несохранённый охват')
+  assert.match(panel.byId('mcp-scope-status').textContent, /сузить охват/)
+  assert.equal(panel.byId('mcp-scope-status').hidden, false)
+  assert.equal(panel.saves.length, 0, 'общий config:save не используется для подтверждаемого охвата')
+})
+
+test('P1-02: отказ смены каталога возвращает подтверждённый путь и причину рядом с полем', async () => {
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\Старая',
+    pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }]
+  }, {
+    mcpChooseDir: async () => ({ canceled: false, path: 'C:\\Профиль' }),
+    mcpSaveExportSettings: async () => ({
+      ok: false,
+      code: 'EXPORT_DIR_FORBIDDEN',
+      message: 'Эта папка внутри профиля ChatHub или путь не абсолютный.',
+      plan: p102Plan({ dir: 'C:\\Старая' })
+    })
+  })
+  await panel.byId('mcp-choose-dir').onclick()
+  assert.equal(panel.byId('mcp-export-dir').value, 'C:\\Старая', 'поле вернулось к подтверждённому main пути')
+  assert.equal(panel.state.cfg.mcpExportDir, 'C:\\Старая')
+  assert.match(panel.byId('mcp-dir-status').textContent, /внутри профиля ChatHub/)
+  assert.equal(panel.byId('mcp-dir-status').hidden, false)
+  assert.equal(panel.saves.length, 0)
+})
+
+test('P1-02: запуск и повтор недоступны, пока Promise сохранения параметров не разрешён', async () => {
+  let releaseSave = null
+  let exportCalls = 0
+  const pendingSave = new Promise(resolve => { releaseSave = resolve })
+  const panel = mcpPanel({ pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }] }, {
+    mcpChooseDir: async () => ({ canceled: false, path: 'C:\\Новая' }),
+    mcpSaveExportSettings: () => pendingSave,
+    mcpExport: async () => {
+      exportCalls++
+      return { ok: true, files: [], chats: [], truncated: false, errors: [] }
+    }
+  })
+  assert.equal(panel.byId('mcp-export-run').disabled, true, 'без каталога запуск и так закрыт')
+  const choosing = panel.byId('mcp-choose-dir').onclick()
+  await settle()
+  assert.equal(panel.ctx.mcpSettingsSaving, true)
+  assert.equal(panel.byId('mcp-export-run').disabled, true, 'на время сохранения запуск заблокирован')
+  assert.match(panel.byId('mcp-run-hint').textContent, /Сохраняем параметры выгрузки/)
+  await panel.byId('mcp-export-run').onclick()
+  await settle()
+  assert.equal(exportCalls, 0, 'клик до подтверждения сохранения не запускает выгрузку')
+  releaseSave({ ok: true, plan: p102Plan({ dir: 'C:\\Новая' }) })
+  await choosing
+  assert.equal(panel.ctx.mcpSettingsSaving, false)
+  assert.equal(panel.byId('mcp-export-dir').value, 'C:\\Новая')
+  assert.equal(panel.byId('mcp-export-run').disabled, false, 'после подтверждения запуск снова доступен')
+})
+
+test('P1-02: смена ревизии плана останавливает запуск, обновляет план и требует повторного клика', async () => {
+  let revision = 'rev-1'
+  const requests = []
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }]
+  }, {
+    mcpExportPlan: async () => p102Plan({ revision }),
+    mcpExport: async request => {
+      requests.push(request)
+      return { ok: true, files: [], chats: [], truncated: false, errors: [] }
+    }
+  })
+  await settle()
+  assert.match(panel.byId('mcp-plan').textContent, /ревизия rev-1/)
+  assert.match(panel.byId('mcp-plan').textContent, /C:\\out/)
+  assert.match(panel.byId('mcp-plan').textContent, /Mattermost 1/)
+
+  revision = 'rev-2'
+  await panel.byId('mcp-export-run').onclick()
+  assert.equal(requests.length, 0, 'первый клик при смене ревизии не запускает выгрузку')
+  assert.match(panel.byId('mcp-plan').textContent, /ревизия rev-2/, 'план обновлён из main')
+  assert.match(panel.byId('mcp-report').textContent, /план обновлён/)
+
+  await panel.byId('mcp-export-run').onclick()
+  assert.equal(requests.length, 1, 'второй клик запускает подтверждённый план')
+  assert.equal(requests[0].revision, 'rev-2')
+  assert.equal(requests[0].chatMessageLimit, 200, 'лимит берётся из плана main, а не из UI')
+  assert.equal('exportDir' in requests[0], false, 'путь напрямую не передаётся')
 })
 
 test('MCP: отчёт по MAX без окна даёт ровно одну человеческую строку', async () => {

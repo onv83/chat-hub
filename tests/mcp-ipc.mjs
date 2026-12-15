@@ -404,6 +404,68 @@ test('mcpExport: аргументы renderer игнорируются, manifest 
   await pending
 })
 
+// --- P1-02: main — владелец подтверждённых параметров выгрузки ---
+
+test('mcpExportPlan: отдаёт подтверждённые каталог, режим, счётчики, лимит и ревизию', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-plan')
+  const f = fixture(t, { config: exportConfig(exportDir, { mcpExportChatMessageLimit: 300 }) })
+  const plan = await f.invoke('mcp:export-plan')
+  assert.equal(plan.ok, true)
+  assert.equal(plan.dir, exportDir)
+  assert.equal(plan.exportAll, false)
+  assert.equal(plan.mode, 'projects')
+  assert.equal(plan.limit, 300)
+  assert.deepEqual(plain(plan.counts), { mm: 1, max: 0, tg: 0, ydx: 0 })
+  assert.equal(plan.total, 1)
+  assert.equal(plan.blocked, null)
+  assert.match(plan.revision, /^[0-9a-f]{12}$/)
+  // Путь в запросе не принимается: план строится по каталогу main.
+  const withPath = await f.invoke('mcp:export-plan', { exportDir: 'C:/evil', dir: 'C:/evil' })
+  assert.equal(withPath.dir, exportDir)
+  // Подтверждённое сохранение каталога меняет ревизию.
+  const saved = await f.invoke('mcp:export-settings', { mcpExportDir: exportDir + '-2' })
+  assert.equal(saved.ok, true)
+  assert.notEqual(saved.plan.revision, plan.revision)
+  assert.equal(saved.plan.dir, exportDir + '-2')
+})
+
+test('mcpExportSettings: сужение охвата до пустого плана отклоняется, ALL остаётся', async t => {
+  const f = fixture(t, {
+    config: exportConfig(path.join(scratch, 'mcp-ipc-scope'), {
+      mcpExportAll: true,
+      pinned: [{ id: 'p1', serviceId: 'mm', url: MM_URL, title: 'Без проекта', mcpProject: '' }]
+    })
+  })
+  const result = await f.invoke('mcp:export-settings', { mcpExportAll: false })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'EXPORT_SCOPE_EMPTY')
+  assert.equal(result.plan.exportAll, true, 'отказ несёт подтверждённый ALL')
+  assert.equal(f.config.mcpExportAll, true, 'main не применил сужение охвата')
+})
+
+test('mcpExportSettings: запрещённый каталог не сохраняется, подтверждённый путь возвращается', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-dir')
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const result = await f.invoke('mcp:export-settings', { mcpExportDir: path.join(f.profileDir, 'exports') })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'EXPORT_DIR_FORBIDDEN')
+  assert.equal(result.plan.dir, exportDir)
+  assert.equal(f.config.mcpExportDir, exportDir, 'main оставил подтверждённый путь')
+})
+
+test('mcpExport: устаревшая ревизия и чужой лимит отклоняются до запуска моста', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-stale')
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const stale = await f.invoke('mcp:export', { revision: 'deadbeefdead' })
+  assert.equal(stale.ok, false)
+  assert.equal(stale.code, 'EXPORT_PLAN_STALE')
+  assert.equal(stale.plan.dir, exportDir)
+  const limit = await f.invoke('mcp:export', { chatMessageLimit: 10 })
+  assert.equal(limit.ok, false)
+  assert.equal(limit.code, 'EXPORT_PLAN_STALE')
+  assert.equal(f.spawns.length, 0, 'ни один запрос не дошёл до моста')
+})
+
 test('mcpExport: повторный вызов при активном экспорте даёт EXPORT_BUSY и не плодит процессы', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-busy')) })
   const pending = f.invoke('mcp:export')
@@ -631,10 +693,12 @@ test('preload: мост отдаёт четыре метода и прогрес
   })
   assert.equal(exposed.key, 'hub')
   const hub = exposed.api
-  for (const name of ['mcpChooseDir', 'mcpConnectorStatus', 'mcpConnectorInstall', 'mcpConnectorConnect', 'mcpProbe', 'mcpExport', 'mcpCancel', 'mcpPrefetchProgress', 'onMcpProgress']) {
+  for (const name of ['mcpChooseDir', 'mcpConnectorStatus', 'mcpConnectorInstall', 'mcpConnectorConnect', 'mcpProbe', 'mcpExport', 'mcpExportPlan', 'mcpSaveExportSettings', 'mcpCancel', 'mcpPrefetchProgress', 'onMcpProgress']) {
     assert.equal(typeof hub[name], 'function', 'preload не отдаёт ' + name)
   }
   hub.mcpExport()
+  hub.mcpExportPlan()
+  hub.mcpSaveExportSettings({ mcpExportAll: true })
   hub.mcpCancel()
   hub.mcpPrefetchProgress({ service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 })
   hub.mcpConnectorStatus('mm')
@@ -643,7 +707,7 @@ test('preload: мост отдаёт четыре метода и прогрес
   hub.mcpProbe('mm')
   hub.mcpChooseDir()
   assert.deepEqual(invoked, [
-    ['mcp:export'], ['mcp:cancel'], ['mcp:prefetch-progress', { service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }], ['mcp:connector-status', 'mm'],
+    ['mcp:export'], ['mcp:export-plan'], ['mcp:export-settings', { mcpExportAll: true }], ['mcp:cancel'], ['mcp:prefetch-progress', { service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }], ['mcp:connector-status', 'mm'],
     ['mcp:connector-install', 'mm'], ['mcp:connector-connect', 'max'], ['mcp:probe', 'mm'],
     ['mcp:choose-dir']
   ])
@@ -682,6 +746,9 @@ test('preload: каждый метод моста вызывает ровно с
     mcpConnectorConnect: ['mcp:connector-connect', 'max'],
     mcpProbe: ['mcp:probe', 'ydx'],
     mcpExport: ['mcp:export', undefined],
+    mcpExportPlan: ['mcp:export-plan', undefined],
+    mcpSaveExportSettings: ['mcp:export-settings', { mcpExportAll: true }],
+    mcpQaTgPlan: ['mcp:qa-tg-plan', { mode: 'one-tg', pinId: 'p1' }],
     mcpCancel: ['mcp:cancel', undefined],
     mcpPrefetchProgress: ['mcp:prefetch-progress', { service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }],
     favoritesExport: ['favorites:export', undefined]

@@ -771,6 +771,104 @@ function mcpChatMessageLimitValue(explicit) {
   return mcpChatMessageLimit(explicit).value
 }
 
+// --- P1-02: main — владелец подтверждённых параметров выгрузки ---
+// Renderer получает краткий план (каталог, режим, счётчики, лимит, ревизия) и
+// возвращает только ревизию. Ревизия — короткий хеш подтверждённых настроек,
+// поэтому формат config.json не меняется.
+const MCP_EXPORT_REQUEST_KEYS = new Set(['mode', 'pinId', 'pinIds', 'chatMessageLimit', 'revision'])
+
+function mcpExportRevision(settings) {
+  return crypto.createHash('sha256').update(JSON.stringify(settings)).digest('hex').slice(0, 12)
+}
+
+function mcpExportConfirmedParams() {
+  const dir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
+  const exportAll = config.mcpExportAll === true
+  const limit = mcpChatMessageLimitValue(undefined)
+  const pins = (Array.isArray(config.pinned) ? config.pinned : []).map(pin => pin && ({
+    id: String(pin.id || ''),
+    serviceId: String(pin.serviceId || ''),
+    url: String(pin.url || ''),
+    title: typeof pin.title === 'string' ? pin.title : '',
+    mcpProject: typeof pin.mcpProject === 'string' ? pin.mcpProject : '',
+    annotation: typeof pin.annotation === 'string' ? pin.annotation : ''
+  }))
+  return { dir, exportAll, limit, revision: mcpExportRevision({ dir, exportAll, limit, pins }) }
+}
+
+// Единственный разбор запроса renderer'а: известные поля копируются, всё
+// остальное (включая любые пути) не принимается и на план не влияет.
+function mcpExportRequest(value) {
+  if (value === undefined || value === null) return { ok: true, request: null }
+  if (typeof value !== 'object' || Array.isArray(value)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  const request = {}
+  for (const key of MCP_EXPORT_REQUEST_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) request[key] = value[key]
+  }
+  if ('mode' in request && !['one-tg', 'pins'].includes(request.mode)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  if ('pinId' in request && (typeof request.pinId !== 'string' || !request.pinId.trim())) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  if ('pinIds' in request && !Array.isArray(request.pinIds)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  if ('revision' in request && typeof request.revision !== 'string') return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  return { ok: true, request: Object.keys(request).length ? request : null }
+}
+
+// Краткий план выгрузки: всё, что main реально применит к следующему запуску.
+// Ошибка плана не превращается в пустой успешный план — renderer увидит код.
+function mcpExportPlan(request) {
+  const confirmed = mcpExportConfirmedParams()
+  const pinsMode = !!request && request.mode === 'pins'
+  const counts = { mm: 0, max: 0, tg: 0, ydx: 0 }
+  let chats = []
+  let skipped = 0
+  try {
+    const modules = mcpModules()
+    let manifest = modules.plan.buildManifest(config.pinned || [], {
+      exportDir: confirmed.dir,
+      now: new Date(),
+      schemaVersion: 2,
+      scope: 'all_history',
+      cutoffMs: Date.now(),
+      runId: 'plan',
+      exportAll: confirmed.exportAll
+    })
+    if (pinsMode) {
+      const selected = modules.plan.selectPins(manifest, request.pinIds)
+      if (!selected.ok) return { ok: false, code: selected.code, ...confirmed }
+      manifest = selected.manifest
+    }
+    chats = Array.isArray(manifest.chats) ? manifest.chats : []
+    skipped = Array.isArray(manifest.skipped) ? manifest.skipped.length : 0
+  } catch {
+    return { ok: false, code: 'EXPORT_PLAN_FAILED', ...confirmed }
+  }
+  for (const chat of chats) {
+    if (chat && Object.prototype.hasOwnProperty.call(counts, chat.service)) counts[chat.service] += 1
+  }
+  const total = chats.length
+  let blocked = null
+  if (!confirmed.dir) blocked = 'EXPORT_DIR_MISSING'
+  else if (mcpExportDirIsForbidden(confirmed.dir)) blocked = 'EXPORT_DIR_FORBIDDEN'
+  else if (!total) blocked = 'NO_PROJECTS'
+  return {
+    ok: true,
+    dir: confirmed.dir,
+    exportAll: confirmed.exportAll,
+    mode: pinsMode ? 'pins' : (confirmed.exportAll ? 'all' : 'projects'),
+    limit: confirmed.limit,
+    revision: confirmed.revision,
+    counts,
+    total,
+    skipped,
+    blocked
+  }
+}
+
+// Отказ сохранения всегда несёт подтверждённый план: renderer возвращает в
+// форму именно эти значения, а не то, что пользователь успел выбрать.
+function mcpExportSettingsRefusal(code, message) {
+  return { ok: false, code, message, plan: mcpExportPlan(null) }
+}
+
 // Токен Яндекса: Windows SecretStore, имя yandex-telemost-oauth-token. main
 // читает его только когда в manifest есть ydx-чаты, и передаёт мосту ровно одним
 // способом — env CHATHUB_YDX_TOKEN. В manifest, отчёт, журнал и аргументы
@@ -2066,12 +2164,88 @@ function qaSelectExportBatch(manifest, service, indices) {
   return { ...manifest, chats, selectedChats: chats, skipped: [] }
 }
 
+// P1-02: краткий план до запуска. Путь и охват renderer не передаёт — main
+// берёт их из своего конфига; запрос лишь уточняет режим (ALL/проекты/повтор).
+ipcMain.handle('mcp:export-plan', (event, rawRequest) => {
+  requireShellSender(event)
+  const parsed = mcpExportRequest(rawRequest)
+  if (!parsed.ok) return { ok: false, code: parsed.code }
+  return mcpExportPlan(parsed.request)
+})
+
+// P1-02: сохранение пути и охвата — только через main. Отказ возвращает
+// подтверждённые значения (plan), чтобы renderer откатил форму, а не жил с
+// расхождением. Формат config.json не меняется: те же ключи и persistConfig.
+ipcMain.handle('mcp:export-settings', (event, patch) => {
+  requireShellSender(event)
+  if (mcpExportState || mcpExportActive) {
+    return mcpExportSettingsRefusal('EXPORT_BUSY', 'Выгрузка уже идёт: параметры не изменены.')
+  }
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return mcpExportSettingsRefusal('EXPORT_SETTINGS_INVALID', 'Некорректные параметры выгрузки.')
+  }
+  const keys = Object.keys(patch)
+  if (!keys.length || keys.some(key => !['mcpExportDir', 'mcpExportAll'].includes(key))) {
+    return mcpExportSettingsRefusal('EXPORT_SETTINGS_INVALID', 'Некорректные параметры выгрузки.')
+  }
+  const next = { ...config }
+  if ('mcpExportDir' in patch) {
+    if (typeof patch.mcpExportDir !== 'string' || patch.mcpExportDir.length > 500 || /[\x00-\x1F]/.test(patch.mcpExportDir)) {
+      return mcpExportSettingsRefusal('EXPORT_SETTINGS_INVALID', 'Некорректный путь выгрузки.')
+    }
+    const dir = patch.mcpExportDir.trim()
+    if (dir && mcpExportDirIsForbidden(dir)) {
+      return mcpExportSettingsRefusal('EXPORT_DIR_FORBIDDEN', 'Эта папка внутри профиля ChatHub или путь не абсолютный.')
+    }
+    next.mcpExportDir = dir
+  }
+  if ('mcpExportAll' in patch) {
+    if (typeof patch.mcpExportAll !== 'boolean') {
+      return mcpExportSettingsRefusal('EXPORT_SETTINGS_INVALID', 'Некорректный режим охвата.')
+    }
+    next.mcpExportAll = patch.mcpExportAll
+  }
+  // Сужение «все → только проекты» не должно молча оставить пустую выгрузку.
+  // Расширение и смена каталога проверяются только собственными правилами.
+  if (config.mcpExportAll === true && next.mcpExportAll !== true) {
+    try {
+      const manifest = mcpModules().plan.buildManifest(config.pinned || [], {
+        exportDir: next.mcpExportDir,
+        now: new Date(),
+        schemaVersion: 2,
+        scope: 'all_history',
+        cutoffMs: Date.now(),
+        runId: 'settings',
+        exportAll: false
+      })
+      if (!Array.isArray(manifest.chats) || !manifest.chats.length) {
+        return mcpExportSettingsRefusal('EXPORT_SCOPE_EMPTY', 'Нельзя сузить охват: в избранном нет чатов с проектом.')
+      }
+    } catch {
+      return mcpExportSettingsRefusal('EXPORT_PLAN_FAILED', 'Не удалось проверить план выгрузки.')
+    }
+  }
+  try {
+    validateConfig(next)
+    persistConfig(next)
+  } catch {
+    return mcpExportSettingsRefusal('EXPORT_SETTINGS_WRITE_FAILED', 'Не удалось сохранить настройки; изменения не записаны.')
+  }
+  config = next
+  applyServiceNotificationPolicy()
+  applyServiceProxies()
+  return { ok: true, plan: mcpExportPlan(null) }
+})
+
 ipcMain.handle('mcp:export', async (event, qaScope) => {
   requireShellSender(event)
   // Второй аргумент IPC — параметры запуска renderer'а. QA-precheck одного
   // Telegram-чата остаётся только у mode='one-tg'; повтор ошибок
   // (mode='pins' + pinIds) — обычная выгрузка по подмножеству плана.
-  const exportRequest = qaScope && typeof qaScope === 'object' && !Array.isArray(qaScope) ? qaScope : null
+  // Пути и прочие неизвестные поля не принимаются вовсе.
+  const parsedRequest = mcpExportRequest(qaScope)
+  if (!parsedRequest.ok) return { ok: false, code: parsedRequest.code }
+  const exportRequest = parsedRequest.request
   const qaRequest = exportRequest && exportRequest.mode === 'one-tg' ? exportRequest : null
   if (process.env.CHATHUB_DEV_DATA) {
     const norm = p => path.resolve(p).toLowerCase()
@@ -2097,8 +2271,25 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
   }
   if (!exportDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
   if (mcpExportDirIsForbidden(exportDir)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
-  // Явный chatMessageLimit из запроса главнее конфига; отсутствие ключа = 200.
-  const chatMessageLimitInfo = mcpChatMessageLimit(exportRequest && Object.prototype.hasOwnProperty.call(exportRequest, 'chatMessageLimit') ? exportRequest.chatMessageLimit : undefined)
+  // P1-02: ревизия и лимит подтверждаются main. Renderer присылает ревизию из
+  // плана; смена ревизии означает, что параметры изменились после просмотра, —
+  // запуск останавливается до повторного подтверждения.
+  const confirmedParams = mcpExportConfirmedParams()
+  if (exportRequest && typeof exportRequest.revision === 'string' && exportRequest.revision !== confirmedParams.revision) {
+    return { ok: false, code: 'EXPORT_PLAN_STALE', plan: mcpExportPlan(exportRequest) }
+  }
+  // Явный chatMessageLimit принимается только совпадающим с подтверждённым:
+  // расхождение — устаревший UI, а не повод тихо выгрузить другим лимитом.
+  let chatMessageLimitInfo
+  if (exportRequest && Object.prototype.hasOwnProperty.call(exportRequest, 'chatMessageLimit')) {
+    const explicitLimit = mcpChatMessageLimit(exportRequest.chatMessageLimit)
+    if (explicitLimit.value !== confirmedParams.limit) {
+      return { ok: false, code: 'EXPORT_PLAN_STALE', plan: mcpExportPlan(exportRequest) }
+    }
+    chatMessageLimitInfo = explicitLimit
+  } else {
+    chatMessageLimitInfo = mcpChatMessageLimit(undefined)
+  }
   const chatMessageLimit = chatMessageLimitInfo.value
   let modules
   try { modules = mcpModules() } catch { return { ok: false, code: 'EXPORT_FAILED' } }

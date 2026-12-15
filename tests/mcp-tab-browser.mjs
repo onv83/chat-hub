@@ -97,19 +97,29 @@ before(async () => {
     'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePin', 'applyFavouriteDensity',
     'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows',
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
-    'mcpExportBlockedReason', 'mcpReportLines', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
+    'mcpExportBlockedReason', 'mcpRunHintText', 'mcpReportLines', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
     'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'refreshMcpConnectorStatuses',
     'mcpProblemSeverity', 'mcpReportProblemChats', 'mcpReportExtraErrors', 'mcpCodeTally',
     'mcpIsProofCode', 'mcpReportProofNote', 'mcpReportLimitValue', 'mcpReportMessages',
     'mcpChatReasonText', 'mcpFormatDuration', 'mcpReportFileCheck', 'mcpMergeFileOutcomes', 'mcpReportVerdict',
     'mcpReportSummaryLine', 'mcpReportLimitInfo', 'mcpRetryMergeNote', 'mcpAppendRetryErrors', 'mcpVerdictStyle', 'mcpChatIsOk',
-    'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend',
+    'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend', 'mcpProgressBlock', 'renderMcpRunning',
+    'mcpRunningStatusLine', 'mcpRunTickerStart', 'mcpRunTickerStop',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpSyncRunControls', 'mcpRenderRunResult',
+    'mcpPlanBlockedReason', 'mcpPlanSummaryText', 'mcpPlanHintText',
+    'mcpSettingsRefusalText', 'mcpSetFieldStatus', 'mcpAcceptConfirmedPlan', 'mcpApplyConfirmedPlan', 'mcpRefreshPlan',
+    'mcpCommitExportSettings', 'mcpConfirmBeforeRun',
     'renderMcpSettings', 'initMcpSettings', 'pollUnread'
-  ].map(extract).join('\n') + '\n' + source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
+  ].map(extract).join('\n') + '\n' +
+    source.slice(source.indexOf('/* MCP_CHAT_LIMIT_BEGIN */'), source.indexOf('/* MCP_CHAT_LIMIT_END */') + '/* MCP_CHAT_LIMIT_END */'.length) + '\n' +
+    source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
 
   await evaluate(`
     var mcpProgressOff = null;
+    var mcpRunTicker = null;
+    var mcpSettingsSaving = false;
+    var mcpConfirmedPlan = null;
+    var mcpPlanEpoch = 0;
     var mcpExportRun = { running: false, startedAt: 0, progress: [], report: null };
     var state = { activePinId: '', cfg: { selectedPinId: 'pin-mm',
       services: ['mm','tg','max','ydx'].map(id => ({ id, name: id.toUpperCase() })),

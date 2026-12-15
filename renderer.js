@@ -10358,6 +10358,14 @@ let mcpProgressOff = null
 // завершении/отмене/пересборке панели.
 let mcpRunTicker = null
 let mcpQaControlRefresh = null
+// P1-02: пока main подтверждает сохранение пути/охвата, запуск и повтор стоят.
+let mcpSettingsSaving = false
+// Последний краткий план, подтверждённый main: каталог, режим, счётчики,
+// лимит и ревизия. UI не хранит собственную «правду» об этих параметрах.
+let mcpConfirmedPlan = null
+// Номер запроса плана: ответ старого запроса не должен перетирать более новый
+// план или только что подтверждённое сохранение.
+let mcpPlanEpoch = 0
 
 function normalizeMcpDepth(value) {
   const parsed = typeof value === 'number' ? value : parseInt(value, 10)
@@ -10430,6 +10438,157 @@ function mcpChatExportRequest(cfg, qa = null) {
   return request
 }
 
+/* P1-02: подтверждённые параметры выгрузки принадлежат main */
+// Причина блокировки из плана main, а не из локального state.cfg.
+function mcpPlanBlockedReason(plan) {
+  if (!plan || typeof plan !== 'object' || plan.ok !== true) return ''
+  const code = typeof plan.blocked === 'string' ? plan.blocked : ''
+  if (code === 'EXPORT_DIR_MISSING') return 'укажите папку'
+  if (code === 'EXPORT_DIR_FORBIDDEN') return 'папка внутри профиля ChatHub'
+  if (code === 'NO_PROJECTS') return plan.exportAll === true ? 'в избранном нет чатов' : 'нет чатов с проектом'
+  return ''
+}
+
+// Человеческая строка подтверждённого плана: каталог, режим, счётчики,
+// лимит и ревизия. Пользователь видит ровно то, что применит main.
+function mcpPlanSummaryText(plan) {
+  if (!plan || typeof plan !== 'object' || plan.ok !== true) return ''
+  const dir = typeof plan.dir === 'string' && plan.dir.trim() ? plan.dir.trim() : 'каталог не выбран'
+  const mode = plan.mode === 'all' ? 'все чаты' : (plan.mode === 'pins' ? 'выбранные чаты' : 'только проекты')
+  const counts = plan.counts && typeof plan.counts === 'object' ? plan.counts : {}
+  const parts = ['mm', 'max', 'tg', 'ydx'].map(service => {
+    const value = Number.isSafeInteger(counts[service]) ? counts[service] : 0
+    return mcpServiceName(service) + ' ' + value
+  })
+  const limit = Number.isSafeInteger(plan.limit) ? plan.limit : 0
+  const revision = typeof plan.revision === 'string' && plan.revision ? plan.revision : '—'
+  return 'План: ' + dir + ' · ' + mode + ' · ' + parts.join(', ') + ' · лимит ' + limit + ' · ревизия ' + revision
+}
+
+function mcpPlanHintText(plan) {
+  if (!plan || typeof plan !== 'object' || plan.ok !== true) return ''
+  const reason = mcpPlanBlockedReason(plan)
+  if (reason) return 'Выгрузка недоступна: ' + reason
+  const total = Number.isSafeInteger(plan.total) ? plan.total : 0
+  return 'Готово: чатов по плану main — ' + total
+}
+
+// Причина отказа сохранения — коротко и рядом с конкретным полем.
+function mcpSettingsRefusalText(result, field) {
+  const code = result && typeof result.code === 'string' ? result.code : ''
+  if (code === 'EXPORT_SCOPE_EMPTY') return 'Нельзя сузить охват: в избранном нет чатов с проектом'
+  if (code === 'EXPORT_DIR_FORBIDDEN') return 'Эта папка внутри профиля ChatHub или путь не абсолютный'
+  if (code === 'EXPORT_BUSY') return 'Выгрузка уже идёт — дождитесь окончания'
+  if (code === 'EXPORT_SETTINGS_WRITE_FAILED') return 'Не удалось сохранить настройки — оставлено прежнее значение'
+  const message = result && typeof result.message === 'string' ? result.message.trim() : ''
+  if (message) return message
+  if (code === 'EXPORT_SETTINGS_INVALID' || code === 'EXPORT_PLAN_FAILED') return 'Не удалось проверить параметры выгрузки'
+  return field === 'dir' ? 'Папка не сохранена' : 'Охват не сохранён'
+}
+
+function mcpSetFieldStatus(node, text) {
+  if (!node) return
+  node.textContent = text || ''
+  node.hidden = !text
+}
+
+// Подтверждённый план из сохранения/запуска важнее любого ещё летящего
+// запроса плана: увеличиваем эпоху, чтобы старый ответ не откатил значения.
+function mcpAcceptConfirmedPlan(plan) {
+  if (!plan || typeof plan !== 'object' || plan.ok !== true) return
+  mcpPlanEpoch++
+  mcpApplyConfirmedPlan(plan)
+}
+
+// Применяет подтверждённые main значения к state и живым полям. Вызывается
+// после сохранения и при обновлении плана: расхождение с UI исключено.
+function mcpApplyConfirmedPlan(plan) {
+  if (!plan || typeof plan !== 'object' || plan.ok !== true) return
+  mcpConfirmedPlan = plan
+  if (state && state.cfg) {
+    if (typeof plan.dir === 'string') state.cfg.mcpExportDir = plan.dir
+    if (typeof plan.exportAll === 'boolean') state.cfg.mcpExportAll = plan.exportAll
+    if (Number.isSafeInteger(plan.limit)) state.cfg.mcpExportChatMessageLimit = plan.limit
+  }
+  const dirInput = mcpPanelNode('mcp-export-dir')
+  if (dirInput) dirInput.value = typeof plan.dir === 'string' ? plan.dir : ''
+  const openBtn = mcpPanelNode('mcp-open-dir')
+  if (openBtn) openBtn.disabled = !String(plan.dir || '').trim()
+  const allInput = mcpPanelNode('mcp-export-all')
+  if (allInput) allInput.checked = plan.exportAll === true
+  if (Number.isSafeInteger(plan.limit)) {
+    const limitInput = mcpPanelNode('mcp-chat-message-limit')
+    if (limitInput) limitInput.value = String(plan.limit)
+    const limitLabel = mcpPanelNode('mcp-chat-message-limit-value')
+    if (limitLabel) limitLabel.textContent = String(plan.limit)
+    const limitStatus = mcpPanelNode('mcp-chat-message-limit-status')
+    if (limitStatus) limitStatus.textContent = ''
+  }
+  const planLine = mcpPanelNode('mcp-plan')
+  if (planLine) planLine.textContent = mcpPlanSummaryText(plan)
+  if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
+}
+
+// Краткий план у main — единственный источник каталога, режима, счётчиков,
+// лимита и ревизии. Ошибка не прячется: остаётся последний подтверждённый план.
+async function mcpRefreshPlan(request = null) {
+  const api = window.hub || {}
+  if (typeof api.mcpExportPlan !== 'function') return null
+  const epoch = ++mcpPlanEpoch
+  let plan
+  try { plan = await api.mcpExportPlan(request || undefined) } catch { return null }
+  if (epoch !== mcpPlanEpoch) return null
+  if (!plan || plan.ok !== true) return null
+  mcpApplyConfirmedPlan(plan)
+  return plan
+}
+
+// Сохранение пути/охвата: main подтверждает значения и возвращает план.
+// Старые сборки без канала сохраняют общий конфиг, но состояние меняется
+// только после успеха — оптимистичной записи нет.
+async function mcpCommitExportSettings(patch) {
+  const api = window.hub || {}
+  const next = { ...state.cfg, ...patch }
+  if (typeof api.mcpSaveExportSettings === 'function') {
+    let result
+    try { result = await queueConfigSave(() => api.mcpSaveExportSettings(patch)) }
+    catch (error) {
+      return { ok: false, code: 'EXPORT_SETTINGS_FAILED', message: mcpShortText(error), plan: null }
+    }
+    return result && typeof result === 'object' ? result : { ok: false, code: 'EXPORT_SETTINGS_FAILED' }
+  }
+  await saveConfig(next)
+  // Старый канал не подтверждает план: не подменяем mcpConfirmedPlan локальной
+  // догадкой, чтобы подсказка и доступность оставались прежними.
+  return { ok: true, plan: null }
+}
+
+// Перед стартом спрашиваем у main краткий план. Смена ревизии означает, что
+// подтверждённые параметры изменились: запуск останавливается, план
+// обновляется, пользователь нажимает кнопку ещё раз.
+async function mcpConfirmBeforeRun(exportRequest) {
+  const api = window.hub || {}
+  if (typeof api.mcpExportPlan !== 'function') return { ok: true, request: exportRequest, legacy: true }
+  const scope = exportRequest && exportRequest.mode === 'pins'
+    ? { mode: 'pins', pinIds: exportRequest.pinIds }
+    : (exportRequest && exportRequest.mode === 'one-tg' ? { mode: 'one-tg', pinId: exportRequest.pinId } : {})
+  let plan
+  try { plan = await api.mcpExportPlan(scope) } catch (error) {
+    return { ok: false, code: 'EXPORT_PLAN_FAILED', message: mcpShortText(error) }
+  }
+  if (!plan || plan.ok !== true) {
+    return { ok: false, code: plan && plan.code ? plan.code : 'EXPORT_PLAN_FAILED' }
+  }
+  const previous = mcpConfirmedPlan
+  mcpAcceptConfirmedPlan(plan)
+  if (previous && typeof previous.revision === 'string' && previous.revision && previous.revision !== plan.revision) {
+    return { ok: false, code: 'EXPORT_PLAN_CHANGED', plan }
+  }
+  const request = { ...exportRequest, chatMessageLimit: plan.limit, revision: plan.revision }
+  return { ok: true, plan, request }
+}
+/* P1-02 end */
+
 // Строка настроек выгрузки: подпись, бегунок 10..1000 шагом 10, живое число и
 // короткий безопасный статус. Сохранение оптимистичное: значение применяется к
 // следующей выгрузке сразу, а при ошибке записи бегунок и конфиг возвращаются к
@@ -10482,6 +10641,13 @@ function mcpChatLimitControl(options = {}) {
     status.textContent = ''
   }
   input.onchange = () => {
+    // Подтверждённое значение живёт в state (его обновляет план main), а не
+    // только в локальной переменной контрола: иначе после смены плана слайдер
+    // и конфиг разошлись бы.
+    const confirmed = typeof state !== 'undefined' && state && state.cfg
+      ? normalizeMcpChatMessageLimit(state.cfg.mcpExportChatMessageLimit, committed)
+      : committed
+    committed = confirmed
     const next = normalizeMcpChatMessageLimit(input.value, committed)
     if (next === committed) { show(next); return }
     const previous = committed
@@ -11752,9 +11918,29 @@ function mcpPrepareExportRun(run, request) {
 
 // Единый запуск выгрузки для основной кнопки и для повтора ошибок: состояние,
 // подписка и отрисовка отчёта живут в одном месте. Запрос уже содержит лимит,
-// а для повтора — mode='pins' и pinIds.
+// а для повтора — mode='pins' и pinIds. Перед стартом main подтверждает план;
+// смена ревизии останавливает запуск.
 async function mcpRunExportRequest(exportRequest) {
   if (!exportRequest || mcpExportRun.running === true) return null
+  if (typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving === true) return null
+  // План запрашиваем только когда канал есть: старые сборки и харнессы без
+  // mcpExportPlan сохраняют прежний синхронный старт.
+  const hasPlanApi = !!(window.hub && typeof window.hub.mcpExportPlan === 'function')
+  const confirmed = typeof mcpConfirmBeforeRun === 'function' && hasPlanApi
+    ? await mcpConfirmBeforeRun(exportRequest)
+    : { ok: true, request: exportRequest }
+  if (!confirmed || confirmed.ok !== true) {
+    const reportNode = typeof mcpPanelNode === 'function' ? mcpPanelNode('mcp-report') : null
+    if (confirmed && confirmed.code === 'EXPORT_PLAN_CHANGED') {
+      if (typeof setMcpReport === 'function') setMcpReport(reportNode, ['Параметры выгрузки изменились — план обновлён. Проверьте его и запустите снова.'])
+    } else if (confirmed && confirmed.code) {
+      const message = typeof mcpShortText === 'function' ? mcpShortText(confirmed.message || confirmed.code) : String(confirmed.message || confirmed.code)
+      if (typeof setMcpReport === 'function') setMcpReport(reportNode, ['Выгрузка недоступна: ' + message])
+    }
+    if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
+    return null
+  }
+  exportRequest = confirmed.request || exportRequest
   const prepared = mcpPrepareExportRun(mcpExportRun, exportRequest)
   // Одна подписка на запуск; панель может пересоздаваться сколько угодно.
   mcpExportSubscribe()
@@ -11769,6 +11955,12 @@ async function mcpRunExportRequest(exportRequest) {
   } catch (error) {
     const code = error && typeof error.code === 'string' && error.code ? error.code : 'EXPORT_FAILED'
     report = { ok: false, code, message: mcpShortText(error) }
+  }
+  // Ревизия могла измениться между планом и стартом: main вернул свежий план,
+  // запуск не начат. Показываем это как остановку с обновлением плана.
+  if (report && typeof report === 'object' && report.code === 'EXPORT_PLAN_STALE') {
+    if (report.plan && typeof mcpAcceptConfirmedPlan === 'function') mcpAcceptConfirmedPlan(report.plan)
+    report = { ok: false, code: 'EXPORT_PLAN_STALE', message: 'Параметры выгрузки изменились — план обновлён. Проверьте его и запустите снова.' }
   }
   try {
     if (prepared.retry && prepared.base) {
@@ -11816,20 +12008,30 @@ async function mcpRetryFailedPins(pinIds) {
 }
 
 // Кнопки панели и подсказка всегда отражают текущее состояние запуска.
+// Доступность запуска считается по подтверждённому плану main, а не по
+// локальной копии настроек; до первого плана остаётся прежняя проверка.
 function mcpApplyRunControls(runBtn, cancelBtn, runHint) {
   if (!runBtn) return
   const running = mcpExportRun && mcpExportRun.running === true
-  const reason = mcpExportBlockedReason(state.cfg)
-  runBtn.disabled = running || reason !== ''
+  const saving = typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving === true
+  const plan = typeof mcpConfirmedPlan !== 'undefined' ? mcpConfirmedPlan : null
+  const planReason = typeof mcpPlanBlockedReason === 'function' ? mcpPlanBlockedReason(plan) : ''
+  const reason = plan && plan.ok === true ? planReason : mcpExportBlockedReason(state.cfg)
+  runBtn.disabled = running || saving || reason !== ''
   runBtn.title = running
     ? 'Выгрузка идёт…'
-    : (reason ? 'Выгрузка недоступна: ' + reason : 'Собрать Markdown-файлы по проектам из избранного')
+    : (saving ? 'Сохраняем параметры выгрузки…'
+      : (reason ? 'Выгрузка недоступна: ' + reason : 'Собрать Markdown-файлы по проектам из избранного'))
   // Повтор ошибок доступен только когда в отчёте есть привязанные к чатам ошибки
   // и никакая выгрузка не идёт.
   const retryBtn = mcpPanelNode('mcp-retry-errors')
-  if (retryBtn) retryBtn.disabled = running || retryBtn.dataset.hasPins !== '1'
+  if (retryBtn) retryBtn.disabled = running || saving || retryBtn.dataset.hasPins !== '1'
   // Подсказка обновляется вместе с кнопкой: причина всегда на виду.
-  if (runHint && typeof mcpRunHintText === 'function') runHint.textContent = mcpRunHintText(state.cfg)
+  if (runHint) {
+    if (saving) runHint.textContent = 'Сохраняем параметры выгрузки…'
+    else if (plan && plan.ok === true && typeof mcpPlanHintText === 'function') runHint.textContent = mcpPlanHintText(plan)
+    else if (typeof mcpRunHintText === 'function') runHint.textContent = mcpRunHintText(state.cfg)
+  }
   if (cancelBtn) {
     // «Отменить» активна, как только становится видимой; клик по ней во время
     // запуска не должен снова включать её из updateRun.
@@ -11964,7 +12166,14 @@ function renderMcpSettings(host) {
     title: 'Открыть папку выгрузки в проводнике',
     attrs: { 'aria-label': 'Открыть папку выгрузки в проводнике' }
   })
-  const dirRow = mcpEl('div', { class: 'mcp-row' }, [dirLabel, dirInput, chooseBtn, openBtn])
+  const dirStatus = mcpEl('span', {
+    id: 'mcp-dir-status',
+    class: 'mcp-run-hint',
+    text: '',
+    hidden: true,
+    attrs: { role: 'status', 'aria-live': 'polite' }
+  })
+  const dirRow = mcpEl('div', { class: 'mcp-row' }, [dirLabel, dirInput, chooseBtn, openBtn, dirStatus])
 
   const historyNote = mcpEl('div', { text: 'Цель — вся доступная история до начала запуска. Проектные MD сохраняются частями по чатам с общим номером запуска. Ограничения источников могут сократить выгрузку; проверяйте отчёт.' })
 
@@ -11974,7 +12183,22 @@ function renderMcpSettings(host) {
     el: mcpEl,
     value: state.cfg && state.cfg.mcpExportChatMessageLimit,
     apply: value => { if (state.cfg) state.cfg.mcpExportChatMessageLimit = value },
-    save: () => saveConfig(state.cfg)
+    // Пока лимит подтверждается main, запуск и повтор стоят: значение ещё не
+    // стало частью подтверждённого плана.
+    save: () => {
+      mcpSettingsSaving = true
+      if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
+      let result
+      try { result = saveConfig(state.cfg) } catch (error) {
+        mcpSettingsSaving = false
+        if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
+        throw error
+      }
+      return Promise.resolve(result).finally(() => {
+        mcpSettingsSaving = false
+        if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
+      })
+    }
   })
 
   const cards = mcpEl('div', { class: 'mcp-cards' })
@@ -12009,9 +12233,17 @@ function renderMcpSettings(host) {
     type: 'checkbox',
     attrs: { 'aria-label': 'Выгрузить все чаты из избранного' }
   })
+  const exportAllStatus = mcpEl('span', {
+    id: 'mcp-scope-status',
+    class: 'mcp-run-hint',
+    text: '',
+    hidden: true,
+    attrs: { role: 'status', 'aria-live': 'polite' }
+  })
   const exportAllRow = mcpEl('label', { class: 'mcp-export-all' }, [
     exportAllInput,
-    mcpEl('span', { text: ' Выгрузить все чаты из избранного (без проекта — отдельным файлом)' })
+    mcpEl('span', { text: ' Выгрузить все чаты из избранного (без проекта — отдельным файлом)' }),
+    exportAllStatus
   ])
   const runBtn = mcpEl('button', { id: 'mcp-export-run', class: 'btn primary', type: 'button', text: 'Выгрузить проекты в MD' })
   // Подсказка всегда видна: пользователь понимает, почему кнопка неактивна,
@@ -12021,6 +12253,15 @@ function renderMcpSettings(host) {
     class: 'mcp-run-hint',
     text: typeof mcpRunHintText === 'function' ? mcpRunHintText(state.cfg) : '',
     attrs: { 'aria-live': 'polite' }
+  })
+  // P1-02: строка подтверждённого плана main — каталог, режим, счётчики,
+  // лимит и ревизия. Показывается рядом с кнопкой запуска.
+  const planLine = mcpEl('div', {
+    id: 'mcp-plan',
+    class: 'mcp-run-hint',
+    text: typeof mcpConfirmedPlan !== 'undefined' && mcpConfirmedPlan && typeof mcpPlanSummaryText === 'function'
+      ? mcpPlanSummaryText(mcpConfirmedPlan) : '',
+    attrs: { role: 'status', 'aria-live': 'polite' }
   })
   const cancelBtn = mcpEl('button', { id: 'mcp-cancel', class: 'btn', type: 'button', text: 'Отменить', hidden: true })
   const runRow = mcpEl('div', { class: 'mcp-run' }, [runBtn, runHint, cancelBtn])
@@ -12042,7 +12283,7 @@ function renderMcpSettings(host) {
 
   host.appendChild(mcpEl('fieldset', { class: 'setting-group mcp-settings', dataset: { settingGroup: 'mcp' } }, [
     mcpEl('legend', { text: 'Выгрузка в Markdown' }),
-    dirRow, historyNote, chatLimit.row, cards, exportAllRow, runRow, report, progressBlock
+    dirRow, historyNote, chatLimit.row, cards, exportAllRow, runRow, planLine, report, progressBlock
   ]))
 }
 
@@ -12197,6 +12438,8 @@ function initMcpSettings(sec) {
   const openBtn = root.querySelector('#mcp-open-dir')
   const runBtn = root.querySelector('#mcp-export-run')
   const runHint = root.querySelector('#mcp-run-hint')
+  const dirStatus = root.querySelector('#mcp-dir-status')
+  const scopeStatus = root.querySelector('#mcp-scope-status')
   const cancelBtn = root.querySelector('#mcp-cancel')
   const progress = root.querySelector('#mcp-progress')
   const report = root.querySelector('#mcp-report')
@@ -12217,20 +12460,54 @@ function initMcpSettings(sec) {
   const updateRun = () => {
     mcpApplyRunControls(runBtn, cancelBtn, runHint)
     if (!qaScope) return
-    qaScope.disabled = mcpExportRun.running || state.cfg.mcpExportAll === true
-    qaSelect.disabled = mcpExportRun.running || !qaScope.checked
-    if (exportAllInput) exportAllInput.disabled = mcpExportRun.running || qaScope.checked
-    if (qaScope.checked) runBtn.disabled = mcpExportRun.running || !qaPlanOk || !String(state.cfg.mcpExportDir || '').trim()
+    const saving = typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving === true
+    qaScope.disabled = mcpExportRun.running || saving || state.cfg.mcpExportAll === true
+    qaSelect.disabled = mcpExportRun.running || saving || !qaScope.checked
+    if (exportAllInput) exportAllInput.disabled = mcpExportRun.running || saving || qaScope.checked
+    if (qaScope.checked) runBtn.disabled = mcpExportRun.running || saving || !qaPlanOk || !String(state.cfg.mcpExportDir || '').trim()
   }
   // Режим «все чаты»: хранится в конфиге, влияет на доступность кнопки и на manifest.
   const exportAllInput = root.querySelector('#mcp-export-all')
   if (exportAllInput) {
     exportAllInput.checked = state.cfg.mcpExportAll === true
-    exportAllInput.onchange = () => {
+    exportAllInput.onchange = async () => {
       if (qaScope && qaScope.checked && exportAllInput.checked) { exportAllInput.checked = false; return }
-      state.cfg.mcpExportAll = exportAllInput.checked === true
-      saveConfig(state.cfg).catch(() => {})
+      if (typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving) {
+        // Пока предыдущее сохранение не подтверждено, новое значение не применяем.
+        exportAllInput.checked = state.cfg.mcpExportAll === true
+        return
+      }
+      const previous = state.cfg.mcpExportAll === true
+      const next = exportAllInput.checked === true
+      if (next === previous) { updateRun(); return }
+      mcpSettingsSaving = true
+      mcpSetFieldStatus(scopeStatus, '')
       updateRun()
+      try {
+        const saved = await mcpCommitExportSettings({ mcpExportAll: next })
+        if (!saved || saved.ok !== true) {
+          // main отказал: возвращаем подтверждённый охват и причину рядом с полем.
+          if (saved && saved.plan) mcpAcceptConfirmedPlan(saved.plan)
+          state.cfg.mcpExportAll = saved && saved.plan && typeof saved.plan.exportAll === 'boolean'
+            ? saved.plan.exportAll : previous
+          exportAllInput.checked = state.cfg.mcpExportAll === true
+          mcpSetFieldStatus(scopeStatus, mcpSettingsRefusalText(saved, 'scope'))
+          setMcpReport(report, ['Охват не изменён: ' + mcpSettingsRefusalText(saved, 'scope') + '.'])
+          return
+        }
+        const plan = saved.plan
+        if (plan) mcpAcceptConfirmedPlan(plan)
+        state.cfg.mcpExportAll = plan && typeof plan.exportAll === 'boolean' ? plan.exportAll : next
+        exportAllInput.checked = state.cfg.mcpExportAll === true
+        mcpSetFieldStatus(scopeStatus, '')
+      } catch (error) {
+        state.cfg.mcpExportAll = previous
+        exportAllInput.checked = previous
+        mcpSetFieldStatus(scopeStatus, 'Не удалось сохранить охват: ' + mcpShortText(error))
+      } finally {
+        mcpSettingsSaving = false
+        updateRun()
+      }
     }
   }
 
@@ -12279,21 +12556,50 @@ function initMcpSettings(sec) {
 
   chooseBtn.onclick = async () => {
     if (chooseBtn.disabled) return
+    if (typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving) return
     chooseBtn.disabled = true
+    const previousDir = typeof state.cfg.mcpExportDir === 'string' ? state.cfg.mcpExportDir : ''
     try {
       const result = await window.hub.mcpChooseDir()
       if (result && result.canceled === false && typeof result.path === 'string' && result.path.trim()) {
         const chosen = result.path.trim()
-        state.cfg.mcpExportDir = chosen
+        // Показываем выбор до подтверждения; в состояние он попадёт только
+        // после ответа main — иначе UI обещал бы несохранённый каталог.
         dirInput.value = chosen
-        await saveConfig(state.cfg)
-        syncOpenDir()
+        mcpSetFieldStatus(dirStatus, '')
+        mcpSettingsSaving = true
+        updateRun()
+        let saved
+        try {
+          saved = await mcpCommitExportSettings({ mcpExportDir: chosen })
+        } finally {
+          mcpSettingsSaving = false
+        }
+        if (!saved || saved.ok !== true) {
+          // Отказ main: возвращаем подтверждённый путь и причину рядом с полем.
+          if (saved && saved.plan) mcpAcceptConfirmedPlan(saved.plan)
+          state.cfg.mcpExportDir = saved && saved.plan && typeof saved.plan.dir === 'string'
+            ? saved.plan.dir : previousDir
+          dirInput.value = state.cfg.mcpExportDir
+          mcpSetFieldStatus(dirStatus, mcpSettingsRefusalText(saved, 'dir'))
+          setMcpReport(report, ['Папка не сохранена: ' + mcpSettingsRefusalText(saved, 'dir') + '.'])
+          return
+        }
+        const plan = saved.plan
+        if (plan) mcpAcceptConfirmedPlan(plan)
+        state.cfg.mcpExportDir = plan && typeof plan.dir === 'string' ? plan.dir : chosen
+        dirInput.value = state.cfg.mcpExportDir
+        mcpSetFieldStatus(dirStatus, '')
         setMcpReport(report, ['Папка выгрузки сохранена.'])
       }
     } catch (error) {
+      state.cfg.mcpExportDir = previousDir
+      dirInput.value = previousDir
+      mcpSetFieldStatus(dirStatus, 'Не удалось сохранить папку: ' + mcpShortText(error))
       setMcpReport(report, ['Не удалось выбрать папку: ' + mcpShortText(error)])
     } finally {
       chooseBtn.disabled = false
+      syncOpenDir()
       updateRun()
     }
   }
@@ -12318,9 +12624,13 @@ function initMcpSettings(sec) {
 
   runBtn.onclick = async () => {
     if (runBtn.disabled) return
+    if (typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving) return
     const qaEnabled = !!qaScope && qaScope.checked === true
     if (qaEnabled && (!qaPlanOk || state.cfg.mcpExportAll !== false || !qaSelect.value)) return
-    const reason = qaEnabled ? (String(state.cfg.mcpExportDir || '').trim() ? '' : 'Не выбран каталог') : mcpExportBlockedReason(state.cfg)
+    const plan = typeof mcpConfirmedPlan !== 'undefined' ? mcpConfirmedPlan : null
+    const reason = qaEnabled
+      ? (String(state.cfg.mcpExportDir || '').trim() ? '' : 'Не выбран каталог')
+      : (plan && plan.ok === true ? mcpPlanBlockedReason(plan) : mcpExportBlockedReason(state.cfg))
     if (reason) {
       setMcpReport(report, ['Выгрузка недоступна: ' + reason + '.'])
       updateRun()
@@ -12329,8 +12639,12 @@ function initMcpSettings(sec) {
     // Ни путей, ни списка чатов: manifest собирает main из своего конфига.
     // Лимит сообщений на чат — часть контракта запуска: renderer передаёт
     // chatMessageLimit, хост превращает его в messageLimit для TG-wire.
+    // Перед стартом mcpRunExportRequest сверит ревизию плана с main.
+    runBtn.disabled = true
     const exportRequest = mcpChatExportRequest(state.cfg, qaEnabled ? { mode: 'one-tg', pinId: qaSelect.value } : null)
     await mcpRunExportRequest(exportRequest)
+    // План мог измениться и остановить запуск — возвращаем живую доступность.
+    if (!mcpExportRun.running) updateRun()
   }
 
   if (cancelBtn) {
@@ -12392,6 +12706,11 @@ function initMcpSettings(sec) {
   }
 
   updateRun()
+  // P1-02: при открытии вкладки сверяем поля и доступность запуска с
+  // подтверждённым планом main, а не только с локальной копией state.cfg.
+  if (typeof mcpRefreshPlan === 'function' && typeof api.mcpExportPlan === 'function') {
+    Promise.resolve(mcpRefreshPlan()).catch(() => {})
+  }
   refreshMcpConnectorStatuses(root)
   // Повторная проверка при каждом открытии вкладки: коннектор могли поставить
   // уже после построения настроек.

@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld('hub', {
   mcpConnectorConnect: (service) => ipcRenderer.invoke('mcp:connector-connect', service),
   mcpProbe: (service) => ipcRenderer.invoke('mcp:probe', service),
   mcpExport: (scope) => scope === undefined ? ipcRenderer.invoke('mcp:export') : ipcRenderer.invoke('mcp:export', scope),
+  // P1-02: краткий план и подтверждение пути/охвата живут в main; renderer
+  // получает готовые значения и возвращает только ревизию.
+  mcpExportPlan: (scope) => scope === undefined ? ipcRenderer.invoke('mcp:export-plan') : ipcRenderer.invoke('mcp:export-plan', scope),
+  mcpSaveExportSettings: (patch) => ipcRenderer.invoke('mcp:export-settings', patch),
   mcpQaTgPlan: (scope) => ipcRenderer.invoke('mcp:qa-tg-plan', scope),
   mcpCancel: (runId) => runId === undefined ? ipcRenderer.invoke('mcp:cancel') : ipcRenderer.invoke('mcp:cancel', runId),
   // Встроенный TG/MAX-префетч сообщает только служебные счётчики; main
