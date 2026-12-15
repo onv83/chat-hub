@@ -308,10 +308,18 @@ body.hide-chat-preview.fav-avatar-small .chat-row { padding-top: 4px; padding-bo
    состояние видно по «!» на вкладке и в КАЖДОЙ строке сервиса в «Избранном». */
 .tab .badge.auth-required { background: #da373c; font-weight: 800; }
 body.hide-badges #tabbar .tab[data-tab="svc:max"] .badge.auth-required,
-body.hide-badges #tabbar .tab[data-tab="svc:tg"] .badge.auth-required { display: inline-block !important; }
+body.hide-badges #tabbar .tab[data-tab="svc:tg"] .badge.auth-required,
+body.hide-badges #tabbar .tab[data-tab="svc:mm"] .badge.auth-required,
+body.hide-badges #tabbar .tab[data-tab="svc:ydx"] .badge.auth-required { display: inline-block !important; }
 .chat-row .row-stale {
   flex: 0 0 auto; color: #e0a03a; font-size: 12px; font-weight: 800;
   padding: 0 3px; border-radius: 4px; background: rgba(224, 160, 58, .18);
+}
+/* Возраст замороженных значений при auth/stale: «5 мин назад» рядом со
+   временем. Это не число непрочитанных и не подменяет его. */
+.chat-row .row-age {
+  flex: 0 0 auto; color: var(--muted); font-size: 11px; line-height: 1;
+  padding: 0 3px; white-space: nowrap;
 }
 .chat-row.stale .row-time { opacity: .55; }
 

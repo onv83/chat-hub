@@ -642,9 +642,10 @@ test('(e1) MAX и TG сохраняют свои детекторы: mm/ydx-ве
   // у MAX/TG — их собственными apply*-детекторами (проверяются наборами
   // tg-session-auth и unit.mjs). Общая ветка не должна их касаться.
   const branch = source.slice(source.indexOf('if (svc.id !== \'max\' && svc.id !== \'tg\' && typeof noteServiceSession'),
-    source.indexOf('if (svc.id !== \'max\' && svc.id !== \'tg\' && typeof noteServiceSession') + 400)
-  assert.match(branch, /svcSessionObs \|\| sessionObservation\(res\)/, 'ветка пишет наблюдение экстрактора')
-  assert.equal(/state: 'unknown'/.test(branch), false, 'безусловного unknown больше нет')
+    source.indexOf('if (svc.id !== \'max\' && svc.id !== \'tg\' && typeof noteServiceSession') + 700)
+  assert.match(branch, /svcSessionObs \|\| 'unknown'/, 'ветка пишет наблюдение сервисной вкладки')
+  assert.equal(/sessionObservation\(res\)/.test(branch), false,
+    'ответ пин-вьюхи не подтверждает состояние сессии')
   assert.match(extractFunction('__chatHubTgUnread'), /__chatHubTgAuthScreen/, 'TG-детектор на месте')
 })
 

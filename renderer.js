@@ -1357,20 +1357,36 @@ function tabBadgeTotal(res) {
   }
   return null
 }
-function updateBadge2(svcId, total, mentions, partial = false) {
+function updateBadge2(svcId, total, mentions, partial = false, meta) {
   const b = document.querySelector(svcId === 'combined' ? '.tab[data-tab="combined"] .badge' : '.tab[data-tab="svc:' + svcId + '"] .badge')
   const m = b && b.parentElement && b.parentElement.querySelector('.badge.badge-m')
   if (!b || !m) return
   const count = Math.max(0, Math.floor(Number(total) || 0))
   const mentionCount = Math.max(0, Math.floor(Number(mentions) || 0))
-  b.textContent = count > 0 ? String(count) + (partial ? '+' : '') : ''
-  b.title = partial && count > 0 ? 'Не менее ' + count + ' непрочитанных' : ''
-  b.classList.toggle('on', count > 0)
+  // meta.unknown — данных нет вовсе (не ноль): «?» честнее пустого места,
+  // которое читается как «ничего не происходит».
+  const unknown = !!(meta && meta.unknown === true)
+  b.textContent = count > 0 ? String(count) + (partial ? '+' : '') : (unknown ? '?' : '')
+  b.title = meta && meta.note
+    ? meta.note
+    : (partial && count > 0 ? 'Не менее ' + count + ' непрочитанных' : '')
+  b.classList.toggle('on', count > 0 || unknown)
   b.classList.remove('mention')
   m.textContent = mentionCount > 0 ? '@' + mentionCount + (partial ? '+' : '') : ''
   m.title = partial && mentionCount > 0 ? 'Не менее ' + mentionCount + ' упоминаний' : ''
   m.classList.toggle('on', mentionCount > 0)
   m.classList.add('mention')
+  // Общая метка «★ Сборная»: доступное описание ОБОИХ чисел и неполноты.
+  // Обычные бейджи сервисов остаются однозначными числами без лишней подписи.
+  if (svcId === 'combined') {
+    const desc = ['Непрочитанных: ' + count, 'упоминаний: ' + mentionCount]
+    if (partial) desc.push(unknown && count === 0 ? 'данные не подтверждены' : 'данные неполные, показан минимум')
+    if (meta && meta.details) desc.push(meta.details)
+    if (typeof b.setAttribute === 'function') b.setAttribute('aria-label', desc.join('; '))
+    if (mentionCount > 0 && typeof m.setAttribute === 'function') {
+      m.setAttribute('aria-label', 'Упоминаний: ' + mentionCount + (partial ? ', не менее' : ''))
+    }
+  }
 }
 
 /* ---------- журнал сеансов (общий для всех мессенджеров) ----------
@@ -1384,7 +1400,9 @@ const SERVICE_SESSION_IDS = ['mm', 'max', 'tg', 'ydx']
 const SERVICE_SESSION_LOG_LIMIT = 20
 const SERVICE_TIME_FALLBACK_LIMIT = 50
 const SERVICE_SESSION_LABELS = { mm: 'Mattermost', max: 'MAX', tg: 'Telegram', ydx: 'Телемост' }
-const SERVICE_SESSION_STATE_LABELS = { ok: 'есть', auth: 'завершён', unknown: 'неизвестно' }
+const SERVICE_SESSION_STATE_LABELS = {
+  loading: 'загружается', ok: 'есть', auth: 'завершён', unknown: 'неизвестно', stale: 'устарело'
+}
 
 function serviceSessionLogStore() {
   if (!state.serviceSessionLog || typeof state.serviceSessionLog !== 'object') {
@@ -1490,6 +1508,10 @@ function normalizeServiceSessionEntry(raw) {
   const entry = { at, state: raw.state === 'ok' || raw.state === 'auth' ? raw.state : 'unknown' }
   const lastOkAt = Number(raw.lastOkAt)
   if (Number.isFinite(lastOkAt) && lastOkAt > 0) entry.lastOkAt = lastOkAt
+  // Время последней живой проверки: без него после перезапуска свежесть
+  // считалась бы по времени СМЕНЫ состояния и здоровый сервис «устаревал».
+  const checkedAt = Number(raw.checkedAt)
+  if (Number.isFinite(checkedAt) && checkedAt > 0) entry.checkedAt = checkedAt
   return entry
 }
 
@@ -1530,6 +1552,267 @@ function restoreServiceTimeFallbackLog(raw) {
   return list.map(normalizeServiceTimeFallbackEntry).filter(Boolean).slice(-SERVICE_TIME_FALLBACK_LIMIT)
 }
 
+/* SERVICE_STATE_MODEL_BEGIN */
+/* ---------- единая модель состояния сервиса (P2-11) ----------
+   Один набор состояний для всех мессенджеров:
+     loading — наблюдений ещё не было (вкладка/документ не готовы);
+     ok      — живой сервисный документ подтверждён недавно;
+     auth    — сервис показал экран входа: последние значения замораживаются;
+     stale   — подтверждение старше порога: значения устарели;
+     unknown — достоверного наблюдения нет; это НЕ ноль.
+
+   Журнал сеансов хранит только переходы, поэтому свежесть нельзя считать по
+   времени последней записи: успешные опросы не пишут новую запись. Возраст
+   берётся от последнего ДОСТОВЕРНОГО ответа (unreadCounterTrustedAt), отметки
+   ручной пробы (checkedAt) или времени последней записи — что новее. Для auth
+   и stale возраст — от последнего успешного входа (lastOkAt): именно эти
+   значения заморожены и показываются пользователю. */
+// Порог «устарело»: три пропущенных 30-секундных страховочных опроса. Меньше
+// нельзя — MM живёт на 30-секундном API-лимите, и один пропуск не означает,
+// что данные перестали обновляться.
+const SERVICE_STATE_STALE_AFTER_MS = 90000
+
+function serviceStateFreshAt(serviceId) {
+  const entries = serviceSessionEntries(serviceId)
+  const last = entries.length ? entries[entries.length - 1] : null
+  const checked = last && Number.isFinite(Number(last.checkedAt)) ? Number(last.checkedAt) : 0
+  const trusted = typeof unreadCounterTrustedAt === 'function' ? unreadCounterTrustedAt(serviceId) : 0
+  const recorded = last && Number.isFinite(Number(last.at)) ? Number(last.at) : 0
+  return Math.max(checked, trusted, recorded)
+}
+
+// Снимок состояния сервиса на момент now. Не мутирует журнал и не выдумывает
+// ноль: unknown/loading возвращаются как есть, а ageMs === null означает, что
+// достоверного значения ещё не было.
+function serviceStateSnapshot(serviceId, now) {
+  const id = String(serviceId || '')
+  const stamp = Number.isFinite(now) ? now : Date.now()
+  const entries = serviceSessionEntries(id)
+  const last = entries.length ? entries[entries.length - 1] : null
+  const observedLastOkAt = last && Number(last.lastOkAt)
+  const lastOkAt = serviceSessionLastOkAt(id) ||
+    (Number.isFinite(observedLastOkAt) && observedLastOkAt > 0 ? observedLastOkAt : 0)
+  const trustedAt = typeof unreadCounterTrustedAt === 'function' ? unreadCounterTrustedAt(id) : 0
+  let stateValue = last ? last.state : 'loading'
+  let ageMs = null
+  if (stateValue === 'ok') {
+    const freshAt = serviceStateFreshAt(id)
+    ageMs = freshAt > 0 ? Math.max(0, stamp - freshAt) : null
+    if (ageMs !== null && ageMs >= SERVICE_STATE_STALE_AFTER_MS) stateValue = 'stale'
+  } else if (lastOkAt > 0 || trustedAt > 0) {
+    // auth/unknown: возраст последних замороженных значений. Для MM/YDX
+    // время записи «ok» — это момент СМЕНЫ состояния, поэтому берём более
+    // свежее из него и последнего достоверного ответа API/опроса.
+    const dataAt = Math.max(lastOkAt, trustedAt)
+    ageMs = Math.max(0, stamp - dataAt)
+  }
+  return { state: stateValue, at: last ? Number(last.at) || 0 : 0, lastOkAt, ageMs }
+}
+
+// Возраст данных для подписи: короткий детерминированный текст.
+function formatServiceAge(ageMs) {
+  const ms = Number(ageMs)
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  const seconds = Math.floor(ms / 1000)
+  if (seconds < 45) return 'только что'
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return minutes + ' мин назад'
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return hours + ' ч назад'
+  return Math.floor(hours / 24) + ' дн назад'
+}
+
+function serviceStateAgeText(serviceId, now) {
+  const model = serviceStateSnapshot(serviceId, now)
+  return model.ageMs === null ? '' : formatServiceAge(model.ageMs)
+}
+
+// Достоверное наблюдение сервиса уже было: только тогда отсутствие строки
+// избранного — «неизвестно», а не тихий ноль. Неизвестный пином сервис без
+// единого опроса неизвестностью не считается (иначе старт вечно «неполный»).
+function serviceHasTrustedObservation(serviceId) {
+  const configured = ((state.cfg && state.cfg.services) || []).some(svc => svc && svc.id === serviceId)
+  if (!configured) return false
+  return typeof unreadCounterTrustedAt === 'function' && unreadCounterTrustedAt(serviceId) > 0
+}
+
+function serviceChatsWord(count) {
+  const n = Math.abs(Math.floor(Number(count) || 0)) % 100
+  const tail = n % 10
+  if (n > 10 && n < 20) return 'чатов'
+  if (tail === 1) return 'чат'
+  if (tail >= 2 && tail <= 4) return 'чата'
+  return 'чатов'
+}
+
+// Сводка «★ Сборная»: сумма только по ИЗБРАННОМУ (как раньше), но с учётом
+// достоверности. Замороженные (auth/stale) значения входят в сумму как нижняя
+// граница и несут возраст; чат без подтверждения не прибавляет ноль, а
+// увеличивает unknownChats — счётчик неполноты.
+function combinedUnreadSummary(now) {
+  const stamp = Number.isFinite(now) ? now : Date.now()
+  const pins = (state.cfg && Array.isArray(state.cfg.pinned)) ? state.cfg.pinned : []
+  let total = 0, mentions = 0, dots = 0, unknownChats = 0, staleChats = 0, ageMs = null
+  const authServices = []
+  const noteAge = value => {
+    if (!Number.isFinite(value) || value < 0) return
+    ageMs = ageMs === null ? value : Math.max(ageMs, value)
+  }
+  for (const pin of pins) {
+    if (!pin || !pin.id) continue
+    const cached = (state.unreadTotals || {})[pin.id]
+    const model = typeof serviceStateSnapshot === 'function'
+      ? serviceStateSnapshot(pin.serviceId, stamp)
+      : { state: 'unknown', ageMs: null }
+    const frozen = model.state === 'auth' || model.state === 'stale'
+    if (cached) {
+      total += Math.max(0, Math.floor(Number(cached.c) || 0))
+      mentions += Math.max(0, Math.floor(Number(cached.m) || 0))
+      if (frozen) {
+        staleChats += 1
+        noteAge(model.ageMs)
+      } else if (model.state === 'unknown' || model.state === 'loading') {
+        // Сохранённые значения есть, но сервис их больше не подтверждает:
+        // показываем как нижнюю границу, а не как точный текущий счётчик.
+        unknownChats += 1
+        noteAge(model.ageMs)
+      }
+    } else if (frozen) {
+      // Значения уже заморожены, но для этого чата их никогда не было —
+      // это неполнота, а не ноль.
+      staleChats += 1
+      noteAge(model.ageMs)
+    } else if (typeof serviceHasTrustedObservation === 'function' && serviceHasTrustedObservation(pin.serviceId)) {
+      unknownChats += 1
+    }
+    if ((state.unreadDots || {})[pin.id]) {
+      total += 1
+      dots += 1
+    }
+    if (model.state === 'auth' && authServices.indexOf(pin.serviceId) < 0) authServices.push(pin.serviceId)
+  }
+  const partial = unknownChats > 0 || staleChats > 0 || authServices.length > 0
+  return { t: total, m: mentions, dots, unknownChats, staleChats, authServices, ageMs, partial }
+}
+
+// Видимый возраст замороженных значений в строке избранного: маленькая
+// подпись рядом со временем. Создаётся при первом разлогине/устаревании и
+// прячется после возврата связи; чужую строку не трогаем.
+function applyServiceRowAge(row, visible, serviceId, root) {
+  const doc = root && typeof root.createElement === 'function' ? root
+    : (typeof document !== 'undefined' ? document : null)
+  if (!row || !doc || typeof row.querySelector !== 'function' || typeof doc.createElement !== 'function') return null
+  let age = row.querySelector('.row-age')
+  if (!age && !visible) return null
+  if (!age) {
+    age = doc.createElement('span')
+    age.className = 'row-age hidden'
+    const time = row.querySelector('.row-time')
+    const parent = time ? (time.parentNode || time.parent) : null
+    if (time && parent && typeof parent.insertBefore === 'function') parent.insertBefore(age, null)
+    else if (typeof row.appendChild === 'function') row.appendChild(age)
+  }
+  const text = visible && typeof serviceStateAgeText === 'function' ? serviceStateAgeText(serviceId) : ''
+  age.textContent = text
+  if (age.classList) age.classList.toggle('hidden', !text)
+  age.title = text ? 'Возраст последних подтверждённых данных: ' + text : ''
+  return age
+}
+
+// Строки MM/YDX при auth/stale: «!» или «?» и возраст вместо молчаливого нуля.
+// TG/MAX рисуют свои маркеры теми же правилами (их тексты сохранены).
+function applyServiceStateRows(serviceId, root) {
+  const doc = root && typeof root.querySelectorAll === 'function' ? root
+    : (typeof document !== 'undefined' ? document : null)
+  if (!doc || typeof doc.querySelectorAll !== 'function') return
+  const model = typeof serviceStateSnapshot === 'function'
+    ? serviceStateSnapshot(serviceId)
+    : { state: 'unknown', ageMs: null }
+  const auth = model.state === 'auth'
+  const stale = model.state === 'stale'
+  const pins = (state.cfg && Array.isArray(state.cfg.pinned)) ? state.cfg.pinned : []
+  for (const row of doc.querySelectorAll('.chat-row')) {
+    const pinId = row.dataset ? row.dataset.pin : ''
+    const pin = pins.find(item => item && item.id === pinId)
+    if (!pin || pin.serviceId !== serviceId) continue
+    let marker = typeof row.querySelector === 'function' ? row.querySelector('.row-stale') : null
+    if (!marker && (auth || stale) && typeof doc.createElement === 'function') {
+      marker = doc.createElement('span')
+      marker.className = 'row-stale hidden'
+      marker.textContent = '?'
+      const time = typeof row.querySelector === 'function' ? row.querySelector('.row-time') : null
+      const parent = time ? (time.parentNode || time.parent) : null
+      if (time && parent && typeof parent.insertBefore === 'function') parent.insertBefore(marker, time)
+      else if (typeof row.appendChild === 'function') row.appendChild(marker)
+    }
+    if (marker) {
+      const age = typeof serviceStateAgeText === 'function' ? serviceStateAgeText(serviceId) : ''
+      marker.textContent = auth ? '!' : '?'
+      marker.title = auth
+        ? 'сеанс завершён — требуется вход; откройте вкладку и войдите' + (age ? '; последние данные: ' + age : '')
+        : (stale ? 'данные не обновлялись' + (age ? ' (' + age + ')' : '') : 'данные с последнего успешного опроса')
+      if (marker.classList) marker.classList.toggle('hidden', !(auth || stale))
+      if (typeof marker.setAttribute === 'function') marker.setAttribute('aria-label', marker.title)
+    }
+    if (row.classList) row.classList.toggle('stale', auth || stale)
+    if (typeof applyServiceRowAge === 'function') applyServiceRowAge(row, auth || stale, serviceId, doc)
+  }
+}
+
+// Вкладка MM/YDX: auth — «!» (как у TG/MAX), stale — последняя нижняя граница
+// с возрастом. Вход подтверждается только сервисным документом, поэтому
+// возврат сюда возможен лишь после ok в журнале.
+function applyServiceStateUi(serviceId, root) {
+  const id = String(serviceId || '')
+  if (id !== 'mm' && id !== 'ydx') return false
+  const doc = root && typeof root.querySelector === 'function' ? root
+    : (typeof document !== 'undefined' ? document : null)
+  if (!doc || typeof doc.querySelector !== 'function') return false
+  const model = typeof serviceStateSnapshot === 'function'
+    ? serviceStateSnapshot(id)
+    : { state: 'unknown', ageMs: null }
+  const label = SERVICE_SESSION_LABELS[id] || id
+  const age = model.ageMs !== null && typeof formatServiceAge === 'function' ? formatServiceAge(model.ageMs) : ''
+  const tab = doc.querySelector('.tab[data-tab="svc:' + id + '"]')
+  const badge = tab && typeof tab.querySelector === 'function' ? tab.querySelector('.badge') : null
+  if (badge) {
+    if (model.state === 'auth') {
+      badge.textContent = '!'
+      badge.title = label + ': сеанс завершён — требуется вход. Откройте вкладку «' + label + '», чтобы войти.'
+      badge.classList.add('on')
+      badge.classList.add('auth-required')
+      badge.classList.remove('mention')
+      if (typeof tab.setAttribute === 'function') {
+        tab.setAttribute('aria-label', badge.title + (age ? ' Последние данные: ' + age + '.' : ''))
+      }
+      const mention = typeof tab.querySelector === 'function' ? tab.querySelector('.badge.badge-m') : null
+      if (mention) { mention.textContent = ''; mention.classList.remove('on') }
+    } else if (badge.classList.contains('auth-required')) {
+      badge.classList.remove('auth-required')
+      badge.title = ''
+      if (typeof tab.removeAttribute === 'function') tab.removeAttribute('aria-label')
+      const cached = (state.svcTabTotals || {})[id]
+      if (typeof updateBadge2 === 'function' && cached) updateBadge2(id, cached.t || 0, cached.m || 0, cached.partial === true)
+      else { badge.textContent = ''; badge.classList.remove('on') }
+    } else if (model.state === 'stale' && typeof updateBadge2 === 'function') {
+      const cached = (state.svcTabTotals || {})[id]
+      if (cached) {
+        updateBadge2(id, cached.t || 0, cached.m || 0, true, {
+          note: label + ': данные не обновлялись' + (age ? ' — ' + age : '') + '. Показан минимум.'
+        })
+      }
+    }
+    if (badge.dataset) {
+      badge.dataset.state = model.state
+      badge.dataset.ageMs = model.ageMs === null ? '' : String(model.ageMs)
+    }
+  }
+  if (typeof applyServiceStateRows === 'function') applyServiceStateRows(id, doc)
+  if (typeof renderServiceSessionDiagnostics === 'function') renderServiceSessionDiagnostics(doc)
+  return true
+}
+/* SERVICE_STATE_MODEL_END */
+
 // Локальное время записи журнала: детерминированный формат (без toLocaleString,
 // чтобы «Диагностика» одинаково читалась в тестах и на машине пользователя).
 function formatSessionLogTime(at) {
@@ -1558,7 +1841,25 @@ function renderServiceSessionDiagnostics(root) {
     return row
   }
   for (const id of SERVICE_SESSION_IDS) {
-    add('session-state-row', (SERVICE_SESSION_LABELS[id] || id) + ' — ' + serviceSessionStateLabel(serviceSessionState(id)))
+    const rawState = serviceSessionState(id)
+    const model = typeof serviceStateSnapshot === 'function'
+      ? serviceStateSnapshot(id)
+      : { state: rawState, ageMs: null }
+    // loading не подменяет прежний текст «неизвестно» (пустой журнал ещё не
+    // означает, что сервис не наблюдается); stale — видимое «устарело».
+    const shownState = model.state === 'loading' ? rawState : model.state
+    const row = add('session-state-row', (SERVICE_SESSION_LABELS[id] || id) + ' — ' + serviceSessionStateLabel(shownState))
+    // Возраст замороженных значений и подсказка о входе — в title/aria, чтобы
+    // не менять текстовый формат строки (его проверяют существующие тесты).
+    if (row && (model.state === 'auth' || model.state === 'stale')) {
+      const label = SERVICE_SESSION_LABELS[id] || id
+      const age = model.ageMs !== null && typeof formatServiceAge === 'function' ? formatServiceAge(model.ageMs) : ''
+      const hint = model.state === 'auth'
+        ? label + ': требуется вход — откройте вкладку «' + label + '» и войдите снова'
+        : label + ': данные не обновлялись' + (age ? ' (' + age + ')' : '')
+      row.title = hint + (age ? '; последние данные: ' + age : '')
+      if (typeof row.setAttribute === 'function') row.setAttribute('aria-label', row.title)
+    }
     const entries = serviceSessionEntries(id).slice(-3)
     if (!entries.length) add('session-state-entry', '· записей нет')
     for (const entry of entries) {
@@ -1610,17 +1911,28 @@ async function probeServiceSessionStates() {
   for (const id of ['mm', 'max', 'tg', 'ydx']) {
     const svc = state.cfg.services.find(s => s.id === id)
     const wv = state.svcViews[id]
-    let observation = { state: 'unknown' }
-    if (svc && wv && typeof wv.executeJavaScript === 'function' && probes[id]) {
+    // Документ решает, что вообще можно утверждать: «ok» подтверждает только
+    // сервисный документ. Страница входа может дать лишь «auth», пустой/
+    // чужой документ — «loading»/«unknown». Иначе оставшийся в DOM сайдбар
+    // после перехода на вход выдавал бы живую сессию.
+    const documentKind = wv && typeof guestDocumentKind === 'function'
+      ? guestDocumentKind(wv, id)
+      : 'service'
+    let observation = { state: documentKind === 'blank' ? 'loading' : 'unknown' }
+    if (svc && wv && typeof wv.executeJavaScript === 'function' && probes[id] &&
+        documentKind !== 'foreign' && documentKind !== 'blank') {
       try {
         const result = await withTimeout(wv.executeJavaScript('(' + probes[id].toString() + ')()'), 4000)
-        if (result && result.ok === true) observation.state = 'ok'
+        if (documentKind === 'service' && result && result.ok === true) observation.state = 'ok'
         else if (result && result.auth === true) observation.state = 'auth'
-      } catch (e) { observation.state = 'unknown' }
+      } catch (e) { observation.state = documentKind === 'blank' ? 'loading' : 'unknown' }
     }
     const before = serviceSessionState(id)
     const known = observation.state === 'ok' || observation.state === 'auth'
-    if (known || !serviceSessionEntries(id).length) noteServiceSession(id, observation)
+    // «loading» — не смена сессии: журнал не трогаем, пока документ не готов.
+    if (known || (observation.state === 'unknown' && !serviceSessionEntries(id).length)) {
+      noteServiceSession(id, observation)
+    }
     if (before === observation.state) {
       // Состояние не изменилось, но проверка была только что — фиксируем её время.
       const entries = serviceSessionEntries(id)
@@ -1730,6 +2042,9 @@ function applyMaxStaleRows(root) {
       if (marker.classList) marker.classList.toggle('hidden', !stale)
     }
     if (row.classList) row.classList.toggle('stale', stale)
+    // Возраст замороженных значений — отдельной подписью; title маркера
+    // остаётся прежним (его проверяют тесты MAX/TG).
+    if (typeof applyServiceRowAge === 'function') applyServiceRowAge(row, stale, 'max', doc)
   }
 }
 
@@ -1908,6 +2223,7 @@ function applyTgStaleRows(root) {
       if (marker.classList) marker.classList.toggle('hidden', !stale)
     }
     if (row.classList) row.classList.toggle('stale', stale)
+    if (typeof applyServiceRowAge === 'function') applyServiceRowAge(row, stale, 'tg', doc)
   }
 }
 
@@ -5820,14 +6136,25 @@ async function pollUnreadService(svc, job, optionalIds, options) {
       else if (svc.id === 'tg') tgSessionObs = { state: loginSessionObs }
       else svcSessionObs = loginSessionObs
     }
-    // mm/ydx: в общий журнал пишем состояние, которое вернул экстрактор, —
-    // экран входа «auth», живой список «ok», нет разобранного ответа
-    // «unknown». Раньше здесь безусловно писалось «неизвестно» на КАЖДОМ
-    // опросе, и «Диагностика» мигала ok/unknown (ручная проба — ok, опрос —
-    // unknown). Повторы журнал не раздувают: noteServiceSession пишет только
+    // mm/ydx: в общий журнал пишем состояние, которое вернул экстрактор
+    // СЕРВИСНОЙ вкладки, — экран входа «auth», живой список «ok», нет
+    // разобранного ответа «unknown». Ответ пин-вьюхи (res запасной вьюхи)
+    // состоянием сессии не считается: вход подтверждает только сервисный
+    // документ. Повторы журнал не раздувают: noteServiceSession пишет только
     // смену состояния. TG/MAX свои детекторы имеют (ниже) и пишут сами.
     if (svc.id !== 'max' && svc.id !== 'tg' && typeof noteServiceSession === 'function') {
-      noteServiceSession(svc.id, { state: svcSessionObs || sessionObservation(res) })
+      const observed = svcSessionObs || 'unknown'
+      // Подтверждённый разлогин не снимается пропавшим наблюдением: снять
+      // «!» может только сервисный документ (ok). Иначе один недоступный
+      // гость выглядел бы как «вход восстановлен».
+      const keepAuth = observed === 'unknown' && serviceSessionState(svc.id) === 'auth'
+      if (!keepAuth) noteServiceSession(svc.id, { state: observed })
+    }
+    // MM/YDX: та же индикация, что у TG/MAX, — «!» на вкладке, маркер в
+    // строках и возраст замороженных значений. Обновляется на каждом опросе,
+    // чтобы возврат связи снимал маркеры.
+    if (svc.id !== 'max' && svc.id !== 'tg' && typeof applyServiceStateUi === 'function') {
+      applyServiceStateUi(svc.id)
     }
     // MAX: состояние сессии проверяем ДО слияния строк. При разлогине список
     // пуст — это не «нет сообщений»: не трогаем счётчики, время и превью,
@@ -5846,6 +6173,10 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     // Страница входа — не источник даже времени/превью: активную пин-вьюху
     // не досматриваем, пока сервис не вернётся на свой документ.
     if (loginSessionObs) return
+    // MM/YDX: подтверждённый экран входа — не источник строк и счётчиков.
+    // Последние значения уже заморожены (state.unreadTotals не трогаем), а
+    // вкладка/строки помечены «!» с возрастом данных.
+    if (svc.id !== 'max' && svc.id !== 'tg' && svcSessionObs === 'auth') return
     // Активный пин: после наблюдения сервисной вкладки досматриваем его
     // открытую пин-вьюху — она может показать более свежее время/превью.
     // Событийный проход этого не делает: он обязан остаться одним вызовом
@@ -6077,11 +6408,21 @@ async function pollUnreadService(svc, job, optionalIds, options) {
         updateBadge2(svc.id, tabTotal.t, tabTotal.m, tabTotal.partial)
       }
     } else if (res.coverage && res.coverage.complete === false) {
-      // Нулевой частичный снимок не доказывает ноль по всему сервису, но
-      // предыдущую нижнюю границу тоже нельзя оставлять как актуальную.
-      if (state.svcTabTotals?.[svc.id]?.partial === true) {
-        delete state.svcTabTotals[svc.id]
-        updateBadge2(svc.id, 0, 0)
+      // Нулевой частичный снимок не доказывает ноль по всему сервису.
+      // Неизвестность не показываем как 0: сохраняем последнюю нижнюю
+      // границу «N+» и помечаем её как неподтверждённую; без сохранённого
+      // значения честнее «?», чем выдуманный ноль.
+      const cached = state.svcTabTotals?.[svc.id]
+      if (cached && typeof updateBadge2 === 'function') {
+        updateBadge2(svc.id, cached.t || 0, cached.m || 0, true, {
+          unknown: !(cached.t > 0 || cached.m > 0),
+          note: 'Данные не подтверждены последним опросом: показан минимум.'
+        })
+      } else if (typeof updateBadge2 === 'function') {
+        updateBadge2(svc.id, 0, 0, true, {
+          unknown: true,
+          note: 'Данные сервиса не подтверждены: значение неизвестно.'
+        })
       }
     } else if (mentions > 0) updateBadge(svc.id, '@' + mentions, true)
     else if (countSum > 0) updateBadge(svc.id, String(countSum), false)
@@ -6105,15 +6446,48 @@ function refreshUnreadPresentation() {
     ? (id => index.rows.get(id) || null)
     : (id => document.querySelector('.chat-row[data-pin="' + id + '"]'))
   let favSumT = 0, favSumM = 0
-  for (const p of state.cfg.pinned) {
-    const total = (state.unreadTotals || {})[p.id]
-    if (total) { favSumT += total.c || 0; favSumM += total.m || 0 }
-    if ((state.unreadDots || {})[p.id]) favSumT++
+  // Сводка с достоверностью доступна в приложении; в узких тестовых срезах
+  // (только refreshUnreadPresentation) остаётся прежний прямой подсчёт.
+  const summary = typeof combinedUnreadSummary === 'function' ? combinedUnreadSummary() : null
+  if (summary) {
+    favSumT = summary.t
+    favSumM = summary.m
+  } else {
+    for (const p of state.cfg.pinned) {
+      const total = (state.unreadTotals || {})[p.id]
+      if (total) { favSumT += total.c || 0; favSumM += total.m || 0 }
+      if ((state.unreadDots || {})[p.id]) favSumT++
+    }
   }
   // п.20b: «★ Сборная» считает ТОЛЬКО избранное (требование пользователя),
   // не все чаты мессенджеров: всего непрочитанных в избранных чатах
-  // + @упоминания в них; вкладки самих мессенджеров остаются по всему списку
-  updateBadge2('combined', favSumT, favSumM)
+  // + @упоминания в них; вкладки самих мессенджеров остаются по всему списку.
+  // Неполнота (auth/stale/unknown) — нижняя граница «N+» и описание в aria.
+  if (summary && summary.partial) {
+    const details = []
+    if (summary.unknownChats > 0) {
+      details.push(summary.unknownChats + ' ' + (typeof serviceChatsWord === 'function'
+        ? serviceChatsWord(summary.unknownChats) : 'чатов') + ' без подтверждения')
+    }
+    if (summary.staleChats > 0) {
+      const age = summary.ageMs !== null && typeof formatServiceAge === 'function'
+        ? formatServiceAge(summary.ageMs) : ''
+      details.push(summary.staleChats + ' с замороженными данными' + (age ? ' (' + age + ')' : ''))
+    }
+    if (summary.authServices.length) {
+      details.push('требуется вход: ' + summary.authServices
+        .map(id => (SERVICE_SESSION_LABELS && SERVICE_SESSION_LABELS[id]) || id).join(', '))
+    }
+    const unknown = summary.unknownChats > 0 && favSumT === 0 && favSumM === 0
+    updateBadge2('combined', favSumT, favSumM, true, {
+      unknown,
+      note: 'Не менее ' + favSumT + ' непрочитанных, ' + favSumM + ' упоминаний' +
+        (details.length ? '; ' + details.join(', ') : ''),
+      details: details.join(', ')
+    })
+  } else {
+    updateBadge2('combined', favSumT, favSumM)
+  }
   // Значок ChatHub в панели задач повторяет только непрочитанное избранного —
   // то же число, что показывает «★ Сборная». Веб-мессенджеры тоже умеют
   // ставить badge сами, поэтому после каждого цикла опроса задаём наше число.
@@ -6635,18 +7009,22 @@ function setRowBadge(row, r) {
     : null
   const mentionService = !!pin && (pin.serviceId === 'mm' || pin.serviceId === 'tg' || pin.serviceId === 'ydx')
   const separateMentions = !!(state.cfg && state.cfg.favoritesMentionBadge === true)
+  // Отдельное значение упоминаний показываем только у сервиса, который его
+  // действительно отдаёт (MM/TG/YDX). MAX считает один общий счётчик, поэтому
+  // его «упоминания» — не источник: число непрочитанных не подменяется на @N.
+  const sourcedMentions = mentionService && mentions > 0
   // Настройка включена: красный бейдж — ВСЕГДА число непрочитанных, упоминания
   // рисуются отдельным компактным бейджем. Выключена: прежнее поведение — @N
-  // на месте числа.
-  const show = (!separateMentions && mentions > 0)
+  // на месте числа, но только там, где для упоминаний есть источник.
+  const show = (!separateMentions && sourcedMentions)
     ? '@' + mentions
     : (count > 0 ? String(count) : (r.unread ? '•' : ''))
   b.classList.toggle('hidden', !show)
   b.textContent = show
-  b.classList.toggle('mention', !separateMentions && mentions > 0)
+  b.classList.toggle('mention', !separateMentions && sourcedMentions)
   const mBadge = row.querySelector('.row-mentions')
   if (mBadge) {
-    const showMentions = separateMentions && mentionService && mentions > 0
+    const showMentions = separateMentions && sourcedMentions
     mBadge.classList.toggle('hidden', !showMentions)
     mBadge.textContent = showMentions ? '@' + mentions : ''
     if (mBadge.dataset) mBadge.dataset.mentions = showMentions ? String(mentions) : ''
