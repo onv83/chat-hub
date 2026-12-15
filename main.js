@@ -11,10 +11,14 @@ const os = require('os')
 const crypto = require('crypto')
 const { installGuestNotificationPolicy } = require('./guest-notification-policy')
 
-// Корп. хосты не должны уходить в системный прокси, если он включён
+// Корпоративные хосты не должны уходить в системный прокси, если он включён.
+// Список задаётся локально через CHATHUB_PROXY_BYPASS (через запятую), шаблоны
+// вроде *.example.com поддерживаются Electron; в публичном коде адресов нет.
+const BYPASS_HOSTS = String(process.env.CHATHUB_PROXY_BYPASS || '')
+  .split(',').map(s => s.trim()).filter(Boolean)
 app.commandLine.appendSwitch(
   'proxy-bypass-list',
-  '<-loopback>;*.example.com;*.example.com;localhost;127.0.0.1'
+  ['<-loopback>', ...BYPASS_HOSTS, 'localhost', '127.0.0.1'].join(';')
 )
 
 function portableUserDataPath(resourcesPath, execPath, appDir = __dirname, hasMarker = false) {
@@ -96,7 +100,7 @@ const DEFAULT_CONFIG = {
   // По умолчанию выключен: прежнее поведение — @N вместо числа непрочитанных.
   favoritesMentionBadge: false,
   services: [
-    { id: 'mm',  name: 'Mattermost',             url: 'https://mattermost.example.com',    partition: 'persist:mm' },
+    { id: 'mm',  name: 'Mattermost',             url: 'https://mattermost.example.com', partition: 'persist:mm' },
     { id: 'tg',  name: 'Telegram',               url: 'https://web.telegram.org/k/', partition: 'persist:tg', proxy: 'http://127.0.0.1:18888' },
     { id: 'max', name: 'MAX',                    url: 'https://web.max.ru/',         partition: 'persist:max' },
     { id: 'ydx', name: 'Яндекс Чат (Телемост)',  url: 'https://telemost.yandex.ru/', partition: 'persist:ydx' }
@@ -126,6 +130,13 @@ const DEFAULT_CONFIG = {
   zoom: { mm: 1, tg: 1, max: 1, ydx: 1 },
   favBadgeAlways: false,
   pinned: []
+}
+
+// Локальный адрес Mattermost задаётся окружением, а не публичным кодом:
+// CHATHUB_MM_URL=https://<host> перед запуском. Иначе — плейсхолдер выше.
+if (process.env.CHATHUB_MM_URL) {
+  const mmService = DEFAULT_CONFIG.services.find(s => s.id === 'mm')
+  if (mmService) mmService.url = process.env.CHATHUB_MM_URL
 }
 
 let configTempSequence = 0
@@ -2510,9 +2521,13 @@ function createWindow() {
 // Политика: ссылки наших сервисов — в том же webview; логин-страницы OAuth —
 // всплывающим окном (флоу требует дочернее окно); прочее — системный браузер.
 // Only the actual messenger origins stay in their webview. Links from chat
-// messages to Jira/LIFE/Bitbucket and other corporate sites use the external
+// messages to Jira/LIFE/Bitbucket and other external sites use the external
 // browser instead of reusing the messenger's Electron guest.
-const SERVICE_HOSTS = ['mattermost.example.com', 'web.telegram.org', 'web.max.ru', 'telemost.yandex.ru']
+const MESSENGER_HOSTS = ['web.telegram.org', 'web.max.ru', 'telemost.yandex.ru']
+const CONFIGURED_HOSTS = (config.services || []).map(svc => {
+  try { return new URL(svc.url).hostname } catch { return '' }
+}).filter(Boolean)
+const SERVICE_HOSTS = [...new Set([...CONFIGURED_HOSTS, ...MESSENGER_HOSTS])]
 const AUTH_HOSTS = ['passport.yandex.ru', 'passport.yandex.com', 'accounts.google.com', 'login.microsoftonline.com', 'oauth.telegram.org', 'connect.login.ru', 'login.max.ru']
 function isConfiguredServiceUrl(raw) {
   try {

@@ -12,6 +12,10 @@ const { YANDEX_INTEGRATION_ROOT } = require('../bridge/registry')
 // установка означает «взять то, что уже лежит на диске».
 const DEFAULT_BASE_DIR = path.win32.join(os.homedir(), 'mcp')
 
+// Базовый адрес Mattermost для коннектора берётся из окружения, чтобы в
+// публичном коде не было конкретного хоста.
+const MM_BASE_URL = process.env.CHATHUB_MM_URL || 'https://mattermost.example.com'
+
 const CONNECTORS = Object.freeze({
   mm: Object.freeze({
     dir: 'astra-mattermost-dc-mcp',
@@ -66,7 +70,7 @@ function favoritesFile(chatHubConfig) {
 function envFor(service, baseDir, chatHubConfig) {
   if (service === 'mm') {
     return {
-      MMCHAT_BASE_URL: 'https://mattermost.example.com',
+      MMCHAT_BASE_URL: MM_BASE_URL,
       MMCHAT_READ_ONLY: 'true',
       MMCHAT_FAVORITES_FILE: favoritesFile(chatHubConfig)
     }
