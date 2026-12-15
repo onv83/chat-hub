@@ -92,7 +92,7 @@ test('startup sorts restored Telegram activity before the first background poll'
    setInterval(){return 0},setTimeout(){return 0},clearTimeout(){},
    buildTabs(){},applyTheme(){},applyLayout(){},applyBadgeVisibility(){},applyFavouriteDensity(){},refreshTabIcons(){},refreshUnreadPresentation(){},activateTab(){},initListSplitter(){},
    renderChatList(){rendered++}});
- for(const n of ['cloneConfigForSave','queueConfigSave','saveConfig','restorePreviewAuthor','ensureKeys','sortFavoritesByActivity','init'])vm.runInContext(fn(n),ctx);
+ for(const n of ['cloneConfigForSave','configValuesEqual','configPatchAgainst','queueConfigSave','saveConfig','restorePreviewAuthor','ensureKeys','sortFavoritesByActivity','init'])vm.runInContext(fn(n),ctx);
  await ctx.init();
  assert.deepEqual(state.cfg.pinned.map(p=>p.id),['newer','older']);
  assert.equal(rendered,1);

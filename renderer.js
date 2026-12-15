@@ -212,6 +212,37 @@ function cloneConfigForSave(cfg) {
   return JSON.parse(JSON.stringify(cfg))
 }
 
+// Сравнение разделов конфига по значению: очередь не должна считать
+// пересозданный, но идентичный объект изменением.
+function configValuesEqual(a, b) {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== typeof b) return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (!configValuesEqual(a[i], b[i])) return false
+    return true
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    const aKeys = Object.keys(a)
+    if (aKeys.length !== Object.keys(b).length) return false
+    for (const key of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(b, key) || !configValuesEqual(a[key], b[key])) return false
+    }
+    return true
+  }
+  return false
+}
+
+// Только изменившиеся верхнеуровневые разделы: main сливает их с актуальным
+// подтверждённым конфигом, поэтому фоновая запись не затирает чужую правку.
+function configPatchAgainst(confirmed, cfg) {
+  const patch = {}
+  for (const key of Object.keys(cfg)) {
+    if (!confirmed || !configValuesEqual(confirmed[key], cfg[key])) patch[key] = cfg[key]
+  }
+  return patch
+}
+
 function queueConfigSave(task) {
   const previous = state.configSaveQueue || Promise.resolve()
   const run = previous.then(task)
@@ -221,7 +252,16 @@ function queueConfigSave(task) {
 
 function saveConfig(cfg = state.cfg) {
   const bridge = window.hub.saveConfig
-  return queueConfigSave(() => bridge(cloneConfigForSave(cfg)))
+  // Снимок фиксируется ДО очереди и не зависит от последующих правок формы.
+  const snapshot = cloneConfigForSave(cfg)
+  const patch = configPatchAgainst(state.confirmedCfg, snapshot)
+  if (!Object.keys(patch).length) return Promise.resolve(true)
+  return queueConfigSave(async () => {
+    const result = await bridge(cloneConfigForSave(patch))
+    // Подтверждённое состояние меняется только после успешного ответа main.
+    state.confirmedCfg = { ...(state.confirmedCfg || {}), ...cloneConfigForSave(patch) }
+    return result
+  })
 }
 
 function showAnnotationDialog(initial, opener = document.activeElement, options = {}) {
@@ -326,6 +366,9 @@ init()
 
 async function init() {
   state.cfg = await window.hub.getConfig()
+  // P2-02: подтверждённый main снимок. Формы редактируют черновики, а
+  // state.cfg меняется только после успешного сохранения/подтверждения.
+  state.confirmedCfg = cloneConfigForSave(state.cfg)
   // Политика памяти фиксируется сразу после получения конфига и дальше не
   // меняется: галочки в «Настройках» пишут только state.cfg. Снимок неизменяем.
   const initialPolicy = state.cfg || {}
@@ -671,8 +714,14 @@ function scheduleActSave() {
   actSaveTimer = setTimeout(() => {
     actSaveTimer = 0
     try {
-      state.cfg.activity = activitySnapshot()
-      saveConfig(state.cfg)
+      const next = activitySnapshot()
+      // Фоновый опрос вызывает refreshUnreadPresentation каждые 20 с даже без
+      // новых данных. Сравниваем с подтверждённым снимком: без изменений
+      // запись не планируется и state.cfg не мутирует.
+      const confirmed = state.confirmedCfg || {}
+      if (configValuesEqual(confirmed.activity, next)) return
+      state.cfg.activity = next
+      saveConfig(state.cfg).catch(() => {})
     } catch (e) {}
   }, 20000)
 }
@@ -916,7 +965,12 @@ function activateTab(id) {
   if (svc && wv && !built && !wv.dataset.loadedSrc) enqueueLoad(wv, pendingUrl || initialSvcUrl(svc), true)
   // «Сборная» и «Настройки» — это только выбор вкладки, а не безопасный простой:
   // сервисные вьюхи здесь не выгружаются (это делает лишь таймер простоя).
-  if (id === 'settings') buildSettings(sec)
+  if (id === 'settings') { state.settingsActive = true; buildSettings(sec) }
+  else if (state.settingsActive) {
+    // Уход со вкладки настроек — отказ от несохранённых черновиков формы.
+    state.settingsActive = false
+    if (typeof discardSettingsDrafts === 'function') discardSettingsDrafts()
+  }
   for (const s of content.children) s.classList.toggle('visible', s.dataset.tab === id)
   document.querySelectorAll('#tabs .tab').forEach(b => b.classList.toggle('active', b.dataset.tab === id))
   if (id === 'combined' && !state.combinedBuilt) {
@@ -2163,19 +2217,23 @@ function makeChatRow(p) {
   // п.19: одинаковые названия в одном сервисе различаем автоматически —
   // суффикс из ссылки (@username или id), чтобы два «Агасиева» были видны
   // как разные чаты без ручного переименования
-  let dispTitle = p.title
+  const pinDraft = (state.pinDrafts || {})[p.id] || null
+  const draftHas = key => !!pinDraft && Object.prototype.hasOwnProperty.call(pinDraft, key)
+  let dispTitle = draftHas('title') ? pinDraft.title : p.title
   try {
     const lc = s => String(s || '').trim().toLowerCase()
-    const same = state.cfg.pinned.filter(q => q.serviceId === p.serviceId && lc(q.title) === lc(p.title))
+    const baseTitle = draftHas('title') ? pinDraft.title : p.title
+    const same = state.cfg.pinned.filter(q => q.serviceId === p.serviceId && lc(q.title) === lc(baseTitle))
     if (same.length > 1) {
       const um = String(p.url || '').match(/#@([A-Za-z0-9_]{3,})/)
       const ip = um ? null : String(p.url || '').match(/#(-?\d+)/)
-      if (um) dispTitle = p.title + ' (@' + um[1] + ')'
-      else if (ip) dispTitle = p.title + ' (id ' + ip[1] + ')'
+      if (um) dispTitle = baseTitle + ' (@' + um[1] + ')'
+      else if (ip) dispTitle = baseTitle + ' (id ' + ip[1] + ')'
     }
   } catch {}
-  const annotation = typeof p.annotation === 'string'
-    ? p.annotation.trim().replace(/\s+/g, ' ').replace(/^\((.*)\)$/, '$1').trim().slice(0, 80)
+  const annotationSource = draftHas('annotation') ? pinDraft.annotation : p.annotation
+  const annotation = typeof annotationSource === 'string'
+    ? annotationSource.trim().replace(/\s+/g, ' ').replace(/^\((.*)\)$/, '$1').trim().slice(0, 80)
     : ''
   const editAnnotation = async opener => {
     const pending = state.annotationSavePending || (state.annotationSavePending = {})
@@ -2219,6 +2277,7 @@ function makeChatRow(p) {
         const rawSave = window.hub.saveConfig
         try {
           await rawSave(cloneConfigForSave(state.cfg))
+          state.confirmedCfg = cloneConfigForSave(state.cfg)
         } catch (error) {
           if (hadAnnotation) live.annotation = previous
           else delete live.annotation
@@ -2283,6 +2342,7 @@ function makeChatRow(p) {
         else delete live.mcpProject
         try {
           await window.hub.saveConfig(cloneConfigForSave(state.cfg))
+          state.confirmedCfg = cloneConfigForSave(state.cfg)
         } catch (error) {
           if (had) live.mcpProject = previous
           else delete live.mcpProject
@@ -2519,7 +2579,7 @@ function selectChat(pinId, opts) {
       }).catch(() => {})
     }
   }
-  saveConfig(state.cfg)
+  try { const pending = saveConfig(state.cfg); if (pending && typeof pending.catch === 'function') pending.catch(() => {}) } catch (e) {}
   document.querySelectorAll('.chat-row').forEach(r => r.classList.toggle('selected', r.dataset.pin === pinId))
   // открытие чата: если вьюха ещё не создана (за пределами топа списка) —
   // создаём и грузим вне очереди; давно не открывавшиеся вьюхи вытесняем (LRU),
@@ -10609,7 +10669,7 @@ async function applyColumnTweaks(wv, p, attempt) {
         if (t) { t.textContent = name; t.title = p.url }
         const h = document.querySelector('#view-head .view-title')
         if (h && state.cfg.selectedPinId === p.id) { h.textContent = name; h.title = p.url }
-        saveConfig(state.cfg)
+        try { const pending = saveConfig(state.cfg); if (pending && typeof pending.catch === 'function') pending.catch(() => {}) } catch (e) {}
       }
     }
   } catch {}
@@ -10824,6 +10884,11 @@ async function mcpCommitExportSettings(patch) {
     try { result = await queueConfigSave(() => api.mcpSaveExportSettings(patch)) }
     catch (error) {
       return { ok: false, code: 'EXPORT_SETTINGS_FAILED', message: mcpShortText(error), plan: null }
+    }
+    if (result && typeof result === 'object' && result.ok === true) {
+      // main подтвердил патч: обновляем снимок, чтобы следующие записи не
+      // отправляли устаревшие разделы повторно.
+      state.confirmedCfg = { ...(state.confirmedCfg || {}), ...cloneConfigForSave(patch) }
     }
     return result && typeof result === 'object' ? result : { ok: false, code: 'EXPORT_SETTINGS_FAILED' }
   }
@@ -13060,6 +13125,9 @@ function initSettingsTabs(sec) {
 }
 
 function buildSettings(sec) {
+  // Каждое открытие вкладки начинает с подтверждённого конфига: черновики
+  // прошлого открытия не должны переживать закрытие формы.
+  if (typeof discardSettingsDrafts === 'function') discardSettingsDrafts()
   sec.innerHTML = `
     <div class="settings">
       <h2>⚙ Настройки</h2>
@@ -13492,9 +13560,15 @@ function buildSettings(sec) {
   }
 
   sec.querySelector('#save-settings').onclick = async () => {
-    await saveConfig(state.cfg)
-    toast('Сохранено, перезапускаю…')
-    setTimeout(() => window.location.reload(), 700)
+    try {
+      // Черновики Оформления/Масштаба подтверждаются этой кнопкой.
+      flushSettingsDrafts()
+      await saveConfig(state.cfg)
+      toast('Сохранено, перезапускаю…')
+      setTimeout(() => window.location.reload(), 700)
+    } catch (error) {
+      toast('Не удалось сохранить настройки')
+    }
   }
   sec.querySelector('#reset-pins').onclick = async () => {
     if (!confirm('Убрать все чаты из избранного?')) return
@@ -13523,9 +13597,35 @@ function renderSvcRows(host, settingsRoot) {
     row.querySelector('.f-name').value = s.name
     row.querySelector('.f-url').value = s.url
     row.querySelector('.f-proxy').value = s.proxy || ''
-    row.querySelector('.f-name').oninput = e => { s.name = e.target.value }
-    row.querySelector('.f-url').oninput = e => { s.url = e.target.value }
-    row.querySelector('.f-proxy').oninput = e => { s.proxy = e.target.value.trim() }
+    // P2-02: поля сервиса — черновик. state.cfg (подтверждённый main) меняется
+    // только после blur и успешного ответа saveConfig; простой ввод не пишет.
+    const draft = { name: String(s.name || ''), url: String(s.url || ''), proxy: String(s.proxy || '') }
+    const commit = async field => {
+      const input = row.querySelector('.f-' + field)
+      const value = field === 'proxy' ? String(input.value).trim() : String(input.value)
+      input.value = value
+      if (value === String(s[field] || '')) { draft[field] = value; return }
+      const candidate = cloneConfigForSave(state.cfg)
+      const service = candidate.services.find(item => item.id === s.id)
+      if (!service) return
+      service[field] = value
+      try {
+        await saveConfig(candidate)
+      } catch (error) {
+        input.value = String(s[field] || '')
+        draft[field] = input.value
+        toast('Не удалось сохранить настройки сервиса')
+        return
+      }
+      s[field] = value
+      draft[field] = value
+    }
+    row.querySelector('.f-name').oninput = e => { draft.name = String(e.target.value) }
+    row.querySelector('.f-url').oninput = e => { draft.url = String(e.target.value) }
+    row.querySelector('.f-proxy').oninput = e => { draft.proxy = String(e.target.value).trim() }
+    row.querySelector('.f-name').onblur = () => commit('name')
+    row.querySelector('.f-url').onblur = () => commit('url')
+    row.querySelector('.f-proxy').onblur = () => commit('proxy')
     row.querySelector('.del').onclick = () => {
       if (!confirm('Удалить «' + s.name + '» вместе с его избранными чатами?')) return
       state.cfg.services.splice(i, 1)
@@ -13537,6 +13637,25 @@ function renderSvcRows(host, settingsRoot) {
     }
     host.appendChild(row)
   })
+}
+
+// Черновики полей «Настройки → Оформление/Масштаб»: применяются к state.cfg
+// только по кнопке «Сохранить и перезапустить». Уход со вкладки отбрасывает их.
+function registerSettingsDraft(flush) {
+  if (!Array.isArray(state.settingsDrafts)) state.settingsDrafts = []
+  state.settingsDrafts.push(flush)
+}
+
+function flushSettingsDrafts() {
+  for (const flush of state.settingsDrafts || []) {
+    try { flush() } catch (e) {}
+  }
+  state.settingsDrafts = []
+}
+
+function discardSettingsDrafts() {
+  state.settingsDrafts = []
+  state.pinDrafts = {}
 }
 
 function renderCssRows(host) {
@@ -13552,8 +13671,13 @@ function renderCssRows(host) {
     ta.rows = 2
     ta.spellcheck = false
     ta.placeholder = 'например: .sidebar{display:none!important}'
-    ta.value = state.cfg.columnCss[s.id] || ''
-    ta.oninput = () => { state.cfg.columnCss[s.id] = ta.value }
+    const confirmed = String((state.cfg.columnCss || {})[s.id] || '')
+    let draft = confirmed
+    ta.value = confirmed
+    ta.oninput = () => { draft = ta.value }
+    if (typeof registerSettingsDraft === 'function') registerSettingsDraft(() => {
+      if (draft !== confirmed) state.cfg.columnCss[s.id] = draft
+    })
     row.appendChild(label)
     row.appendChild(ta)
     host.appendChild(row)
@@ -13575,8 +13699,14 @@ function renderZoomRows(host) {
     inp.min = '0.5'
     inp.max = '1.6'
     inp.step = '0.05'
-    inp.value = state.cfg.zoom[s.id] || 1
-    inp.oninput = () => { state.cfg.zoom[s.id] = Number(inp.value) || 1 }
+    const confirmed = Number((state.cfg.zoom || {})[s.id]) || 1
+    let draft = confirmed
+    inp.value = confirmed
+    inp.oninput = () => { draft = Number(inp.value) || 1 }
+    if (typeof registerSettingsDraft === 'function') registerSettingsDraft(() => {
+      const value = Math.max(0.5, Math.min(1.6, Number(draft) || 1))
+      if (value !== confirmed) state.cfg.zoom[s.id] = value
+    })
     row.appendChild(label)
     row.appendChild(inp)
     host.appendChild(row)
@@ -13656,9 +13786,17 @@ function renderPinRows(host) {
     // Служебное локальное поле: только для Настроек → Избранное, в список чатов,
     // превью и поиск не попадает.
     const projectInput = row.querySelector('.f-mcp-project')
-    titleInput.value = typeof p.title === 'string' ? p.title : ''
-    commentInput.value = typeof p.annotation === 'string' ? p.annotation : ''
-    projectInput.value = typeof p.mcpProject === 'string' ? p.mcpProject : ''
+    // P2-02: черновик полей строки живёт отдельно от подтверждённого пина.
+    // В state.pinDrafts попадают только изменённые поля; p.* меняется после
+    // успешного saveConfig. Список чатов показывает черновик, не мутируя p.
+    const drafts = state.pinDrafts || (state.pinDrafts = {})
+    const pinDraft = drafts[p.id] || (drafts[p.id] = {})
+    const draftHas = key => Object.prototype.hasOwnProperty.call(pinDraft, key)
+    const draftValue = (key, fallback) => draftHas(key) ? pinDraft[key] : fallback
+    const clearDraft = key => { delete pinDraft[key]; if (!Object.keys(pinDraft).length) delete drafts[p.id] }
+    titleInput.value = String(draftValue('title', typeof p.title === 'string' ? p.title : ''))
+    commentInput.value = String(draftValue('annotation', typeof p.annotation === 'string' ? p.annotation : ''))
+    projectInput.value = String(draftValue('mcpProject', typeof p.mcpProject === 'string' ? p.mcpProject : ''))
     row.querySelector('.f-url').value = p.url
     const normalizeTitle = value => String(value).trim()
     const normalizeComment = value => String(value).trim().replace(/\s+/g, ' ').replace(/^\((.*)\)$/, '$1').trim().slice(0, 80)
@@ -13682,9 +13820,9 @@ function renderPinRows(host) {
     if (!baseline[p.id]) baseline[p.id] = snapshot()
     const redrawList = () => { try { renderChatList() } catch (e) {} }
     const syncInputs = () => {
-      titleInput.value = typeof p.title === 'string' ? p.title : ''
-      commentInput.value = typeof p.annotation === 'string' ? p.annotation : ''
-      projectInput.value = typeof p.mcpProject === 'string' ? p.mcpProject : ''
+      titleInput.value = String(draftValue('title', typeof p.title === 'string' ? p.title : ''))
+      commentInput.value = String(draftValue('annotation', typeof p.annotation === 'string' ? p.annotation : ''))
+      projectInput.value = String(draftValue('mcpProject', typeof p.mcpProject === 'string' ? p.mcpProject : ''))
     }
     // Поля таблицы избранного и их ключи в baseline: каждое коммитится и
     // откатывается само по себе.
@@ -13698,6 +13836,20 @@ function renderPinRows(host) {
       const meta = FIELD_KEYS[field] || FIELD_KEYS.annotation
       if (has) p[meta.value] = value
       else delete p[meta.value]
+    }
+    // Применяем поле к копии конфига: в main уходит снимок, а не живой объект.
+    const applyFieldToConfig = (field, has, value, custom) => {
+      const candidate = cloneConfigForSave(state.cfg)
+      const item = Array.isArray(candidate.pinned) ? candidate.pinned.find(entry => entry.id === p.id) : null
+      if (!item) throw new Error('Favourite no longer exists')
+      const meta = FIELD_KEYS[field] || FIELD_KEYS.annotation
+      if (has) item[meta.value] = value
+      else delete item[meta.value]
+      if (field === 'title') {
+        if (custom) item.titleCustom = true
+        else delete item.titleCustom
+      }
+      return candidate
     }
     // Коммиты одного пина идут строго по очереди, а номер правки каждого поля
     // позволяет отличить актуальный результат от устаревшего. Оба живут на
@@ -13717,38 +13869,40 @@ function renderPinRows(host) {
       const nextHas = field === 'title' ? true : Boolean(value)
       const changed = nextHas !== priorHas || (nextHas && value !== priorValue)
       if (!changed) {
+        clearDraft(field)
         applyField(field, priorHas, priorValue)
         syncInputs()
+        redrawList()
         return
       }
       const seq = seqOf()
       const ownEdit = seq[field]
       const isTitle = field === 'title'
-      const priorCustomHas = Boolean(prior.hasTitleCustom)
-      const priorCustom = prior.titleCustom
       // Ручное название помечается провенансом: его больше не перезапишет
       // авто-переименование при старте. Пустое поле не считается ручным именем —
       // иначе строка навсегда осталась бы без названия.
-      if (isTitle) {
-        if (value) p.titleCustom = true
-        else delete p.titleCustom
-      }
-      applyField(field, nextHas, value)
-      // Ждём именно нашу запись в очереди: откат выполняется до того, как
-      // следующая сохранённая задача клонирует конфиг.
+      const nextCustom = Boolean(isTitle && value)
+      let candidate
       try {
-        await saveConfig()
+        candidate = applyFieldToConfig(field, nextHas, value, nextCustom)
+      } catch (error) {
+        clearDraft(field)
+        syncInputs()
+        redrawList()
+        toast('Не удалось сохранить изменения')
+        return
+      }
+      // Ждём именно нашу запись в очереди: откат выполняется до того, как
+      // следующая сохранённая задача клонирует конфиг. Живой p не меняется до успеха.
+      try {
+        await saveConfig(candidate)
       } catch (error) {
         // Если для этого поля уже есть более новая правка, устаревший откат
-        // затёр бы несохранённый ввод — оставляем поле как есть, но сообщаем об ошибке.
+        // затёр бы несохранённый ввод — оставляем черновик, но сообщаем об ошибке.
         if (seq[field] === ownEdit) {
-          applyField(field, priorHas, priorValue)
-          // имя и его провенанс откатываются вместе: иначе сохранённое имя
-          // снова оказалось бы перезаписано авто-переименованием
-          if (isTitle) {
-            if (priorCustomHas) p.titleCustom = priorCustom
-            else delete p.titleCustom
-          }
+          // Откатываем только своё поле: черновик другого поля мог быть
+          // набран во время полёта и не должен исчезнуть.
+          clearDraft(field)
           syncInputs()
         }
         redrawList()
@@ -13756,6 +13910,14 @@ function renderPinRows(host) {
         toast('Не удалось сохранить изменения')
         return
       }
+      // Данные уже в config.json: применяем к живому п. Если пользователь успел
+      // набрать более новую правку того же поля, её черновик не трогаем.
+      applyField(field, nextHas, value)
+      if (isTitle) {
+        if (nextCustom) p.titleCustom = true
+        else delete p.titleCustom
+      }
+      if (seq[field] === ownEdit) clearDraft(field)
       // Данные уже в config.json: в baseline пишем зафиксированное значение коммита,
       // а не текущее p.title/p.annotation — там может быть более поздняя правка.
       const next = Object.assign({}, baseline[p.id] || prior)
@@ -13763,8 +13925,9 @@ function renderPinRows(host) {
       next[meta.value] = nextHas ? value : undefined
       // сохранённое ручное имя фиксируем вместе с провенансом: последующий откат
       // не должен «забыть», что имя уже помечено как заданное человеком
-      if (isTitle) { next.hasTitleCustom = Boolean(value); next.titleCustom = value ? true : undefined }
+      if (isTitle) { next.hasTitleCustom = nextCustom; next.titleCustom = nextCustom ? true : undefined }
       baseline[p.id] = next
+      redrawList()
     }
     // Сериализация коммитов одного пина: второй blur не берёт baseline, пока
     // первое сохранение не завершилось.
@@ -13774,13 +13937,11 @@ function renderPinRows(host) {
       commitQueues[p.id] = run.then(() => {}, () => {})
       return run
     }
-    titleInput.oninput = e => { p.title = String(e.target.value); seqOf().title++; redrawList() }
-    commentInput.oninput = e => { p.annotation = String(e.target.value).slice(0, 80); seqOf().annotation++; redrawList() }
-    // Пустой ввод сразу убирает ключ: в config.json не должно появляться mcpProject: "".
+    titleInput.oninput = e => { pinDraft.title = String(e.target.value); seqOf().title++; redrawList() }
+    commentInput.oninput = e => { pinDraft.annotation = String(e.target.value).slice(0, 80); seqOf().annotation++; redrawList() }
+    // Пустой ввод сразу убирает черновик: в config.json не должно появиться mcpProject: "".
     projectInput.oninput = e => {
-      const next = String(e.target.value).slice(0, 80)
-      if (next.trim()) p.mcpProject = next
-      else delete p.mcpProject
+      pinDraft.mcpProject = String(e.target.value).slice(0, 80)
       seqOf().mcpProject++
       redrawList()
     }

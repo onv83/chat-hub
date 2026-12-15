@@ -531,7 +531,7 @@ function startupSandbox(interactive = false) {
   const state = { svcViews: {}, pinViews: {}, combinedBuilt: false,
     lastUsed: {}, svcIcons: {}, lastMsgPreview: {}, lastMsgAt: {} }
   const noop = () => {}
-  const ctx = sandbox(['init', 'saveConfig', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'buildSection', 'initialSvcUrl',
+  const ctx = sandbox(['init', 'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'buildSection', 'initialSvcUrl',
     'renderChatList', 'syncChatSelection', 'enqueueLoad', 'pumpPreload', 'sameViewUrl', 'tgChatHash',
     'requestedUrlReached', 'waitForServiceLoad', 'settleTgDeepLink', 'openInServiceTab'], {
     state, document,
@@ -2270,7 +2270,7 @@ test('new MM favourite sorts by authoritative last post without restart', async 
   const calls = [], rendered = []
   const view = { getURL: () => 'https://fixture.invalid/team/messages/@new', executeJavaScript: async () => 'https://fixture.invalid/team/messages/@new' }
   state.svcViews.mm = view
-  const ctx = sandbox(['cloneConfigForSave', 'queueConfigSave', 'saveConfig', 'pinKeyOf', 'sortFavoritesByActivity', 'pinCurrentChat'], {
+  const ctx = sandbox(['cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'pinKeyOf', 'sortFavoritesByActivity', 'pinCurrentChat'], {
     state, Date, document: { querySelector: () => null },
     window: { hub: { saveConfig: async () => {} } },
     getChatNameFor: async () => 'New', updateSvcBar() {}, toast() {},
@@ -2523,7 +2523,7 @@ function mcpPanel(cfg = {}, hub = {}) {
     ...hub
   }
   const ctx = sandbox([
-    'saveConfig', 'queueConfigSave', 'cloneConfigForSave',
+    'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave',
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
     'mcpExportBlockedReason', ...MCP_REPORT_FUNCTIONS, 'mcpRunHintText', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
     'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'mcpOpenDirErrorText',

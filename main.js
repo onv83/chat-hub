@@ -236,7 +236,7 @@ function loadConfig() {
         const fd = fs.openSync(archive, 'r+')
         try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
       }
-      atomicConfigWrite(CONFIG_PATH, backupText)
+      atomicConfigWriteSync(CONFIG_PATH, backupText)
       reportConfigProblem('Настройки восстановлены из config.json.bak. Повреждённый исходный файл, если он был доступен, сохранён отдельно как config.json.invalid-… .')
     } catch {
       configWriteBlocked = true
@@ -283,51 +283,72 @@ function reportConfigProblem(message) {
 const CONFIG_RENAME_RETRY_DELAYS = [25, 75, 150]
 const CONFIG_RENAME_RETRY_CODES = ['EPERM', 'EACCES', 'EBUSY']
 
-// Синхронная пауза без зависимостей: Atomics.wait, при недоступности busy-wait.
-function configRetrySleep(ms) {
-  try {
-    const buffer = new SharedArrayBuffer(4)
-    Atomics.wait(new Int32Array(buffer), 0, 0, ms)
-    return
-  } catch {}
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {}
-}
+// Асинхронная пауза повтора: не блокирует главный процесс и не крутит цикл.
+const configRetryDelay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-function renameConfigFile(temp, target) {
+async function renameConfigFile(temp, target) {
   let retries = 0
   for (;;) {
     try {
-      fs.renameSync(temp, target)
+      await fs.promises.rename(temp, target)
       return
     } catch (error) {
       const code = error && typeof error.code === 'string' ? error.code : ''
       if (!CONFIG_RENAME_RETRY_CODES.includes(code) || retries >= CONFIG_RENAME_RETRY_DELAYS.length) throw error
-      configRetrySleep(CONFIG_RENAME_RETRY_DELAYS[retries])
+      await configRetryDelay(CONFIG_RENAME_RETRY_DELAYS[retries])
       retries += 1
     }
   }
 }
 
-function atomicConfigWrite(target, text) {
+// fs.promises не экспортирует fsync; callback-форма даёт тот же асинхронный
+// ввод-вывод и позволяет тестам подменять отказ по имени метода.
+const configFsync = fd => new Promise((resolve, reject) => {
+  fs.fsync(fd, error => error ? reject(error) : resolve())
+})
+
+// Резервирование имени временного файла: open 'wx' не даёт двум записям
+// использовать один temp. Атомарность — write + fsync + rename в том же каталоге.
+async function atomicConfigWrite(target, text) {
   const temp = target + '.tmp-' + process.pid + '-' + (++configTempSequence)
-  let fd, owned = false
+  let fd
+  try {
+    fd = await fs.promises.open(temp, 'wx', 0o600)
+    try {
+      await fs.promises.writeFile(fd, text, 'utf8')
+      await configFsync(fd.fd)
+    } finally {
+      const closing = fd
+      fd = undefined
+      await closing.close()
+    }
+    // Same-directory replacement: never unlink/truncate the committed file.
+    await renameConfigFile(temp, target)
+  } finally {
+    if (fd !== undefined) { try { await fd.close() } catch {} }
+    try { await fs.promises.unlink(temp) } catch {}
+  }
+}
+
+// Только загрузка/восстановление при старте: окна ещё нет, ждать событий
+// нельзя. Повторов нет — асинхронная очередь работает после app ready.
+function atomicConfigWriteSync(target, text) {
+  const temp = target + '.tmp-' + process.pid + '-' + (++configTempSequence)
+  let fd
   try {
     fd = fs.openSync(temp, 'wx', 0o600)
-    owned = true
     fs.writeFileSync(fd, text, 'utf8')
     fs.fsyncSync(fd)
     fs.closeSync(fd)
     fd = undefined
-    // Same-directory replacement: never unlink/truncate the committed file.
-    renameConfigFile(temp, target)
+    fs.renameSync(temp, target)
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd) } catch {} }
-    if (owned) { try { fs.unlinkSync(temp) } catch {} }
+    try { fs.unlinkSync(temp) } catch {}
   }
 }
 
-function persistConfig(next = config) {
+async function persistConfig(next = config) {
   try {
     if (configWriteBlocked) throw new Error('read-only recovery')
     validateConfig(next)
@@ -337,19 +358,38 @@ function persistConfig(next = config) {
       : next
     const text = JSON.stringify(persisted, null, 2)
     validateConfig(JSON.parse(text))
-    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true })
+    await fs.promises.mkdir(path.dirname(CONFIG_PATH), { recursive: true })
     let previous
-    try { previous = fs.readFileSync(CONFIG_PATH, 'utf8') } catch (e) { if (e.code !== 'ENOENT') throw e }
+    try { previous = await fs.promises.readFile(CONFIG_PATH, 'utf8') } catch (e) { if (e.code !== 'ENOENT') throw e }
     if (previous !== undefined) {
       validateConfig(JSON.parse(previous))
-      atomicConfigWrite(CONFIG_PATH + '.bak', previous)
+      await atomicConfigWrite(CONFIG_PATH + '.bak', previous)
     }
-    atomicConfigWrite(CONFIG_PATH, text)
+    await atomicConfigWrite(CONFIG_PATH, text)
   } catch {
     const message = 'Не удалось сохранить настройки. Предыдущий файл сохранён; изменения не записаны.'
     reportConfigProblem(message)
     throw new Error(message)
   }
+}
+
+// P2-02: единственная последовательная очередь записей в main. Следующая
+// задача стартует только после завершения предыдущей (включая отказ), поэтому
+// параллельные config:save не переставляют версии файла. next строится в
+// момент выполнения по актуальному config, а не по устаревшему снимку IPC.
+let configSaveChain = Promise.resolve()
+function enqueueConfigChange(buildNext) {
+  const run = configSaveChain.then(async () => {
+    const previous = config
+    const previousTransport = snapshotServiceTransport(previous)
+    const next = buildNext(previous)
+    await persistConfig(next)
+    config = next
+    applyServiceChanges(previousTransport, next)
+    return true
+  })
+  configSaveChain = run.then(() => {}, () => {})
+  return run
 }
 
 // Прокси на уровне сессии каждого мессенджера: например, Telegram
@@ -368,6 +408,43 @@ function applyServiceProxies() {
 function applyServiceNotificationPolicy() {
   for (const svc of config.services) {
     installGuestNotificationPolicy(session.fromPartition(svc.partition))
+  }
+}
+
+// Политика уведомлений и прокси зависят только от partition/proxy сервиса.
+// Повторная запись настроек без изменения этих полей не должна заново
+// назначать обработчики всем сессиям (P2-02).
+function applyServiceSettings(service) {
+  try { installGuestNotificationPolicy(session.fromPartition(service.partition)) } catch {}
+  try {
+    const ses = session.fromPartition(service.partition)
+    const proxy = String(service.proxy || '').trim()
+    if (proxy) ses.setProxy({ proxyRules: proxy })
+    else ses.setProxy({ mode: 'system' })
+  } catch {}
+}
+
+function serviceTransportChanged(previous, next) {
+  if (!previous) return true
+  if (String(previous.partition || '') !== String(next.partition || '')) return true
+  return String(previous.proxy || '').trim() !== String(next.proxy || '').trim()
+}
+
+// Снимок транспорта до сборки next: cfg из IPC может ссылаться на те же
+// объекты сервисов, что и текущий config, поэтому сравнивать post-factum нельзя.
+function snapshotServiceTransport(cfg) {
+  const map = new Map()
+  for (const svc of (cfg && cfg.services) || []) {
+    if (!svc || typeof svc.id !== 'string') continue
+    map.set(svc.id, { partition: String(svc.partition || ''), proxy: String(svc.proxy || '').trim() })
+  }
+  return map
+}
+
+function applyServiceChanges(previousServices, nextConfig) {
+  for (const svc of (nextConfig && nextConfig.services) || []) {
+    if (!svc || typeof svc.id !== 'string') continue
+    if (serviceTransportChanged(previousServices.get(svc.id), svc)) applyServiceSettings(svc)
   }
 }
 
@@ -390,20 +467,21 @@ ipcMain.handle('config:get', event => {
   requireShellSender(event)
   return config
 })
-ipcMain.handle('config:save', (event, cfg) => {
+ipcMain.handle('config:save', async (event, cfg) => {
   requireShellSender(event)
   try { validateConfig(cfg) } catch {
     const message = 'Некорректный формат настроек; сохранение отменено.'
     reportConfigProblem(message)
     throw new Error(message)
   }
-  // состояние окна (windowState) управляется только main — не даём рендереру его затирать
-  const next = { ...config, ...cfg, windowState: config.windowState || null }
-  persistConfig(next)
-  config = next
-  applyServiceNotificationPolicy()
-  applyServiceProxies()
-  return true
+  // состояние окна (windowState) управляется только main — не даём рендереру его затирать.
+  // next собирается в очереди по актуальному config: параллельные сохранения
+  // не должны затирать более свежие подтверждённые поля.
+  try {
+    return await enqueueConfigChange(current => ({ ...current, ...cfg, windowState: current.windowState || null }))
+  } catch (error) {
+    throw error instanceof Error ? error : new Error('Не удалось сохранить настройки.')
+  }
 })
 ipcMain.handle('config:path', event => { requireShellSender(event); return CONFIG_PATH })
 ipcMain.handle('diagnostics:telemost-connection', (event, payload) => {
@@ -2274,7 +2352,7 @@ ipcMain.handle('mcp:export-plan', (event, rawRequest) => {
 // P1-02: сохранение пути и охвата — только через main. Отказ возвращает
 // подтверждённые значения (plan), чтобы renderer откатил форму, а не жил с
 // расхождением. Формат config.json не меняется: те же ключи и persistConfig.
-ipcMain.handle('mcp:export-settings', (event, patch) => {
+ipcMain.handle('mcp:export-settings', async (event, patch) => {
   requireShellSender(event)
   if (mcpExportState || mcpExportActive) {
     return mcpExportSettingsRefusal('EXPORT_BUSY', 'Выгрузка уже идёт: параметры не изменены.')
@@ -2325,13 +2403,15 @@ ipcMain.handle('mcp:export-settings', (event, patch) => {
   }
   try {
     validateConfig(next)
-    persistConfig(next)
+    await enqueueConfigChange(current => {
+      const merged = { ...current }
+      if ('mcpExportDir' in patch) merged.mcpExportDir = next.mcpExportDir
+      if ('mcpExportAll' in patch) merged.mcpExportAll = next.mcpExportAll
+      return merged
+    })
   } catch {
     return mcpExportSettingsRefusal('EXPORT_SETTINGS_WRITE_FAILED', 'Не удалось сохранить настройки; изменения не записаны.')
   }
-  config = next
-  applyServiceNotificationPolicy()
-  applyServiceProxies()
   return { ok: true, plan: mcpExportPlan(null) }
 })
 
@@ -2850,9 +2930,9 @@ function createWindow() {
     saveTid = setTimeout(() => {
       try {
         const b = win.isMaximized() ? win.getNormalBounds() : win.getBounds()
-        const next = { ...config, windowState: { ...config.windowState, x: b.x, y: b.y, width: b.width, height: b.height, maximized: win.isMaximized() } }
-        persistConfig(next)
-        config = next
+        // next собирается в очереди: не затираем параллельную запись настроек.
+        enqueueConfigChange(current => ({ ...current, windowState: { ...current.windowState, x: b.x, y: b.y, width: b.width, height: b.height, maximized: win.isMaximized() } }))
+          .catch(() => {})
       } catch (e) {}
     }, 400)
   }

@@ -22,9 +22,9 @@ function fixture(t, initial) {
   function fromPartition(id = '') {
     if (!sessions.has(id)) {
       const ses = {
-        setPermissionRequestHandler(h) { this.request = h; steps.push(['request', id]) },
-        setPermissionCheckHandler(h) { this.check = h; steps.push(['check', id]) },
-        setProxy() { steps.push(['proxy', id]) }
+        setPermissionRequestHandler(h) { this.request = h; this.requestInstalls = (this.requestInstalls || 0) + 1; steps.push(['request', id]) },
+        setPermissionCheckHandler(h) { this.check = h; this.checkInstalls = (this.checkInstalls || 0) + 1; steps.push(['check', id]) },
+        setProxy() { this.proxyInstalls = (this.proxyInstalls || 0) + 1; steps.push(['proxy', id]) }
       }
       sessions.set(id, ses)
       for (const fn of events.get('session-created') || []) fn(ses)
@@ -57,7 +57,7 @@ function fixture(t, initial) {
   })
   ready()
   return { sessions, steps, defaultSession, unrelated, fromPartition, imports,
-    get: () => handlers.get('config:get')({ sender: shellSender, senderFrame: shellFrame }), save: cfg => handlers.get('config:save')({ sender: shellSender, senderFrame: shellFrame }, cfg) }
+    get: () => handlers.get('config:get')({ sender: shellSender, senderFrame: shellFrame }), save: cfg => handlers.get('config:save')({ sender: shellSender, senderFrame: shellFrame }, structuredClone(cfg)) }
 }
 function assertDenied(ses, permission) {
   for (const wc of [null, undefined, { getURL() { throw Error('do not dereference guest') } }]) {
@@ -95,11 +95,30 @@ test('guest service sessions deny every browser permission by default', t => {
     assertDenied(ses, permission)
   }
 })
-test('saved new/custom service partitions are protected before proxy setup', t => {
+test('saved new/custom service partitions are protected before proxy setup', async t => {
   const f = fixture(t), cfg = f.get()
-  f.save({ ...cfg, services: [...cfg.services, { id: 'extra', url: 'https://example.test', partition: 'persist:custom' }] })
+  await f.save({ ...cfg, services: [...cfg.services, { id: 'extra', url: 'https://example.test', partition: 'persist:custom' }] })
   assertDenied(f.sessions.get('persist:custom'), 'notifications')
   assert.ok(f.steps.findIndex(s => s[0] === 'check' && s[1] === 'persist:custom') < f.steps.findIndex(s => s[0] === 'proxy' && s[1] === 'persist:custom'))
+})
+test('saving unchanged service transport does not reinstall policies or proxies', async t => {
+  const f = fixture(t)
+  const ses = f.sessions.get('persist:mm')
+  const installs = () => [ses.checkInstalls || 0, ses.requestInstalls || 0, ses.proxyInstalls || 0]
+  const initial = installs()
+  assert.equal(await f.save(f.get()), true)
+  assert.deepEqual(installs(), initial, 'same services: no policy/proxy calls')
+
+  const renamed = structuredClone(f.get())
+  renamed.services[0].name = 'Mattermost renamed'
+  assert.equal(await f.save(renamed), true)
+  assert.deepEqual(installs(), initial, 'name-only change: no policy/proxy calls')
+
+  const proxied = structuredClone(f.get())
+  proxied.services[0].proxy = 'http://127.0.0.1:19999'
+  assert.equal(await f.save(proxied), true)
+  assert.deepEqual(installs(), [initial[0] + 1, initial[1] + 1, initial[2] + 1], 'changed proxy: one reinstall for mm only')
+  assert.deepEqual([f.sessions.get('persist:tg').proxyInstalls || 0], [1], 'unchanged tg keeps its single startup proxy')
 })
 test('startup never imports the inert broker or ledger and never constructs native toasts', t => {
   const f = fixture(t)

@@ -306,7 +306,7 @@ const SERVICES = [
 const CORE_FUNCTIONS = [
   'initialSvcUrl', 'buildSection', 'activateTab', 'init', 'markServiceTabOpened',
   'enqueueLoad', 'pumpPreload', 'maxLiveViews', 'destroyPinView', 'trimPinViews',
-  'cloneConfigForSave', 'queueConfigSave', 'saveConfig',
+  'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig',
   'serviceMemoryPolicy', 'retireServiceView',
   'recreateServiceView', 'serviceIdleTick', 'serviceIdleWatch',
   'serviceMemoryGuardTick', 'serviceMemoryGuardWatch'
@@ -1256,7 +1256,7 @@ test('a later unsaved keystroke is never marked as saved by an earlier success',
   await titleCommit
   await flush()
 
-  assert.equal(pinOf(env).title, 'D', 'unsaved typing survives the earlier success')
+  assert.equal(pinOf(env).title, 'B', 'несохранённый ввод не становится подтверждённым')
   assert.equal(baselineOf(env).title, 'B', 'baseline records what actually reached config.json')
   assert.equal(fieldInput(host, 'title').value, 'D', 'the UI keeps the newer input')
 

@@ -168,47 +168,47 @@ function record(pid, mib, extra = {}) {
   return { pid, type: 'SENTINEL-TYPE-' + pid, name: 'SENTINEL-PROC-' + pid, creationTime: 1, cpu: { percentCPUUsage: 0 }, memory: { workingSetSize: mib * KIB }, ...extra }
 }
 
-test('serviceMemorySaver absent in an old config resolves to false', t => {
+test('serviceMemorySaver absent in an old config resolves to false', async t => {
   const f = fixture(t, good)
   assert.equal(f.get().serviceMemorySaver, false)
 })
 
-test('literal true and false survive validation, save and reload', t => {
+test('literal true and false survive validation, save and reload', async t => {
   const f = fixture(t, good)
-  assert.equal(f.save({ ...f.get(), serviceMemorySaver: true }), true)
+  assert.equal(await f.save({ ...f.get(), serviceMemorySaver: true }), true)
   assert.equal(f.get().serviceMemorySaver, true)
   assert.equal(JSON.parse(fs.readFileSync(f.target, 'utf8')).serviceMemorySaver, true)
   assert.equal(f.reload().serviceMemorySaver, true)
-  assert.equal(f.save({ ...f.get(), serviceMemorySaver: false }), true)
+  assert.equal(await f.save({ ...f.get(), serviceMemorySaver: false }), true)
   assert.equal(f.get().serviceMemorySaver, false)
   assert.equal(JSON.parse(fs.readFileSync(f.target, 'utf8')).serviceMemorySaver, false)
   assert.equal(f.reload().serviceMemorySaver, false)
 })
 
-test('non-boolean serviceMemorySaver values never enable the setting', t => {
+test('non-boolean serviceMemorySaver values never enable the setting', async t => {
   const f = fixture(t, good)
   for (const bad of ['true', 1, null, [], {}]) {
-    assert.throws(() => f.save({ ...f.get(), serviceMemorySaver: bad }), /Некорректный формат настроек/)
+    await assert.rejects(f.save({ ...f.get(), serviceMemorySaver: bad }), /Некорректный формат настроек/)
     assert.equal(fs.readFileSync(f.target, 'utf8'), good)
     assert.equal(f.get().serviceMemorySaver, false)
   }
 })
 
-test('non-boolean serviceMemorySaver on disk follows the malformed-config fallback', t => {
+test('non-boolean serviceMemorySaver on disk follows the malformed-config fallback', async t => {
   const broken = JSON.stringify({ services: [], pinned: [], serviceMemorySaver: 'true' })
   const f = fixture(t, broken)
   assert.equal(f.get().serviceMemorySaver, false)
-  assert.throws(() => f.save({ ...f.get(), theme: 'light' }))
+  await assert.rejects(f.save({ ...f.get(), theme: 'light' }))
   assert.equal(fs.readFileSync(f.target, 'utf8'), broken)
   assert.ok(f.notices.length)
 })
 
-test('unrelated config fields keep their exact existing behavior', t => {
+test('unrelated config fields keep their exact existing behavior', async t => {
   const f = fixture(t, good)
   // объект из vm-контекста: сравнение через JSON, как в tests/config-persistence.mjs
   assert.equal(JSON.stringify(f.get().future), JSON.stringify({ nested: ['keep'] }))
-  assert.throws(() => f.save({ ...f.get(), favPreviewVisible: 'false' }), /Некорректный формат настроек/)
-  assert.equal(f.save({ ...f.get(), theme: 'light', serviceMemorySaver: true }), true)
+  await assert.rejects(f.save({ ...f.get(), favPreviewVisible: 'false' }), /Некорректный формат настроек/)
+  assert.equal(await f.save({ ...f.get(), theme: 'light', serviceMemorySaver: true }), true)
   const saved = JSON.parse(fs.readFileSync(f.target, 'utf8'))
   assert.deepEqual(saved.future, { nested: ['keep'] })
   assert.equal(saved.theme, 'light')
@@ -216,35 +216,35 @@ test('unrelated config fields keep their exact existing behavior', t => {
   assert.equal(fs.readFileSync(f.target + '.bak', 'utf8'), good)
 })
 
-test('unknown legacy tgBackgroundIndex config data survives load save and reload unchanged', t => {
+test('unknown legacy tgBackgroundIndex config data survives load save and reload unchanged', async t => {
   const legacy = JSON.stringify({ services: [], pinned: [], tgBackgroundIndex: true })
   const f = fixture(t, legacy)
   assert.equal(f.get().tgBackgroundIndex, true)
-  assert.equal(f.save({ ...f.get(), theme: 'light' }), true)
+  assert.equal(await f.save({ ...f.get(), theme: 'light' }), true)
   assert.equal(JSON.parse(fs.readFileSync(f.target, 'utf8')).tgBackgroundIndex, true)
   assert.equal(f.reload().tgBackgroundIndex, true)
 })
 
-test('IPC sender checks stay in force for the new field', t => {
+test('IPC sender checks stay in force for the new field', async t => {
   const f = fixture(t, good)
   const guest = { sender: { getType: () => 'webview', getURL: () => 'https://example.test/' } }
   assert.throws(() => f.invoke('config:get', guest), /Unauthorized IPC sender/)
-  assert.throws(() => f.invoke('config:save', guest, { ...f.get(), serviceMemorySaver: true }), /Unauthorized IPC sender/)
+  await assert.rejects(f.invoke('config:save', guest, { ...f.get(), serviceMemorySaver: true }), /Unauthorized IPC sender/)
   assert.equal(fs.readFileSync(f.target, 'utf8'), good)
 })
 
 /* ---------- новые строгие булевы настройки жизненного цикла ---------- */
 
-test('old configs missing the three new lifecycle keys resolve all of them to false', t => {
+test('old configs missing the three new lifecycle keys resolve all of them to false', async t => {
   const f = fixture(t, good)
   assert.equal(f.get().serviceBackgroundThrottling, false)
   assert.equal(f.get().serviceIdleUnload, false)
   assert.equal(f.get().serviceMemoryGuard, false)
 })
 
-test('literal booleans of the new keys survive validation, save and reload', t => {
+test('literal booleans of the new keys survive validation, save and reload', async t => {
   const f = fixture(t, good)
-  assert.equal(f.save({ ...f.get(), serviceBackgroundThrottling: true, serviceIdleUnload: true, serviceMemoryGuard: true }), true)
+  assert.equal(await f.save({ ...f.get(), serviceBackgroundThrottling: true, serviceIdleUnload: true, serviceMemoryGuard: true }), true)
   const cfg = f.get()
   assert.equal(cfg.serviceBackgroundThrottling, true)
   assert.equal(cfg.serviceIdleUnload, true)
@@ -257,16 +257,16 @@ test('literal booleans of the new keys survive validation, save and reload', t =
   assert.equal(reloaded.serviceBackgroundThrottling, true)
   assert.equal(reloaded.serviceIdleUnload, true)
   assert.equal(reloaded.serviceMemoryGuard, true)
-  assert.equal(f.save({ ...f.get(), serviceIdleUnload: false }), true)
+  assert.equal(await f.save({ ...f.get(), serviceIdleUnload: false }), true)
   assert.equal(JSON.parse(fs.readFileSync(f.target, 'utf8')).serviceIdleUnload, false)
   assert.equal(f.reload().serviceIdleUnload, false)
 })
 
-test('non-boolean values of the new keys never reach disk', t => {
+test('non-boolean values of the new keys never reach disk', async t => {
   const f = fixture(t, good)
   for (const key of ['serviceBackgroundThrottling', 'serviceIdleUnload', 'serviceMemoryGuard']) {
     for (const bad of ['true', 'off', 1, 0, null, [], {}, [false], { enabled: true }]) {
-      assert.throws(() => f.save({ ...f.get(), [key]: bad }), /Некорректный формат настроек/)
+      await assert.rejects(f.save({ ...f.get(), [key]: bad }), /Некорректный формат настроек/)
     }
   }
   assert.equal(fs.readFileSync(f.target, 'utf8'), good)
@@ -276,18 +276,18 @@ test('non-boolean values of the new keys never reach disk', t => {
   assert.equal(cfg.serviceMemoryGuard, false)
 })
 
-test('non-boolean new key on disk follows the malformed-config fallback', t => {
+test('non-boolean new key on disk follows the malformed-config fallback', async t => {
   const broken = JSON.stringify({ services: [], pinned: [], serviceMemoryGuard: 'off' })
   const f = fixture(t, broken)
   assert.equal(f.get().serviceBackgroundThrottling, false)
   assert.equal(f.get().serviceIdleUnload, false)
   assert.equal(f.get().serviceMemoryGuard, false)
-  assert.throws(() => f.save({ ...f.get(), theme: 'light' }))
+  await assert.rejects(f.save({ ...f.get(), theme: 'light' }))
   assert.equal(fs.readFileSync(f.target, 'utf8'), broken)
   assert.ok(f.notices.length)
 })
 
-test('legacy serviceMemorySaver true stays valid, persisted and unlinked from the new controls', t => {
+test('legacy serviceMemorySaver true stays valid, persisted and unlinked from the new controls', async t => {
   const legacy = JSON.stringify({ services: [], pinned: [], serviceMemorySaver: true })
   const f = fixture(t, legacy)
   const cfg = f.get()
@@ -296,7 +296,7 @@ test('legacy serviceMemorySaver true stays valid, persisted and unlinked from th
   assert.equal(cfg.serviceIdleUnload, false)
   assert.equal(cfg.serviceMemoryGuard, false)
   // включение новой настройки не удаляет, не мигрирует и не «переносит» legacy-флаг
-  assert.equal(f.save({ ...cfg, serviceMemoryGuard: true }), true)
+  assert.equal(await f.save({ ...cfg, serviceMemoryGuard: true }), true)
   const saved = JSON.parse(fs.readFileSync(f.target, 'utf8'))
   assert.equal(saved.serviceMemorySaver, true)
   assert.equal(saved.serviceMemoryGuard, true)
@@ -310,7 +310,7 @@ test('legacy serviceMemorySaver true stays valid, persisted and unlinked from th
 
 /* ---------- поверхность IPC главного процесса ---------- */
 
-test('main removes trusted-input IPC and keeps config theme focus diagnostics and memory metrics', t => {
+test('main removes trusted-input IPC and keeps config theme focus diagnostics and memory metrics', async t => {
   const f = fixture(t, good)
   assert.deepEqual(f.channels().sort(), [
     'app:version', 'config:get', 'config:path', 'config:save',
@@ -333,7 +333,7 @@ test('removed input IPC channels reject shell and guest renderer attempts', asyn
 
 /* ---------- metrics IPC: только главный фрейм оболочки ---------- */
 
-test('service-memory:metrics rejects guest, shell subframe and foreign window senders', t => {
+test('service-memory:metrics rejects guest, shell subframe and foreign window senders', async t => {
   const f = fixture(t, good)
   const guestEvent = { sender: { getType: () => 'webview', getURL: () => 'https://mm.fixture.invalid/' } }
   const subframeEvent = { sender: f.shellSender, senderFrame: { url: f.shellFrame.url } }
@@ -348,7 +348,7 @@ test('service-memory:metrics rejects guest, shell subframe and foreign window se
 
 /* ---------- политика will-attach-webview ---------- */
 
-test('a validated attach keeps the shell-host policy and its security hardening', t => {
+test('a validated attach keeps the shell-host policy and its security hardening', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   const { ev, prefs } = attachWebview(f, host, MM, makeGuest(f, { pid: 4242, ses: f.sessionOf('persist:mm') }))
@@ -368,7 +368,7 @@ test('a validated attach keeps the shell-host policy and its security hardening'
 
 /* ---------- жизненный цикл привязки guest↔сервис ---------- */
 
-test('a guest is attributed only through exact main-owned session identity, never the declared partition', t => {
+test('a guest is attributed only through exact main-owned session identity, never the declared partition', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 700)])
@@ -380,7 +380,7 @@ test('a guest is attributed only through exact main-owned session identity, neve
   assert.equal(res.totalMiB, 1000)
 })
 
-test('an abandoned validated attach never poisons the next real guest', t => {
+test('an abandoned validated attach never poisons the next real guest', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 700)])
@@ -399,7 +399,7 @@ test('an abandoned validated attach never poisons the next real guest', t => {
   assert.equal(res.totalMiB, 1000)
 })
 
-test('repeated abandoned attachments do not shift later associations', t => {
+test('repeated abandoned attachments do not shift later associations', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 700)])
@@ -414,7 +414,7 @@ test('repeated abandoned attachments do not shift later associations', t => {
   assert.equal(res.totalMiB, 1000)
 })
 
-test('a guest without a session identity is safely omitted and never restarts metric collection', t => {
+test('a guest without a session identity is safely omitted and never restarts metric collection', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 50)])
@@ -430,7 +430,7 @@ test('a guest without a session identity is safely omitted and never restarts me
   assert.equal(f.metricsReads(), 1)
 })
 
-test('an ambiguous session shared by two configured services leaves the guest unattributed', t => {
+test('an ambiguous session shared by two configured services leaves the guest unattributed', async t => {
   const f = fixture(t, duplicatePartitionServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300)])
@@ -441,7 +441,7 @@ test('an ambiguous session shared by two configured services leaves the guest un
   assert.equal(res.totalMiB, 300)
 })
 
-test('guest URLs titles and renderer-supplied claims never influence the association', t => {
+test('guest URLs titles and renderer-supplied claims never influence the association', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 700)])
@@ -456,7 +456,7 @@ test('guest URLs titles and renderer-supplied claims never influence the associa
   assert.equal(res.totalMiB, 1000)
 })
 
-test('denied unattached unknown or broken guests never appear in the snapshot', t => {
+test('denied unattached unknown or broken guests never appear in the snapshot', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 700), record(102, 900), record(103, 950), record(104, 800)])
@@ -484,7 +484,7 @@ test('denied unattached unknown or broken guests never appear in the snapshot', 
   assert.equal(res.totalMiB, 3650)
 })
 
-test('a service reports the largest of its mapped guests exactly once', t => {
+test('a service reports the largest of its mapped guests exactly once', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 700), record(102, 50), record(7, 32)])
@@ -498,7 +498,7 @@ test('a service reports the largest of its mapped guests exactly once', t => {
   assert.equal(res.totalMiB, 1082)
 })
 
-test('a mapped guest disappears once its service leaves the config', t => {
+test('a mapped guest disappears once its service leaves the config', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
@@ -506,7 +506,7 @@ test('a mapped guest disappears once its service leaves the config', t => {
   assert.equal(f.metrics().services.length, 1)
   const cfg = JSON.parse(JSON.stringify(f.get()))
   cfg.services = cfg.services.filter(s => s.id !== 'mm')
-  assert.equal(f.save(cfg), true)
+  assert.equal(await f.save(cfg), true)
   const res = f.metrics()
   assert.equal(JSON.stringify(res.services), '[]')
   assert.equal(res.totalMiB, 96)
@@ -514,7 +514,7 @@ test('a mapped guest disappears once its service leaves the config', t => {
 
 /* ---------- форма ответа и санитизация ---------- */
 
-test('metrics response carries exactly the sanitized shape and no identity', t => {
+test('metrics response carries exactly the sanitized shape and no identity', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(4242, 512), record(7, 50)])
@@ -535,7 +535,7 @@ test('metrics response carries exactly the sanitized shape and no identity', t =
 
 /* ---------- единицы KiB, выбор метрики, пороги и дубликаты ---------- */
 
-test('KiB metric values report exact MiB with no factor-1024 underreporting', t => {
+test('KiB metric values report exact MiB with no factor-1024 underreporting', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 4242, ses: f.sessionOf('persist:mm') }))
@@ -550,7 +550,7 @@ test('KiB metric values report exact MiB with no factor-1024 underreporting', t 
   assert.equal(f.metrics().totalMiB, 0)
 })
 
-test('privateBytes is preferred over workingSetSize and an exact zero is valid', t => {
+test('privateBytes is preferred over workingSetSize and an exact zero is valid', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
@@ -568,7 +568,7 @@ test('privateBytes is preferred over workingSetSize and an exact zero is valid',
   assert.equal(res.totalMiB, 200)
 })
 
-test('missing invalid or negative privateBytes falls back to workingSetSize and fabricates nothing', t => {
+test('missing invalid or negative privateBytes falls back to workingSetSize and fabricates nothing', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
@@ -588,7 +588,7 @@ test('missing invalid or negative privateBytes falls back to workingSetSize and 
   assert.equal(res.totalMiB, 1050)
 })
 
-test('KiB amounts floor to integer MiB and prove the 1536/3072 thresholds exactly', t => {
+test('KiB amounts floor to integer MiB and prove the 1536/3072 thresholds exactly', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 4242, ses: f.sessionOf('persist:mm') }))
@@ -620,7 +620,7 @@ test('KiB amounts floor to integer MiB and prove the 1536/3072 thresholds exactl
   assert.equal(res.totalMiB, 3071)
 })
 
-test('duplicate PID records are counted once and never double the total', t => {
+test('duplicate PID records are counted once and never double the total', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 500, ses: f.sessionOf('persist:mm') }))
@@ -639,7 +639,7 @@ test('duplicate PID records are counted once and never double the total', t => {
   assert.equal(res.totalMiB, 150)
 })
 
-test('invalid negative or missing PID and memory records fabricate nothing', t => {
+test('invalid negative or missing PID and memory records fabricate nothing', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 700, ses: f.sessionOf('persist:mm') }))
@@ -663,7 +663,7 @@ test('invalid negative or missing PID and memory records fabricate nothing', t =
   assert.deepEqual(JSON.parse(JSON.stringify(res)), { services: [{ id: 'mm', memoryMiB: 64 }], totalMiB: 64 })
 })
 
-test('metrics stays a safe empty snapshot when getAppMetrics fails or returns junk', t => {
+test('metrics stays a safe empty snapshot when getAppMetrics fails or returns junk', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))

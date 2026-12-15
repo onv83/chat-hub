@@ -92,7 +92,7 @@ before(async () => {
     document.body.style.overflow = 'visible';`)
 
   const functions = [
-    'cloneConfigForSave', 'queueConfigSave', 'saveConfig', 'showAnnotationDialog', 'closeAllRowMenus',
+    'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'showAnnotationDialog', 'closeAllRowMenus',
     'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection',
     'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePin', 'applyFavouriteDensity',
     'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows',
