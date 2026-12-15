@@ -15,6 +15,16 @@ import './virtualized.mjs'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SRC = readFileSync(path.join(ROOT, 'renderer.js'), 'utf8')
 
+// Зависимости единого вердикта выгрузки: табличные тесты и mcpReportLines
+// исполняют реальные функции renderer.js, а не их копии.
+const MCP_VERDICT_FUNCTIONS = [
+  'mcpProblemSeverity', 'mcpReportProblemChats', 'mcpReportExtraErrors', 'mcpCodeTally',
+  'mcpIsProofCode', 'mcpReportProofNote', 'mcpReportLimitValue', 'mcpReportMessages',
+  'mcpChatReasonText', 'mcpErrorExplanation', 'mcpFormatDuration',
+  'mcpReportFileCheck', 'mcpMergeFileOutcomes', 'mcpReportVerdict'
+]
+const MCP_REPORT_FUNCTIONS = ['mcpReportLines', ...MCP_VERDICT_FUNCTIONS]
+
 function extractFunction(name) {
   const re = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\([^)]*\\)\\s*\\{')
   const m = re.exec(SRC)
@@ -2500,9 +2510,10 @@ function mcpPanel(cfg = {}, hub = {}) {
   const ctx = sandbox([
     'saveConfig', 'queueConfigSave', 'cloneConfigForSave',
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
-    'mcpExportBlockedReason', 'mcpReportLines', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
+    'mcpExportBlockedReason', ...MCP_REPORT_FUNCTIONS, 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
     'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'mcpOpenDirErrorText',
     'mcpConnectorErrorText', 'mcpConnectorActionLine',
+    'mcpReportSummaryLine', 'mcpReportLimitInfo', 'mcpRetryMergeNote', 'mcpAppendRetryErrors', 'mcpVerdictStyle', 'mcpChatIsOk',
     'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend', 'mcpProgressReplaceLast', 'mcpProgressPush',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpRenderRunResult', 'mcpSyncRunControls',
     'renderMcpSettings', 'refreshMcpConnectorStatuses', 'initMcpSettings'
@@ -3921,7 +3932,7 @@ test('MCP: отчёт по MAX без окна даёт ровно одну че
 
 test('MCP: человеческий текст ошибки MAX одинаков и в чистом mcpReportLines', () => {
   const line = 'Окно MAX не открыто или сеанс завершён — запустите Start-MAX-Window.cmd и войдите'
-  const ctx = sandbox(['mcpReportLines', 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText', 'mcpBaseName', 'mcpErrorExplanation'])
+  const ctx = sandbox([...MCP_REPORT_FUNCTIONS, 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText', 'mcpBaseName'])
   const lines = ctx.mcpReportLines({
     ok: true, files: [],
     chats: [{ service: 'max', status: 'error', code: 'NO_CDP' }, { service: 'max', status: 'error', code: 'HEADER_MISMATCH' }],
@@ -4734,22 +4745,175 @@ test('MCP renderer: 40 одинаковых подписей connector_stderr д
 // Чистые mcpReportLines + карта «пин → название» из state.cfg.pinned.
 function mcpReportLineCtx(pinned = []) {
   return sandbox([
-    'mcpReportLines', 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText',
-    'mcpBaseName', 'mcpErrorExplanation'
+    ...MCP_REPORT_FUNCTIONS, 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText',
+    'mcpBaseName'
   ], { state: { cfg: { pinned } } })
 }
 
-test('MCP отчёт: файлы без ошибок — «Готово: файлов N, сообщений M»', () => {
+// Контекст единого вердикта и мёржа повтора: реальные функции renderer.js.
+function mcpVerdictCtx() {
+  return sandbox([...MCP_VERDICT_FUNCTIONS, 'normalizeMcpPinIds', 'mcpChatIsOk', 'mergeRetryReport'])
+}
+
+test('MCP вердикт: таблица состояний — ok/complete, пропуск, лимит, частичный повтор', () => {
+  const ctx = mcpVerdictCtx()
+  const file = path => ({ project: '14544', path, count: 3 })
+  const outcome = (path, readback = 'verified') => ({ path, writeStatus: 'committed', readback })
+  const baseRetry = {
+    ok: false, complete: false, truncated: true,
+    files: [file('C:/out/a.md'), file('C:/out/b.md')],
+    chats: [
+      { pinId: 'p1', service: 'mm', status: 'ok', complete: true, count: 3 },
+      { pinId: 'p2', service: 'mm', status: 'error', code: 'CHAT_NOT_FOUND', complete: false, count: 0 }
+    ],
+    fileOutcomes: [outcome('C:/out/a.md'), outcome('C:/out/b.md')],
+    errors: [{ code: 'CHAT_NOT_FOUND', message: 'нет чата' }]
+  }
+  const retryPart = {
+    ok: true, complete: true, truncated: false,
+    files: [file('C:/out/c.md')],
+    chats: [{ pinId: 'p2', service: 'mm', status: 'ok', complete: true, count: 4 }],
+    fileOutcomes: [outcome('C:/out/c.md')],
+    errors: []
+  }
+  const cases = [
+    {
+      name: 'ok=true, complete=false, truncated=true',
+      report: {
+        ok: true, complete: false, truncated: true,
+        files: [file('C:/out/a.md')],
+        chats: [{ service: 'mm', status: 'ok', complete: false, count: 3 }],
+        fileOutcomes: [outcome('C:/out/a.md')],
+        errors: []
+      },
+      state: 'unproven', level: 'warn',
+      includes: 'полнота истории не подтверждена',
+      excludes: 'Выгружено полностью'
+    },
+    {
+      name: 'частичный пропуск',
+      report: {
+        ok: true, complete: false, truncated: true,
+        files: [file('C:/out/a.md')],
+        chats: [
+          { service: 'mm', status: 'ok', complete: true, count: 3 },
+          { service: 'mm', status: 'skipped', code: 'no_messages', count: 0 }
+        ],
+        fileOutcomes: [outcome('C:/out/a.md')],
+        errors: []
+      },
+      state: 'skipped', level: 'warn',
+      includes: 'пропущено чатов 1',
+      excludes: 'Выгружено полностью'
+    },
+    {
+      name: 'штатный лимит пользователя',
+      report: {
+        ok: true, complete: false, truncated: true,
+        files: [file('C:/out/a.md')],
+        chats: [{
+          service: 'mm', status: 'ok', complete: false, limited: true,
+          messageLimit: 200, code: 'CHAT_MESSAGE_LIMIT', count: 3
+        }],
+        fileOutcomes: [outcome('C:/out/a.md')],
+        errors: []
+      },
+      state: 'limit', level: 'ok',
+      includes: 'до лимита 200 сообщений на чат',
+      excludes: 'Выгружено полностью'
+    },
+    {
+      name: 'complete=true, но файл не подтверждён',
+      report: {
+        ok: true, complete: true, truncated: false,
+        files: [file('C:/out/a.md')],
+        chats: [{ service: 'mm', status: 'ok', complete: true, count: 3 }],
+        fileOutcomes: [outcome('C:/out/a.md', 'failed')],
+        errors: []
+      },
+      state: 'error', level: 'error',
+      includes: 'файлов не подтверждены',
+      excludes: 'Выгружено полностью'
+    },
+    {
+      name: 'успешный повтор только части файлов',
+      make: () => ctx.mergeRetryReport(baseRetry, retryPart, ['p2']),
+      state: 'verified', level: 'ok',
+      includes: 'Выгружено полностью: 3 файлов',
+      excludes: 'полнота истории не подтверждена',
+      after: merged => {
+        assert.equal(merged.complete, true, 'complete пересчитан по объединённым исходам');
+        assert.equal(merged.truncated, false);
+        assert.deepEqual([...merged.fileOutcomes].map(item => item.path), ['C:/out/a.md', 'C:/out/b.md', 'C:/out/c.md']);
+      }
+    }
+  ]
+  for (const item of cases) {
+    const report = item.make ? item.make() : item.report
+    const verdict = ctx.mcpReportVerdict(report)
+    assert.equal(verdict.state, item.state, item.name + ': состояние')
+    assert.equal(verdict.level, item.level, item.name + ': уровень')
+    assert.match(verdict.text, new RegExp(item.includes), item.name + ': текст')
+    assert.equal(verdict.text.includes(item.excludes), false, item.name + ': запрещённая формулировка')
+    if (item.after) item.after(report)
+  }
+  // Повтор не должен наследовать complete=true: старый неподтверждённый файл
+  // остаётся в объединённых исходах и запрещает «Выгружено полностью».
+  const mergedBad = ctx.mergeRetryReport({
+    ...baseRetry,
+    fileOutcomes: [outcome('C:/out/a.md', 'failed'), outcome('C:/out/b.md')]
+  }, retryPart, ['p2'])
+  assert.equal(mergedBad.complete, false)
+  assert.equal(ctx.mcpReportVerdict(mergedBad).text.includes('Выгружено полностью'), false)
+})
+
+test('MCP панель: заголовок и подробности берут один и тот же вердикт', () => {
+  const doc = mcpDocument()
+  const host = doc.createElement('div')
+  const ctx = sandbox([
+    ...MCP_REPORT_FUNCTIONS, 'mcpEl', 'renderMcpReport', 'mcpAppendRetryErrors', 'mcpRetryMergeNote',
+    'mcpReportSummaryLine', 'mcpReportLimitInfo', 'mcpVerdictStyle', 'mcpChatIsOk', 'mcpServiceName',
+    'mcpBaseName', 'mcpChatStatusText', 'mcpCoverageText'
+  ], { document: doc, state: { cfg: { pinned: [] } } })
+  const report = {
+    ok: true, complete: false, truncated: true,
+    files: [{ project: '14544', path: 'C:/out/a.md', count: 3 }],
+    fileOutcomes: [{ path: 'C:/out/a.md', writeStatus: 'committed', readback: 'verified' }],
+    chats: [{ pinId: 'p1', service: 'mm', status: 'ok', complete: false, count: 3 }],
+    errors: []
+  }
+  ctx.renderMcpReport(host, report)
+  const verdict = ctx.mcpReportVerdict(report)
+  const header = host.querySelector('#mcp-verdict')
+  assert.ok(header, 'заголовок отрисован')
+  assert.equal(header.textContent, verdict.text)
+  assert.equal(header.className, 'mcp-verdict mcp-verdict-warn')
+  assert.equal(header.textContent.includes('Выгружено полностью'), false)
+  const details = host.querySelector('#mcp-report-details')
+  assert.ok(details, 'подробности отрисованы')
+  assert.notEqual(details.open, true)
+  const first = details.querySelector('#mcp-report-full').children[0]
+  assert.equal(first.textContent, verdict.detail)
+  assert.match(first.textContent, /полнота истории не подтверждена/)
+})
+
+test('MCP отчёт: файлы без ошибок — «Готово» и подтверждение проверки файлов', () => {
   const ctx = mcpReportLineCtx()
+  const path = 'C:\\out\\14544.md'
   const lines = ctx.mcpReportLines({
     ok: true,
-    files: [{ project: '14544', path: 'C:\\out\\14544.md', count: 12 }],
-    chats: [{ pinId: 'p1', service: 'mm', status: 'ok', coverage: 'full', count: 12, undated: 0 }],
+    complete: true,
+    truncated: false,
+    files: [{ project: '14544', path, count: 12 }],
+    fileOutcomes: [{ path, writeStatus: 'committed', readback: 'verified' }],
+    chats: [{ pinId: 'p1', service: 'mm', status: 'ok', code: null, complete: true, coverage: 'full', count: 12, undated: 0 }],
     errors: []
   })
-  assert.equal(lines[0], 'Готово: файлов 1, сообщений 12')
+  assert.equal(lines[0], 'Готово: файлов 1, сообщений 12 — файлы записаны и проверены.')
   assert.equal(lines.some(line => /Проблемные чаты/.test(line)), false, 'проблемного блока нет')
   assert.equal(lines.some(line => /^Пропущено:/.test(line)), false, 'строки пропусков нет')
+  assert.equal(lines.some(line => /^Выгружено полностью/.test(line)), false, 'в подробностях нет второго вердикта')
+  assert.equal(lines.some(line => line.startsWith('Диагностика вердикта:')), true)
 })
 
 test('MCP отчёт MAX: строка DOM-диагностики печатается один раз и только при наличии diag', () => {
@@ -4890,8 +5054,8 @@ test('MCP отчёт: pinId без пина в конфиге — «пин <id>�
 
   // Контекст вообще без state: функция не должна падать на отсутствии конфига.
   const bare = sandbox([
-    'mcpReportLines', 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText',
-    'mcpBaseName', 'mcpErrorExplanation'
+    ...MCP_REPORT_FUNCTIONS, 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText',
+    'mcpBaseName'
   ])
   const bareLines = bare.mcpReportLines({
     ok: false,
@@ -6911,7 +7075,7 @@ test('MCP отчёт: проверка по сервисам считает ок
   const state = { cfg: { pinned: [
     { id: 't1', serviceId: 'tg' }, { id: 't2', serviceId: 'tg' }, { id: 'm1', serviceId: 'mm' }
   ] } }
-  const ctx = sandbox(['mcpReportLines', 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText', 'mcpBaseName', 'mcpErrorExplanation'], { state })
+  const ctx = sandbox([...MCP_REPORT_FUNCTIONS, 'mcpServiceName', 'mcpChatStatusText', 'mcpCoverageText', 'mcpBaseName'], { state })
   const lines = ctx.mcpReportLines({
     ok: true,
     files: [{ project: 'p', path: 'C:/out/p_1.md', count: 2 }],

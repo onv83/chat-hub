@@ -10604,6 +10604,34 @@ function mcpCoverageText(coverage) {
   return coverage ? String(coverage) : '—'
 }
 
+// Человеческая причина по коду чата. Общая для подробного отчёта и вердикта:
+// один и тот же код не должен объясняться в двух местах по-разному.
+// SWITCH_TIMEOUT несёт detail от моста: «ожидался … открыт …» отвечает на
+// вопрос, почему чат не переключился.
+function mcpChatReasonText(chat) {
+  const code = chat && chat.code ? String(chat.code) : ''
+  if (code === 'SWITCH_TIMEOUT') {
+    const detail = chat && chat.detail && typeof chat.detail === 'object' ? chat.detail : null
+    const expected = detail && detail.expected ? String(detail.expected) : ''
+    const actual = detail && detail.actual ? String(detail.actual) : ''
+    if (expected && actual) return 'ожидался «' + expected + '», открыт «' + actual + '»'
+    return 'чат не открылся за отведённое время'
+  }
+  if (code === 'CHAT_NOT_FOUND') return 'не найден среди избранных чатов'
+  if (code === 'TG_VIEW_NOT_READY') return 'вкладка Telegram не загрузилась — откройте её и повторите выгрузку'
+  if (code === 'TG_VIEW_MISSING') return 'нет вкладки Telegram — добавьте сервис в настройках'
+  if (code === 'TG_VIEW_FROZEN') return 'вкладка Telegram не отвечает — перезагрузите её и повторите выгрузку'
+  if (code === 'TG_CLICK_UNSUPPORTED') return 'эта сборка ChatHub не умеет нажимать строку Telegram — нужна полная сборка'
+  if (code === 'TG_CLICK_FAILED') return 'не удалось нажать строку Telegram — откройте вкладку и повторите'
+  if (code === 'ROW_NOT_VISIBLE') return 'строка чата есть, но не отрисована — прокрутите список Telegram'
+  if (code === 'MULTIPLE_CHATS') return 'несколько избранных чатов с таким названием'
+  if (code === 'TOKEN_MISSING') return 'нет токена Яндекса в Windows SecretStore'
+  if (code === 'no_messages') return 'нет сообщений за период'
+  if (code === 'bad_project') return 'не задан проект'
+  if (code === 'adapter_missing') return 'нет адаптера сервиса'
+  return ''
+}
+
 // Итог отчёта — три исхода вместо двух: полный успех, частичный успех (файлы
 // записаны, но часть чатов не выгрузилась) и провал. Мост ставит ok:false при
 // любой ошибке чата, поэтому сам ok ещё не отвечает на вопрос «есть ли файлы».
@@ -10640,37 +10668,11 @@ function mcpReportLines(report) {
     return 'пин ' + pinId
   }
 
-  // Человеческая причина по коду чата. SWITCH_TIMEOUT несёт detail от моста:
-  // «ожидался … открыт …» отвечает на вопрос, почему чат не переключился.
-  const reasonOf = chat => {
-    const code = chat && chat.code ? String(chat.code) : ''
-    if (code === 'SWITCH_TIMEOUT') {
-      const detail = chat && chat.detail && typeof chat.detail === 'object' ? chat.detail : null
-      const expected = detail && detail.expected ? String(detail.expected) : ''
-      const actual = detail && detail.actual ? String(detail.actual) : ''
-      if (expected && actual) return 'ожидался «' + expected + '», открыт «' + actual + '»'
-      return 'чат не открылся за отведённое время'
-    }
-    if (code === 'CHAT_NOT_FOUND') return 'не найден среди избранных чатов'
-    if (code === 'TG_VIEW_NOT_READY') return 'вкладка Telegram не загрузилась — откройте её и повторите выгрузку'
-    if (code === 'TG_VIEW_MISSING') return 'нет вкладки Telegram — добавьте сервис в настройках'
-    if (code === 'TG_VIEW_FROZEN') return 'вкладка Telegram не отвечает — перезагрузите её и повторите выгрузку'
-    if (code === 'TG_CLICK_UNSUPPORTED') return 'эта сборка ChatHub не умеет нажимать строку Telegram — нужна полная сборка'
-    if (code === 'TG_CLICK_FAILED') return 'не удалось нажать строку Telegram — откройте вкладку и повторите'
-    if (code === 'ROW_NOT_VISIBLE') return 'строка чата есть, но не отрисована — прокрутите список Telegram'
-    if (code === 'MULTIPLE_CHATS') return 'несколько избранных чатов с таким названием'
-    if (code === 'TOKEN_MISSING') return 'нет токена Яндекса в Windows SecretStore'
-    if (code === 'no_messages') return 'нет сообщений за период'
-    if (code === 'bad_project') return 'не задан проект'
-    if (code === 'adapter_missing') return 'нет адаптера сервиса'
-    return ''
-  }
+  // Человеческая причина по коду чата — общая функция mcpChatReasonText.
+  const reasonOf = mcpChatReasonText
 
   const problemChats = chats.filter(chat => chat && chat.status === 'error')
   const skippedChats = chats.filter(chat => chat && chat.status === 'skipped')
-  // Пустой чат за период — не проблема: только такие пропуски не делают
-  // выгрузку частичной.
-  const meaningfulSkips = skippedChats.filter(chat => chat && String(chat.code || '') !== 'no_messages')
 
   // Ошибки, уже показанные строкой проблемного чата, второй раз не печатаем:
   // у чата есть название, у дубля — только код. Остаются ошибки записи файлов.
@@ -10688,26 +10690,11 @@ function mcpReportLines(report) {
     if (code || message) extraErrors.push('Ошибка: ' + [code, message].filter(Boolean).join(' — '))
   }
 
-  const messages = chats.reduce((sum, chat) => sum + (Number.isFinite(chat && chat.count) ? chat.count : 0), 0)
   const lines = []
-  if (!files.length) {
-    // Файлов ноль — провал; причина обязана быть видна, иначе «повторите» ничего
-    // не подсказывает.
-    const reasonCode = (problemChats[0] && problemChats[0].code) || (errors[0] && errors[0].code) || topCode
-    const reason = reasonCode
-      ? (reasonOf(problemChats[0]) || mcpErrorExplanation(String(reasonCode)))
-      : (skippedChats.length ? 'Все чаты пропущены: за период нет сообщений.' : 'Файлы не созданы.')
-    lines.push(reasonCode
-      ? 'Выгрузка не выполнена: ' + reasonCode + ' — ' + reason
-      : 'Выгрузка не выполнена. ' + reason)
-  } else if (report.truncated === true && !problemChats.length && !extraErrors.length && !meaningfulSkips.length) {
-    lines.push('Файлов ' + files.length + ', сообщений ' + messages + '; полнота истории не подтверждена.')
-  } else if (problemChats.length || extraErrors.length || meaningfulSkips.length) {
-    lines.push('Выгружено частично: файлов ' + files.length + ', сообщений ' + messages +
-      '; проблемных чатов ' + problemChats.length)
-  } else {
-    lines.push('Готово: файлов ' + files.length + ', сообщений ' + messages)
-  }
+  // Первая строка подробного отчёта — тот же вердикт, что и в заголовке панели:
+  // состояния «проверено», «до лимита», «полнота не подтверждена», «пропущено».
+  const verdict = mcpReportVerdict(report)
+  lines.push(verdict.detail)
 
   // Перечень проблем — по названию чата, а не только по коду: так его ищут в «Избранном».
   if (problemChats.length) {
@@ -10831,7 +10818,9 @@ function mcpReportLines(report) {
   }
   if (undated > 0) lines.push('Сообщений без даты: ' + undated + '. Они сохранены, но их время неизвестно.')
   if (files.length && chats.some(chat => chat && chat.service === 'tg')) lines.push('Telegram: файлы изображений не выгружаются; обнаруженное фото без текста отмечается в MD.')
-  if (incomplete) lines.push('Полнота истории не подтверждена или выгрузка прервана; сведения о тредах, вложениях и типах проверяйте в отчёте.')
+  if (incomplete && verdict.state !== 'verified' && verdict.state !== 'limit') {
+    lines.push('Полнота истории не подтверждена или выгрузка прервана; сведения о тредах, вложениях и типах проверяйте в отчёте.')
+  }
   // Окно MAX могло быть закрыто или сеанс завершён: один совет на весь отчёт,
   // а не повтор человеческой строки на каждый чат.
   const maxWindowDown = chats.some(chat => chat && chat.service === 'max' &&
@@ -10842,6 +10831,9 @@ function mcpReportLines(report) {
   // Ошибки без своего чата (например, запись файла): отдельная строка, чтобы
   // не потерять причину и не смешать её с перечнем проблемных чатов.
   for (const line of extraErrors) lines.push(line)
+  // Диагностика вердикта — в свёрнутом полном отчёте, а не в заголовке:
+  // состояние и три источника истины (ok/complete/truncated) видно при разборе.
+  if (verdict.diagnostics) lines.push(verdict.diagnostics)
   return lines
 }
 
@@ -10977,15 +10969,28 @@ function mergeRetryReport(baseReport, retryReport, pinIds) {
     errors = mergeItems(errors, [{ code: retry.code || 'EXPORT_FAILED', message: retry.message || '' }])
   }
 
+  // Исходы записи объединяются по path: retry-запись заменяет прежнюю, файлы
+  // базового прогона сохраняют свой readback. Итог повтора пересчитывается из
+  // объединённых исходов, а не наследуется из retry-отчёта: иначе complete=true
+  // от одного успешного файла выдал бы за проверку всю выгрузку.
+  const mergedFileOutcomes = mcpMergeFileOutcomes(base.fileOutcomes, retry.fileOutcomes)
+  const mergedFileCheck = mcpReportFileCheck({ files, fileOutcomes: mergedFileOutcomes })
+  const mergedCancelled = retry.cancelled === true
+  const mergedComplete = !mergedCancelled && mergedChats.length > 0 && errors.length === 0 &&
+    mergedChats.every(chat => chat && chat.status === 'ok' && chat.complete === true) &&
+    files.length > 0 && mergedFileCheck.complete
   const merged = Object.assign({}, base, retry, {
     chats: mergedChats,
     files,
     errors,
+    fileOutcomes: mergedFileOutcomes,
     warnings: mergeItems(Array.isArray(base.warnings) ? base.warnings : [], Array.isArray(retry.warnings) ? retry.warnings : []),
     notes: mergeItems(Array.isArray(base.notes) ? base.notes : [], Array.isArray(retry.notes) ? retry.notes : []),
-    ok: files.length > 0 && !mergedChats.some(chat => chat && chat.status === 'error') && errors.length === 0,
-    truncated: errors.length > 0 || mergedChats.length === 0 ||
-      mergedChats.some(chat => chat && chat.complete !== true)
+    ok: !mergedCancelled && files.length > 0 && !mergedChats.some(chat => chat && chat.status === 'error') && errors.length === 0,
+    complete: mergedComplete,
+    truncated: !mergedComplete,
+    cancelled: mergedCancelled,
+    code: mergedCancelled ? (retry.code || 'EXPORT_CANCELLED') : null
   })
   // Machine-readable requested-проекция: тоже заменяем записи повторённых
   // pinId, чтобы полный отчёт не терял остальные чаты.
@@ -11130,11 +11135,68 @@ function mcpReportLimitInfo(report) {
     limited.length + (omitted > 0 ? ', не вошло сообщений ' + omitted : '') + '. Это не ошибка.'
 }
 
-// Уровень вердикта и его текст. report.ok сам по себе не годится: мост ставит
-// ok:false при любой ошибке чата, даже когда файлы записаны.
+// Проверка записи файлов по отчёту: «полностью» можно говорить только тогда,
+// когда на каждый файл есть исход fileOutcomes с readback=verified. Отчёт без
+// fileOutcomes (старый мост или синтетика) доказательством записи не считается.
+function mcpReportFileCheck(report) {
+  const files = report && Array.isArray(report.files) ? report.files : []
+  const outcomes = report && Array.isArray(report.fileOutcomes) ? report.fileOutcomes : []
+  const byPath = new Map()
+  for (const outcome of outcomes) {
+    const path = outcome && typeof outcome.path === 'string' ? outcome.path : ''
+    if (path) byPath.set(path, outcome)
+  }
+  let verified = 0
+  let failed = 0
+  let missing = 0
+  for (const file of files) {
+    const path = file && typeof file.path === 'string' ? file.path : ''
+    const outcome = path ? byPath.get(path) : null
+    if (!outcome) { missing += 1; continue }
+    if (outcome.readback === 'verified') verified += 1
+    else failed += 1
+  }
+  return {
+    total: files.length,
+    outcomes: outcomes.length,
+    verified,
+    failed,
+    missing,
+    complete: files.length > 0 && outcomes.length === files.length && verified === files.length
+  }
+}
+
+// Объединённые исходы записи для повтора: запись по тому же пути заменяется
+// новой, остальные файлы сохраняют свой прежний readback. Итог повтора нельзя
+// считать по одному retry-отчёту: в нём нет исходов файлов базового прогона.
+function mcpMergeFileOutcomes(base, retry) {
+  const merged = []
+  const index = new Map()
+  const add = outcome => {
+    const path = outcome && typeof outcome.path === 'string' ? outcome.path : ''
+    if (!path) { merged.push(outcome); return }
+    if (index.has(path)) merged[index.get(path)] = outcome
+    else { index.set(path, merged.length); merged.push(outcome) }
+  }
+  for (const outcome of Array.isArray(base) ? base : []) add(outcome)
+  for (const outcome of Array.isArray(retry) ? retry : []) add(outcome)
+  return merged
+}
+
+// Единый вердикт выгрузки. Заголовок панели, первая строка подробного отчёта и
+// диагностика берут state/label/text/detail/note отсюда, а не считают исход
+// заново. Явные состояния: verified («файлы записаны и проверены»), limit
+// («достигнут лимит» — штатный лимит пользователя, не ошибка), unproven
+// («полнота истории не подтверждена»), skipped («пропущено»), cancelled
+// («отменено»), error («ошибка»). report.ok сам по себе не доказательство:
+// мост ставит ok:true и при complete=false/truncated=true.
 function mcpReportVerdict(report) {
   if (!report || typeof report !== 'object') {
-    return { level: 'error', text: 'Отчёт не получен.', note: '' }
+    return {
+      state: 'nodata', label: 'нет данных', level: 'error',
+      text: 'Отчёт не получен.', detail: 'Отчёт не получен.', note: '',
+      diagnostics: 'Диагностика вердикта: нет данных отчёта.'
+    }
   }
   const files = Array.isArray(report.files) ? report.files : []
   const chats = Array.isArray(report.chats) ? report.chats : []
@@ -11144,58 +11206,145 @@ function mcpReportVerdict(report) {
   const extra = mcpReportExtraErrors(report)
   const topCode = typeof report.code === 'string' ? report.code : ''
   const total = chats.length || (problems.length + extra.length)
+  const messages = mcpReportMessages(report)
+  const limit = mcpReportLimitValue(report)
+  const fileCheck = mcpReportFileCheck(report)
+  const skipped = chats.filter(chat => chat && chat.status === 'skipped')
+  const limitCode = chat => {
+    const code = chat && chat.code ? String(chat.code) : ''
+    return code === 'CHAT_MESSAGE_LIMIT' || code === 'TG_MESSAGE_LIMIT'
+  }
+  const limited = chats.filter(chat => chat && (chat.limited === true || limitCode(chat)))
+  const nonComplete = chats.filter(chat => !(chat && chat.status === 'ok' && chat.complete === true))
+  // Неполнота, которую нельзя объяснить штатным лимитом пользователя.
+  const nonCompleteUnlimited = nonComplete.filter(chat => !(chat && chat.limited === true) && !limitCode(chat))
+  const cancelled = report.cancelled === true || topCode === 'EXPORT_CANCELLED'
+  const proof = mcpReportProofNote(report)
   // Длительность известна после завершения прогона (report.durationMs): суффикс
-  // добавляется в конец любого вердикта, прежний текст не меняется.
+  // добавляется в конец заголовка, detail остаётся короткой строкой отчёта.
   const spent = Number.isFinite(report.durationMs) && report.durationMs >= 0
     ? ' · заняло ' + mcpFormatDuration(report.durationMs)
     : ''
+  const reasons = []
+  if (report.ok === false) reasons.push('отчёт помечен неполным (ok=false)')
+  if (report.complete !== true) reasons.push('complete не подтверждён')
+  if (report.truncated === true) reasons.push('отчёт помечен как усечённый')
+  if (!fileCheck.complete) reasons.push('файлов подтверждено ' + fileCheck.verified + ' из ' + fileCheck.total)
+  if (skipped.length) reasons.push('пропущено чатов ' + skipped.length)
+  if (nonCompleteUnlimited.length) reasons.push('чатов с неподтверждённой полнотой ' + nonCompleteUnlimited.length)
+  const notes = []
+  if (reasons.length) notes.push('Причина: ' + reasons.join('; '))
+  if (proof) notes.push(proof)
+  const note = notes.join('; ')
+  const diagnostics = 'Диагностика вердикта: ' + (cancelled ? 'отменено' : 'завершено') +
+    '; ok=' + (report.ok === true ? 'да' : 'нет') +
+    ', complete=' + (report.complete === true ? 'да' : 'нет') +
+    ', truncated=' + (report.truncated === true ? 'да' : 'нет') +
+    '; файлов подтверждено ' + fileCheck.verified + ' из ' + fileCheck.total +
+    '; чатов неполных ' + nonComplete.length +
+    '; пропущено ' + skipped.length + '.'
+  const result = (state, label, level, text, detail, resultNote) => ({
+    state, label, level, text, detail, note: resultNote === undefined ? note : resultNote, diagnostics
+  })
 
   // Мост или renderer упал до отчёта: данных нет вовсе.
   if (report.ok === false && !files.length && !chats.length && !problems.length && !extra.length) {
     const message = typeof report.message === 'string' && report.message.trim() ? report.message.trim() : ''
-    return { level: 'error', text: 'Выгрузка не выполнена: ' + (message || topCode || 'нет данных отчёта.') + spent, note: '' }
+    if (cancelled) {
+      return result('cancelled', 'отменено', 'warn',
+        'Выгрузка отменена до записи файлов' + spent,
+        'Выгрузка отменена до записи файлов.', '')
+    }
+    const reasonCode = topCode
+    const reason = reasonCode ? mcpErrorExplanation(reasonCode) : (message || 'нет данных отчёта.')
+    return result('error', 'ошибка', 'error',
+      'Выгрузка не выполнена: ' + (message || topCode || 'нет данных отчёта.') + spent,
+      'Выгрузка не выполнена: ' + (reasonCode ? reasonCode + ' — ' : '') + reason, '')
+  }
+
+  // Отмена — не ошибка источника: сохранённый префикс честно помечается как
+  // неполный, но красным не красится.
+  if (cancelled) {
+    const detail = files.length
+      ? 'Выгрузка отменена: файлов ' + files.length + ', сообщений ' + messages + '; сохранённые файлы проверены: ' +
+        fileCheck.verified + ' из ' + fileCheck.total + '.'
+      : 'Выгрузка отменена до записи файлов.'
+    return result('cancelled', 'отменено', 'warn',
+      files.length
+        ? 'Выгрузка отменена: ' + files.length + ' файлов, ' + messages + ' сообщений; полнота истории не подтверждена' + spent
+        : 'Выгрузка отменена до записи файлов' + spent,
+      detail, '')
   }
 
   if (severe.length || extra.length) {
-    return {
-      level: 'error',
-      text: 'Выгрузка с ошибками/частичными: ' + (severe.length + extra.length) + ' из ' + total + spent,
-      note: mcpCodeTally(problems) ? 'Коды: ' + mcpCodeTally(problems) : ''
-    }
+    return result('error', 'ошибка', 'error',
+      'Выгрузка с ошибками/частичными: ' + (severe.length + extra.length) + ' из ' + total + spent,
+      files.length
+        ? 'Выгружено частично: файлов ' + files.length + ', сообщений ' + messages + '; проблемных чатов ' + severe.length
+        : 'Выгрузка не выполнена: ' + (severe[0] && severe[0].code ? severe[0].code : (extra[0] && extra[0].code) || topCode || 'нет данных отчёта.'),
+      mcpCodeTally(problems) ? 'Коды: ' + mcpCodeTally(problems) : '')
   }
 
-  if (warnings.length) {
-    return {
-      level: 'warn',
-      text: 'Выгружено с замечаниями: ' + files.length + ' файлов; ' + warnings.length + ' чатов частично' + spent,
-      note: 'Коды: ' + mcpCodeTally(warnings)
-    }
+  // Файл записан без подтверждения чтением — нарушение целостности, не «полностью».
+  if (files.length && fileCheck.failed > 0) {
+    return result('error', 'файлы не подтверждены', 'error',
+      'Выгрузка с ошибкой записи: ' + fileCheck.failed + ' из ' + files.length + ' файлов не подтверждены' + spent,
+      'Выгрузка с ошибкой записи: файлов ' + files.length + ', подтверждено ' + fileCheck.verified + '.', '')
   }
 
   if (!files.length) {
-    return {
-      level: 'warn',
-      text: 'Выгружено 0 файлов: ' + (chats.length ? 'все чаты пропущены' : 'чатов в отчёте нет') + spent,
-      note: ''
+    if (skipped.length || (!chats.length && !problems.length && !extra.length)) {
+      const label = skipped.length ? 'чаты пропущены (' + skipped.length + ')' : 'чатов в отчёте нет'
+      return result('skipped', 'пропущено', 'warn',
+        'Ничего не выгружено: ' + label + spent,
+        'Выгрузка не выполнена: ' + label + '.', '')
     }
+    return result('unproven', 'полнота истории не подтверждена', 'warn',
+      'Выгружено 0 файлов: ' + (chats.length ? 'файлы не созданы' : 'чатов в отчёте нет') + spent,
+      'Выгрузка не выполнена: файлов 0, сообщений ' + messages + '.', note)
   }
 
-  // Мост сам пометил отчёт неполным, хотя проблемных чатов нет: зелёным не врём.
-  if (report.ok === false) {
-    return {
-      level: 'warn',
-      text: 'Выгружено с замечаниями: ' + files.length + ' файлов; отчёт помечен как неполный' + spent,
-      note: ''
-    }
+  // Частичный пропуск: файлы есть, но не все запрошенные чаты обработаны.
+  if (skipped.length) {
+    return result('skipped', 'пропущено', 'warn',
+      'Выгружено ' + files.length + ' файлов, ' + messages + ' сообщений; пропущено чатов ' + skipped.length +
+        ' — полнота истории не подтверждена' + spent,
+      'Выгружено частично: файлов ' + files.length + ', сообщений ' + messages + '; пропущено чатов ' + skipped.length +
+        ' — полнота истории не подтверждена.', note)
   }
 
-  const limit = mcpReportLimitValue(report)
-  return {
-    level: 'ok',
-    text: 'Выгружено полностью: ' + files.length + ' файлов, ' + mcpReportMessages(report) + ' сообщений' +
-      (limit ? ' (в пределах лимита ' + limit + ' сообщений на чат)' : '') + spent,
-    note: mcpReportProofNote(report)
+  if (warnings.length) {
+    return result('unproven', 'полнота истории не подтверждена', 'warn',
+      'Выгружено с замечаниями: ' + files.length + ' файлов; ' + warnings.length + ' чатов частично' + spent,
+      'Выгружено частично: файлов ' + files.length + ', сообщений ' + messages + '; полнота истории не подтверждена.',
+      'Коды: ' + mcpCodeTally(warnings))
   }
+
+  // Полный успех: файлы записаны и проверены, все чаты complete, не усечено.
+  if (report.ok !== false && report.complete === true && report.truncated !== true &&
+      fileCheck.complete && !nonComplete.length) {
+    return result('verified', 'файлы записаны и проверены', 'ok',
+      'Выгружено полностью: ' + files.length + ' файлов, ' + messages + ' сообщений — файлы записаны и проверены' + spent,
+      'Готово: файлов ' + files.length + ', сообщений ' + messages + ' — файлы записаны и проверены.', proof)
+  }
+
+  // Лимит пользователя — штатное отсечение, а не ошибка: зелёный вердикт и
+  // отдельная INFO-строка. «Полностью» здесь не говорим: история неполная.
+  if (limited.length && !nonCompleteUnlimited.length && fileCheck.complete && report.ok !== false) {
+    const limitText = limit ? ' ' + limit + ' сообщений на чат' : ' пользователя'
+    return result('limit', 'достигнут лимит', 'ok',
+      'Выгружено до лимита' + limitText + ': ' + files.length + ' файлов, ' + messages +
+        ' сообщений — файлы записаны и проверены; лимит — не ошибка' + spent,
+      'Выгружено до лимита' + limitText + ': файлов ' + files.length + ', сообщений ' + messages +
+        ' — файлы записаны и проверены; лимит пользователя — не ошибка.',
+      ('Лимит' + limitText + ' задан пользователем — это не ошибка. ' + proof).trim())
+  }
+
+  return result('unproven', 'полнота истории не подтверждена', 'warn',
+    'Выгружено с замечаниями: ' + files.length + ' файлов, ' + messages + ' сообщений; полнота истории не подтверждена' + spent,
+    'Выгружено частично: файлов ' + files.length + ', сообщений ' + messages +
+      '; полнота истории не подтверждена (файлов подтверждено ' + fileCheck.verified + ' из ' + fileCheck.total +
+      ', чатов неполных ' + nonComplete.length + ').', note)
 }
 
 // Компактная сводка под вердиктом: файлы, сообщения и успешные чаты по сервисам.
@@ -11683,7 +11832,11 @@ function renderMcpDiagnostics(sec) {
   // Full-history attempt: source limitations and incomplete results are reported.
   const run = mcpExportRun || { running: false, report: null }
   if (run.report) {
-    lines.push('Последняя выгрузка: ' + mcpReportVerdict(run.report).text)
+    const verdict = mcpReportVerdict(run.report)
+    lines.push('Последняя выгрузка: ' + verdict.text)
+    // Состояние и три источника истины (ok/complete/truncated) — в диагностике,
+    // чтобы разбор не зависел от текста заголовка.
+    lines.push('Состояние: ' + verdict.label + '. ' + verdict.diagnostics)
   } else {
     lines.push('Выгрузка в этой сессии ещё не запускалась')
   }

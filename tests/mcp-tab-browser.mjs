@@ -99,6 +99,10 @@ before(async () => {
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
     'mcpExportBlockedReason', 'mcpReportLines', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
     'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'refreshMcpConnectorStatuses',
+    'mcpProblemSeverity', 'mcpReportProblemChats', 'mcpReportExtraErrors', 'mcpCodeTally',
+    'mcpIsProofCode', 'mcpReportProofNote', 'mcpReportLimitValue', 'mcpReportMessages',
+    'mcpChatReasonText', 'mcpFormatDuration', 'mcpReportFileCheck', 'mcpMergeFileOutcomes', 'mcpReportVerdict',
+    'mcpReportSummaryLine', 'mcpReportLimitInfo', 'mcpRetryMergeNote', 'mcpAppendRetryErrors', 'mcpVerdictStyle', 'mcpChatIsOk',
     'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpSyncRunControls', 'mcpRenderRunResult',
     'renderMcpSettings', 'initMcpSettings', 'pollUnread'
