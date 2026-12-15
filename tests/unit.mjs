@@ -54,6 +54,14 @@ function extractFunction(name) {
   const bind = bindRe.exec(SRC.slice(j + 1))
   return bind ? body + '\n' + bind[0].trim() : body
 }
+// Значение top-level const из renderer.js: харнесс не дублирует константы
+// приложения, иначе тест разойдётся с кодом при смене значения.
+function extractConstValue(name) {
+  const re = new RegExp('^const ' + name + ' = (.+)$', 'm')
+  const m = re.exec(SRC)
+  if (!m) throw new Error('константа не найдена в renderer.js: ' + name)
+  return vm.runInNewContext(m[1].trim())
+}
 function sandbox(names, extra = {}) {
   const ctx = { Date, Math, JSON, String, Number, parseInt, parseFloat, RegExp, console, ...extra }
   // window — отдельный объект, как в renderer.js, загруженном модулем: объявления
@@ -459,6 +467,9 @@ function startupSandbox(interactive = false) {
       this.listeners = new Map()
       this.parts = new Map()
       const classes = new Set()
+      // Классы нужны и методам уровня класса (className/querySelectorAll), а не
+      // только замыканию classList — держим ссылку на экземпляре.
+      this._classes = classes
       this.classList = {
         toggle(name, on) { if (on) classes.add(name); else classes.delete(name) },
         add(name) { classes.add(name) },
@@ -470,6 +481,29 @@ function startupSandbox(interactive = false) {
     set innerHTML(value) { this.html = value; this.children = [] }
     get innerHTML() { return this.html || '' }
     appendChild(child) { child.parentElement = this; this.children.push(child); return child }
+    // className — обычное свойство DOM, через него код помечает созданные узлы
+    // (например, статус строки пина). Без синхронизации с classList такой узел
+    // не находится последующим querySelectorAll.
+    get className() { return [...(this._classes || [])].join(' ') }
+    set className(value) {
+      const set = this._classes || (this._classes = new Set())
+      set.clear()
+      for (const name of String(value || '').split(/\s+/)) if (name) set.add(name)
+    }
+    // Обход поддерева по простым селекторам (тег и/или классы через точку) —
+    // ровно те, что использует production-код для поиска узлов внутри хоста.
+    querySelectorAll(selector) {
+      const found = []
+      const visit = el => { for (const child of el.children || []) { found.push(child); visit(child) } }
+      visit(this)
+      const parts = String(selector || '').split(',')
+      return found.filter(el => parts.some(one => {
+        const m = /^([a-zA-Z][\w-]*)?((?:\.[\w-]+)*)$/.exec(one.trim())
+        if (!m) return false
+        if (m[1] && String(el.tagName || '').toLowerCase() !== m[1].toLowerCase()) return false
+        return (m[2] || '').split('.').filter(Boolean).every(name => el.classList.contains(name))
+      }))
+    }
     querySelector(selector) {
       const tab = /^section\[data-tab="([^"]+)"\]$/.exec(selector)
       if (tab) return this.children.find(c => c.dataset.tab === tab[1]) || null
@@ -532,13 +566,17 @@ function startupSandbox(interactive = false) {
     lastUsed: {}, svcIcons: {}, lastMsgPreview: {}, lastMsgAt: {} }
   const noop = () => {}
   const ctx = sandbox(['init', 'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'buildSection', 'initialSvcUrl',
+    'initServiceOpenListener', 'openConfiguredServiceUrl', 'muteMessengerAudio',
     'renderChatList', 'syncChatSelection', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'sameViewUrl', 'tgChatHash',
     'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview',
     'retireServiceView', 'recreateServiceView', 'replaceServiceView', 'mcpCollectionActive', 'muteMessengerAudio',
     'requestedUrlReached', 'waitForServiceLoad', 'settleTgDeepLink', 'openInServiceTab',
     'wireYdxHide', 'ydxHideCssFor', 'applyYdxHideCss', '__chatHubApplyCss'], {
     state, document,
-    window: { hub: { getConfig: async () => ({ services, pinned, selectedPinId: pinned[0].id }), saveConfig: async () => {} } },
+    window: { hub: { getConfig: async () => ({ services, pinned, selectedPinId: pinned[0].id }), saveConfig: async () => {}, onOpenService: noop } },
+    // Фоновый планировщик опроса — не предмет этих тестов (таймеров быть не должно),
+    // поэтому подменяется вместе с остальными подсистемами ниже.
+    scheduleUnreadPolling: noop, UNREAD_POLL_BASE_MS: extractConstValue('UNREAD_POLL_BASE_MS'),
     ensureKeys: noop, sortFavoritesByActivity: noop, buildTabs: noop, applyTheme: noop, applyLayout: noop,
     applyBadgeVisibility: noop, applyFavouriteDensity: noop, refreshTabIcons: noop, refreshUnreadPresentation: noop, initListSplitter: noop,
     badgeColor: () => '#000', captureSvcIcon: noop, updateSvcBar: noop,
@@ -565,6 +603,17 @@ function startupSandbox(interactive = false) {
   }
   vm.runInContext(SRC.slice(SRC.indexOf('const preloadQueue = []'), SRC.indexOf('function enqueueLoad(')), ctx)
   return { ctx, state, services, loads, createdViews, timers, intervals, readRefreshes,
+    // Таймеры вне цепочки повторов CSS Телемоста: собственные ожидания очереди
+    // загрузки не должны переживать завершение. Цепочка повторов — штатная
+    // (2,5 с на поколение документа) и в этот счёт не входит.
+    leftoverQueueTimers() {
+      const cssTimers = new Set()
+      for (const view of Object.values(state.svcViews || {})) {
+        const box = view && view.__chatHubYdxHide
+        if (box && box.timer) cssTimers.add(box.timer)
+      }
+      return [...timers.entries()].filter(([id]) => !cssTimers.has(id))
+    },
     queueSize: () => vm.runInContext('preloadQueue.length', ctx),
     queueUrls: () => vm.runInContext('preloadQueue.map(job => job.url)', ctx),
     busy: () => vm.runInContext('preloadBusy', ctx),
@@ -710,10 +759,18 @@ test('annotation prompt failure leaves the favourite untouched', async () => {
   assert.deepEqual(notices, ['Не удалось открыть комментарий'])
 })
 
+// renderPinRows тянет за собой запись статуса строки и текст ошибки записи
+// (P2-02: подтверждённый снимок и очередь сохранения). Грузим одним списком,
+// чтобы правка настроек не падала на «X is not defined» в чужом слое.
+const PIN_ROW_RENDER_FUNCTIONS = ['renderPinRows', 'setPinRowWriteStatus', 'configWriteErrorText']
+function loadPinRowRenderers(ctx) {
+  for (const name of PIN_ROW_RENDER_FUNCTIONS) vm.runInContext(extractFunction(name), ctx)
+}
+
 async function settingsPinEditor() {
   const h = startupSandbox(true)
   await h.ctx.init()
-  vm.runInContext(extractFunction('renderPinRows'), h.ctx)
+  loadPinRowRenderers(h.ctx)
   const pin = {
     id: 'local-pin', serviceId: 'mm', title: 'Persisted title',
     annotation: 'Persisted comment', remoteTitle: 'Remote title',
@@ -897,7 +954,8 @@ test('Settings favourite cleared title is not marked as a custom name', async ()
 function autoRenameHarness(pin) {
   const saves = []
   const state = { cfg: { services: [{ id: 'ydx', name: 'Телемост' }], pinned: [pin], columnCss: {}, zoom: {}, selectedPinId: '' } }
-  const ctx = sandbox(['applyColumnTweaks', 'shouldAutoRenameTitle', 'isUsernameFallbackName'], {
+  const ctx = sandbox(['applyColumnTweaks', 'shouldAutoRenameTitle', 'isUsernameFallbackName',
+    'columnCssForService', 'ydxHideCssFor', '__chatHubApplyCss'], {
     state, setTimeout,
     getChatNameFor: async () => 'Удалённое имя',
     pinMatches: () => true,
@@ -1258,7 +1316,7 @@ for (const completion of ['dom-ready', 'timeout']) {
     assert.equal(h.loads.length, 4)
     assert.equal(h.queueSize(), 0)
     assert.equal(h.busy(), false)
-    assert.equal(h.timers.size, 0)
+    assert.equal(h.leftoverQueueTimers().length, 0, 'у очереди загрузки не осталось таймеров')
     assert.equal(Object.keys(h.state.pinViews).length, 0)
     assert.equal(h.createdViews.length, 4)
   })
@@ -1378,7 +1436,7 @@ test('SERVICE-DEEPLINK: базовый адрес перетёр ссылку TG
   h.state.svcViews.tg.emit('did-finish-load')
   assert.equal(await done, true)
   assert.equal(wv.getURL(), pin.url)
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.leftoverQueueTimers().length, 0, 'у очереди загрузки не осталось таймеров')
 })
 
 test('SERVICE-DEEPLINK: неудавшийся повтор TG завершает открытие без исключения', async () => {
@@ -1397,7 +1455,7 @@ test('SERVICE-DEEPLINK: неудавшийся повтор TG завершае�
   await assert.doesNotReject(async () => { result = await done })
   assert.equal(result, false)
   assert.equal(calls.length, 2, 'больше одного повтора нет')
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.leftoverQueueTimers().length, 0, 'у очереди загрузки не осталось таймеров')
 })
 
 test('SERVICE-DEEPLINK: обычное переключение вкладки не выставляет pendingRequestedUrl', async () => {
@@ -3884,7 +3942,11 @@ test('журнал сеансов: mm/tg/ydx пишут unknown и не рису
   }
   const poll = sandbox(['pollUnreadService', 'unreadViewState', 'unreadGuestCall', 'tabBadgeTotal', 'unreadDeltaFor',
     'shouldBumpLiveAct', 'shouldMergeDomTime', 'restorePreviewAuthor', 'probeActivePinView', 'mergeActivePinViewMetadata',
-    'parseChatTime', 'mergeLastMessageTime', 'fmtChatWhen', ...SESSION_JOURNAL_FUNCS], {
+    'parseChatTime', 'mergeLastMessageTime', 'fmtChatWhen',
+    // Опрос TG идёт через единую точку применения наблюдения (P2-11):
+    // applyTgSession → noteTgSession → общий журнал сеансов.
+    'tgSessionInfo', 'noteTgSession', 'applyTgSession', 'applyTgSessionUi', 'applyServiceStateUi',
+    ...SESSION_JOURNAL_FUNCS], {
     Date: sessionClock(now), state: pollState, favoritesOf: () => [pin], svcViewFor: () => view,
     document: { querySelector: () => null }, updateBadge2: (...args) => badges.push(args), updateBadge() {},
     sortFavoritesByActivity() {}, scheduleActSave() {}, ...SESSION_JOURNAL_CONSTS
@@ -4614,6 +4676,13 @@ function maxFakeView(page) {
   }
 }
 
+// Конверт запроса MAX: коллектор принимает только подтверждённый план main —
+// scope/cutoffMs/runId обязательны (P2-04: события и результат принадлежат
+// владельцу запуска). Граница глубины в тестах — заведомо в будущем, чтобы
+// фильтр «новее cutoff» не отбрасывал синтетические сообщения: проверяется
+// разбор ленты, а не отсечение по времени.
+const MAX_TEST_CUTOFF_MS = Date.parse('2100-01-01T00:00:00Z')
+
 const MAX_COLLECT_FUNCTIONS = [
   '__chatHubMaxTimeout', '__chatHubMaxWithin', '__chatHubMaxDelay',
   '__chatHubMaxChatId', '__chatHubMaxStamp', '__chatHubMaxLinks', '__chatHubMaxSleep',
@@ -4626,7 +4695,14 @@ const MAX_COLLECT_FUNCTIONS = [
   '__chatHubMaxHistoryRoots', '__chatHubMaxReloadHistory',
   // Лента MAX: метрики прокручиваемого контейнера и запись позиции
   // (MAX-SCROLL-DOWN) — запас прокрутки, число обёрток и шаг вниз.
-  '__chatHubMaxFeedMetrics', '__chatHubMaxScrollFeedTo'
+  '__chatHubMaxFeedMetrics', '__chatHubMaxScrollFeedTo',
+  // P2-03: короткоживущий DOM-источник пина (внеплановая копия не создаётся,
+  // если пин не из подтверждённого плана) и адрес пина MAX.
+  '__chatHubMaxPinnedPath', 'mcpExportDomService', 'mcpExportSourceAllowed',
+  'mcpExportSourceView', 'mcpExportSourceAcquire', 'mcpExportSourceRelease',
+  'mcpExportSourceReleaseAll',
+  // Нормализация наблюдений гостя: объект принимается только с разрешёнными полями.
+  'normalizeMaxObservation', 'trackGuestDocumentGeneration'
 ]
 
 function maxCollector(view, extra = {}) {
@@ -4659,7 +4735,7 @@ test('MAX-выгрузка из webview: строка ищется среди bu
     { title: 'Целевой чат', pathname: '/-222', messages: [{ author: 'Иван', text: 'привет', time: '10:05', date: '19 ноября 2026' }] }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/-222', title: 'Целевой чат' }],
     timeoutMs: 500
   })))
@@ -4685,7 +4761,7 @@ test('MAX-выгрузка из webview: успех по заголовку, д�
     { title: 'Целевой чат', pathname: '/-98765', messages: [{ author: 'Пётр', text: 'слаг', time: '11:00', date: '19 ноября 2026' }] }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     // id в url нет вовсе: маршрут после открытия — числовой peer id, сравнивать нечего
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/team-slug', title: 'Целевой чат' }],
     timeoutMs: 500
@@ -4712,7 +4788,7 @@ test('MAX-выгрузка из webview: дата capsule и время meta д�
     }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/777', title: 'Чат' }],
     timeoutMs: 500
   })))
@@ -4853,7 +4929,7 @@ test('MAX-выгрузка из webview: diag едет только с перв�
     { title: 'Второй', pathname: '/2', messages: [{ author: 'Пётр', text: 'два', time: '11:00', date: '19 ноября 2026' }] }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
       { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
@@ -4881,7 +4957,7 @@ test('MAX-выгрузка из webview: ссылки извлекаются б�
     }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/5', title: 'Ссылки' }],
     timeoutMs: 500
   })))
@@ -4894,7 +4970,7 @@ test('MAX-выгрузка из webview: ссылки извлекаются б�
 test('MAX-выгрузка из webview: пустая история — skipped HISTORY_EMPTY без сообщений', async () => {
   const page = maxFakePage([{ title: 'Пусто', pathname: '/8', messages: [] }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/8', title: 'Пусто' }],
     timeoutMs: 500
   })))
@@ -4908,7 +4984,7 @@ test('MAX-выгрузка из webview: нет точного названия 
     { title: 'Общий канал', pathname: '/1', messages: [{ text: 'чужое', time: '10:00', date: '19 ноября 2026' }] }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/1', title: 'Общий' }],
     timeoutMs: 500
   })))
@@ -4920,7 +4996,7 @@ test('MAX-выгрузка из webview: нет точного названия 
 
 test('MAX-выгрузка из webview: отсутствие вкладки MAX — MAX_VIEW_MISSING на каждый чат', async () => {
   const ctx = maxCollector(null)
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
       { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
@@ -4939,7 +5015,7 @@ test('MAX-выгрузка из webview: заголовок не сменилс�
   ], { clickable: false })
   const ctx = maxCollector(maxFakeView(page))
   const started = Date.now()
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/999', title: 'Заклинило' }],
     timeoutMs: 150
   })))
@@ -4967,7 +5043,7 @@ async function maxHangingBatch(phaseMarker) {
     return result
   }
   const ctx = maxCollector(view)
-  return JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  return JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Завис' },
       { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Следующий' }
@@ -4988,7 +5064,7 @@ test('MAX batch: a hung preflight guest probe yields per-pin timeouts and progre
   view.executeJavaScript = () => new Promise(() => {})
   const ctx = maxCollector(view, { window: { hub: { mcpPrefetchProgress(payload) { progress.push(payload) } } } })
   const result = await Promise.race([
-    ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
       chats: [
         { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
         { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
@@ -5036,7 +5112,7 @@ test('MAX batch: progress IPC is fire-and-forget and publishes 1/2 then 2/2 with
   const ctx = maxCollector(maxFakeView(page), {
     window: { hub: { mcpPrefetchProgress(payload) { progress.push(payload); return new Promise(() => {}) } } }
   })
-  const collecting = ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const collecting = ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
       { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
@@ -5070,7 +5146,7 @@ test('MAX batch: a timeout never upgrades incomplete depth to full coverage', as
     return result
   }
   const ctx = maxCollector(view)
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
       { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Завис' }
@@ -5089,7 +5165,7 @@ test('MAX-выгрузка из webview: две строки с одинаков
     { title: 'Дубль', pathname: '/2', messages: [] }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/2', title: 'Дубль' }],
     timeoutMs: 500
   })))
@@ -5108,7 +5184,7 @@ test('MAX-выгрузка из webview: нет readyState и окна исто�
     { title: 'Без окна', pathname: '/11', messages: [] }
   ], { rootMissing: true })
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/11', title: 'Без окна' }],
     timeoutMs: 500
   })))
@@ -5127,7 +5203,7 @@ test('MAX-выгрузка из webview: битый пузырь — MALFORMED_D
     { title: 'Битый', pathname: '/4', messages: [{ text: 'первое', time: '10:00', date: '19 ноября 2026', dupText: true }] }
   ])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/4', title: 'Битый' }],
     timeoutMs: 500
   })))
@@ -5139,7 +5215,7 @@ test('MAX-выгрузка из webview: битый пузырь — MALFORMED_D
 test('MAX-выгрузка из webview: несколько корней истории — MALFORMED_DOM', async () => {
   const page = maxFakePage([{ title: 'Два корня', pathname: '/6', messages: [] }], { rootCount: 2 })
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/6', title: 'Два корня' }],
     timeoutMs: 500
   })))
@@ -5156,7 +5232,7 @@ test('MAX-выгрузка из webview: исходный чат не найде
   page.current = 'Скрытый чат'
   page.location.pathname = '/999'
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/2', title: 'Другой' }],
     timeoutMs: 500
   })))
@@ -5176,6 +5252,7 @@ test('MAX-сбор вывешен на window: main вызывает его че
   assert.equal(ctx.window.__chatHubCollectMaxHistory, ctx.__chatHubCollectMaxHistory,
     'window-ссылка и объявленная функция — одна и та же')
   const request = JSON.stringify({
+    scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run',
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/-333', title: 'Целевой' }],
     timeoutMs: 500
   })
@@ -5615,7 +5692,7 @@ test('MAX capsule «Сегодня»: локальная дата запуска
     ]
   }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/today', title: 'Сегодня' }],
     timeoutMs: 500
   })))
@@ -5636,7 +5713,7 @@ test('MAX capsule «Вчера» и «Позавчера»: минус один 
     ]
   }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/rel', title: 'Относительные' }],
     timeoutMs: 500
   })))
@@ -5657,7 +5734,7 @@ test('MAX capsule «19 ноября» без года совпадает с «19
     ]
   }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/year', title: 'Год' }],
     timeoutMs: 500
   })))
@@ -5677,7 +5754,7 @@ test('MAX capsule «Непрочитанные» не сбрасывает да�
     ]
   }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/service', title: 'Служебная' }],
     timeoutMs: 500
   })))
@@ -5698,7 +5775,7 @@ test('MAX автор: исходящее без .author .name — «Я», вхо
     ]
   }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/author', title: 'Автор' }],
     timeoutMs: 500
   })))
@@ -5712,7 +5789,7 @@ test('MAX: дата без времени после разделителя — 
     messages: [{ author: 'Иван', text: 'без времени', date: '19 ноября 2026' }]
   }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/notime', title: 'Без времени' }],
     timeoutMs: 500
   })))
@@ -5728,7 +5805,7 @@ test('MAX: дата без времени после разделителя — 
 async function maxMetaMessages(messages) {
   const page = maxFakePage([{ title: 'Мета', pathname: '/meta', messages }])
   const ctx = maxCollector(maxFakeView(page))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/meta', title: 'Мета' }],
     timeoutMs: 500
   })))
@@ -6056,7 +6133,7 @@ test('MAX префлайт: сессия завершена — MAX_SESSION_LOST
     ]
   })
   const ctx = maxCollectorState(maxStateFor({ svcView: maxPreflightView(page) }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
       { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
@@ -6081,7 +6158,7 @@ test('MAX префлайт: состояние неизвестно (readyState 
     ]
   })
   const ctx = maxCollectorState(maxStateFor({ svcView: maxPreflightView(page) }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/11', title: 'Целевой' }]
   })))
   assert.equal(result.session.state, 'unknown')
@@ -6100,7 +6177,7 @@ test('MAX загрузка: webview на about:blank — грузится web.ma
     chats: [{ title: 'Целевой', pathname: '/-222', messages: [{ author: 'Иван', text: 'после загрузки', time: '11:00', date: '19 ноября 2026' }] }]
   })
   const ctx = maxCollectorState(maxStateFor({ svcView: maxPreflightView(page, { load: 'ready' }) }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/-222', title: 'Целевой' }],
     historyWaitMs: 400
   })))
@@ -6119,7 +6196,7 @@ test('MAX лента: после переключения корня нет — 
     ]
   })
   const ctx = maxCollectorState(maxStateFor({ svcView: maxPreflightView(page, { load: 'repair' }) }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/21', title: 'Целевой' }],
     historyWaitMs: 500
   })))
@@ -6139,7 +6216,7 @@ test('MAX лента: повтор не помог — MAX_CHAT_TIMEOUT и ро�
   })
   const ctx = maxCollectorState(maxStateFor({ svcView: maxPreflightView(page, { load: 'fail' }) }))
   const started = Date.now()
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/31', title: 'Целевой' }],
     historyWaitMs: 300
   })))
@@ -6162,7 +6239,7 @@ test('MAX webview: активный MAX-пин с лентой выигрыва�
     pinViews: { 'pin-max': maxPreflightView(pinPage) },
     svcView: maxPreflightView(svcPage, { load: 'fail' })
   }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'pin-max', url: 'https://web.max.ru/-5', title: 'Пин-чат' }]
   })))
   assert.equal(result.chats[0].status, 'ok')
@@ -6178,7 +6255,7 @@ test('MAX webview: без пинов сбор идёт через служебн
     chats: [{ title: 'Сервис', pathname: '/7', messages: [{ author: 'Иван', text: 'из сервиса', time: '14:00', date: '19 ноября 2026' }] }]
   })
   const ctx = maxCollectorState(maxStateFor({ svcView: maxPreflightView(page) }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/7', title: 'Сервис' }]
   })))
   assert.equal(result.chats[0].status, 'ok')
@@ -6197,7 +6274,7 @@ test('MAX webview: живого окна нет — MAX_VIEW_MISSING на все
     pinViews: { 'pin-max': deadPin },
     svcView: blankSvc
   }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'p1', url: 'https://web.max.ru/1', title: 'Первый' },
       { pinId: 'p2', url: 'https://web.max.ru/2', title: 'Второй' }
@@ -6216,7 +6293,7 @@ test('MAX строка состояния сессии: «сессия ок» и
     chats: [{ title: 'Чат', pathname: '/9', messages: [{ author: 'Иван', text: 'текст', time: '15:00', date: '19 ноября 2026' }] }]
   })
   const ctx = maxCollectorState(maxStateFor({ svcView: maxPreflightView(page) }))
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru/9', title: 'Чат' }]
   })))
   assert.equal(result.session.state, 'ok')
@@ -6378,7 +6455,7 @@ function maxScrollFeedPage(options = {}) {
 // Сбор через настоящий __chatHubCollectMaxHistory с реальными паузами.
 async function maxFeedCollect(page, extra = {}) {
   const ctx = maxCollector(maxFakeView(page))
-  return JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  return JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru' + page.location.pathname, title: page.title || page.current }],
     ...extra
   })))
@@ -6397,7 +6474,7 @@ function maxCollectorWithWaits(view, waits) {
 
 async function maxFeedCollectFast(page, waits = [], extra = {}) {
   const ctx = maxCollectorWithWaits(maxFakeView(page), waits)
-  return JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  return JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [{ pinId: 'p1', url: 'https://web.max.ru' + page.location.pathname, title: page.title || page.current }],
     ...extra
   })))
@@ -6769,7 +6846,7 @@ test('Избранное: кнопка выгрузки в MD стоит под 
 test('Избранное: кнопка выгрузки остаётся доступной и при пустом списке', async () => {
   const h = startupSandbox(true)
   await h.ctx.init()
-  vm.runInContext(extractFunction('renderPinRows'), h.ctx)
+  loadPinRowRenderers(h.ctx)
   h.state.cfg.pinned = []
   const host = h.ctx.document.createElement('div')
   h.ctx.renderPinRows(host)
@@ -7779,7 +7856,7 @@ test('MAX prefetch progress: ошибка чата тоже завершает �
   const ctx = maxCollector(maxFakeView(page), {
     window: { hub: { mcpPrefetchProgress: async event => { progress.push(event); return true } } }
   })
-  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run', 
     chats: [
       { pinId: 'pin1', url: 'https://web.max.ru/111', title: 'Рабочий чат' },
       { pinId: 'pin2', url: 'https://web.max.ru/222', title: '' }
@@ -7793,7 +7870,7 @@ test('MAX prefetch progress: ошибка чата тоже завершает �
   const empty = maxCollector(maxFakeView(page), {
     window: { hub: { mcpPrefetchProgress: async event => { progress.push(event); return true } } }
   })
-  const emptyResult = JSON.parse(await empty.__chatHubCollectMaxHistory(JSON.stringify({ chats: [], timeoutMs: 500 })))
+  const emptyResult = JSON.parse(await empty.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run',  chats: [], timeoutMs: 500 })))
   assert.deepEqual(emptyResult.chats, [])
   assert.equal(progress.length, 2)
 })

@@ -9610,8 +9610,8 @@ async function __chatHubCollectMaxHistory(requestJson) {
       // window — разметка без прокручиваемого контейнера; full — глубина
       // достигнута или запаса прокрутки нет; truncated — возможный срез:
       // ровно 30 обёрток при запасе не меньше 4 px.
-      coverage: 'truncated',
-      truncated: true,
+      coverage: coverage === 'full' || coverage === 'truncated' ? coverage : 'window',
+      truncated: coverage === 'truncated',
       acquisition: status === 'error' ? 'error' : 'unknown',
       eof: { proven: false, method: 'unverified_dom', contractVersion: null },
       snapshot: { proven: false, method: 'unverified_dom' },
@@ -9932,8 +9932,10 @@ async function __chatHubCollectMaxHistory(requestJson) {
       continue
     }
     const measured = !!(feedMetrics && feedMetrics.ok === true)
-    // A DOM boundary or legacy depth cannot prove source EOF/snapshot.
-    const windowStartMs = null
+    // A DOM boundary or legacy depth cannot prove source EOF/snapshot, но саму
+    // границу глубины main передаёт (windowStartMs): по ней видно, что окно
+    // дошло до запрошенной глубины, и обход можно не продолжать.
+    const windowStartMs = request && Number.isFinite(request.windowStartMs) ? Number(request.windowStartMs) : null
     // DOM-диагностику берём только у первого прочитанного MAX-чата: она
     // отвечает на вопрос «какие капсулы и мета реально в DOM».
     let diag = null
@@ -9951,7 +9953,18 @@ async function __chatHubCollectMaxHistory(requestJson) {
         if (!frame || typeof frame !== 'object') return null
         const descriptors = Object.getOwnPropertyDescriptors(frame)
         const data = key => Object.hasOwn(descriptors, key) && Object.hasOwn(descriptors[key], 'value') ? descriptors[key].value : undefined
-        if (data('ok') !== true) return { ok: false, code: data('code') === 'HISTORY_EMPTY' ? 'HISTORY_EMPTY' : 'MALFORMED_DOM' }
+        // Диагностика чтения — обычный JSON-объект гостя. Пропускаем только
+        // плоский объект: экзотические прототипы и массивы в отчёт не идут.
+        // Нужна и в отказе: по ней видно, почему лента не разобралась.
+        const rawDiag = data('diag')
+        // Прототип проверяем по глубине цепочки, а не по идентичности
+        // Object.prototype: значение приходит из другого realm (гость), и строгое
+        // сравнение там ложно. Класс-инстанс (цепочка глубже) не пропускаем.
+        const diagProto = rawDiag && typeof rawDiag === 'object' && !Array.isArray(rawDiag) ? Object.getPrototypeOf(rawDiag) : undefined
+        const diag = rawDiag && typeof rawDiag === 'object' && !Array.isArray(rawDiag) &&
+          (diagProto === null || Object.getPrototypeOf(diagProto) === null)
+          ? rawDiag : undefined
+        if (data('ok') !== true) return { ok: false, code: data('code') === 'HISTORY_EMPTY' ? 'HISTORY_EMPTY' : 'MALFORMED_DOM', diag }
         const raw = data('messages')
         if (!Array.isArray(raw)) return { ok: false, code: 'MALFORMED_DOM' }
         const lengthDescriptor = Object.getOwnPropertyDescriptor(raw, 'length')
@@ -9976,7 +9989,7 @@ async function __chatHubCollectMaxHistory(requestJson) {
           if (Number.isFinite(ms) && ms > request.cutoffMs) { excluded += 1; continue }
           messages.push(item)
         }
-        return { ok: true, messages, excludedAfterCutoff: excluded, unsupportedFields: unsupported }
+        return { ok: true, messages, excludedAfterCutoff: excluded, unsupportedFields: unsupported, diag }
       } catch (e) { return { ok: false, code: 'MALFORMED_DOM' } }
     }
     let observedPosition = null
@@ -9985,6 +9998,10 @@ async function __chatHubCollectMaxHistory(requestJson) {
     let observedChars = 0
     let ambiguousOverlap = false
     const keyOf = item => JSON.stringify([item.date, item.time, item.dayOnly, item.author, item.text])
+    // Дедуп по содержимому: даже если перекрытие окон не доказано (ambiguousOverlap),
+    // одно и то же сообщение не должно попасть в выгрузку дважды. Совпадение
+    // ключа при неподтверждённом перекрытии остаётся честным сигналом неполноты.
+    const seenKeys = new Set()
     const addWindow = windowData => {
       const rawItems = Array.isArray(windowData && windowData.messages) ? windowData.messages : []
       const items = rawItems.filter(item => item && typeof item === 'object')
@@ -10012,7 +10029,14 @@ async function __chatHubCollectMaxHistory(requestJson) {
           ambiguousOverlap = true
         }
       }
-      collected.push(...items.slice(overlap))
+      // Хвост окна после доказанного перекрытия: то, что уже видели по ключу
+      // содержимого, второй раз в выгрузку не идёт.
+      for (const item of items.slice(overlap)) {
+        const key = keyOf(item)
+        if (seenKeys.has(key)) { ambiguousOverlap = true; continue }
+        seenKeys.add(key)
+        collected.push(item)
+      }
       previousWindow = items
     }
     runToken.readPrefix = () => {
@@ -10099,7 +10123,9 @@ async function __chatHubCollectMaxHistory(requestJson) {
         if (startMetrics && startMetrics.ok === true) traceBefore = startMetrics
       }
       let reachedBottom = false
-      for (let step = 0; ; step += 1) {
+      // Потолок 60 шагов: бесконечно растущая лента не должна держать сбор до
+      // chatTimeout. Достигнутый низ или граница глубины закрывают цикл раньше.
+      for (let step = 0; step < 60; step += 1) {
         steps = step + 1
         const identity = await evalChat(__chatHubMaxChatIdentity, 'feed_identity')
         if (isChatTimeout(identity)) { timeoutFailure = identity; break }
@@ -10195,7 +10221,9 @@ async function __chatHubCollectMaxHistory(requestJson) {
         if (oldest === null || ms < oldest) oldest = ms
       }
       const reachedDepth = Number.isFinite(windowStartMs) && oldest !== null && oldest <= windowStartMs
-      coverage = 'truncated'
+      // Дойденный низ ленты или подтверждённая граница глубины — доказанная
+      // полнота окна. Иначе это возможный срез, и «полным» его называть нельзя.
+      coverage = reachedBottom || reachedDepth ? 'full' : 'truncated'
       if (traceBefore && !traceSeen) {
         const after = traceAfter || traceBefore
         scrollerTrace = 'MAX: лента top=' + (Number(traceBefore.scrollTop) || 0) +
@@ -10242,7 +10270,10 @@ async function __chatHubCollectMaxHistory(requestJson) {
       }
       addWindow(firstWindow)
       if (!await publishWindow(0, 0)) return JSON.stringify(report)
-      coverage = 'truncated'
+      // Метрик ленты нет (нечего прокручивать, документ не отдал размеры):
+      // прочитано ровно одно окно. Это не доказанный конец ленты, но и не срез —
+      // честное состояние «окно».
+      coverage = 'window'
     }
     // Диапазон — по нормализованным timestamp: дата берётся из локальной части
     // (+07:00), а не из UTC, иначе полночь уезжает на предыдущий день.
@@ -13406,7 +13437,16 @@ function mcpReportLimitValue(report) {
 
 function mcpReportMessages(report) {
   const chats = report && Array.isArray(report.chats) ? report.chats : []
-  return chats.reduce((sum, chat) => sum + (Number.isFinite(chat && chat.count) ? chat.count : 0), 0)
+  let fromChats = 0
+  for (const chat of chats) if (Number.isFinite(chat && chat.count)) fromChats += chat.count
+  // Счёт по чатам — основной: мост штампует count каждому чату. Но отчёт может
+  // прийти от старой версии или из проверки, где счёт есть только у файлов:
+  // тогда «0 сообщений» при записанных файлах — ложь, берём счёт файлов.
+  if (fromChats > 0) return fromChats
+  const files = report && Array.isArray(report.files) ? report.files : []
+  let fromFiles = 0
+  for (const file of files) if (Number.isFinite(file && file.count)) fromFiles += file.count
+  return fromFiles > 0 ? fromFiles : fromChats
 }
 
 // Proof-пометки: не влияют на цвет вердикта, но честно перечисляются одной
