@@ -16,7 +16,7 @@ const { buildResourceLimits } = require('../core/resource-budget')
 const { buildChatWindow } = require('../core/message-order')
 const { verifyFileIntegrity, INTEGRITY_CODES } = require('../core/export-integrity')
 const { createClient, redact, unwrapToolResult } = require('./mcp-client')
-const { loadRegistry } = require('./registry')
+const { loadRegistry, SERVICE_SCHEMAS } = require('./registry')
 const { verifyEntryTrust } = require('./trust')
 const { createTokenStore } = require('./token-store')
 const { buildReport, writeStdout } = require('./report')
@@ -221,13 +221,40 @@ function isPrefetched(chat) {
     Array.isArray(chat.prefetched.messages))
 }
 
-function secretEnvOf(registry) {
+// P2-14: внешние сервисы, для которых манифесту действительно нужен коннектор.
+// Готовый (prefetched) пакет TG/MAX несёт сообщения сам, а сервис без схемы
+// коннектора (например tg) реестр не требует вовсе.
+function requiredConnectorServices(manifest) {
+  const services = new Set()
+  const chats = manifest && Array.isArray(manifest.chats) ? manifest.chats : []
+  for (const chat of chats) {
+    if (!chat || typeof chat !== 'object' || isPrefetched(chat)) continue
+    // Чат без проекта не доходит до адаптера: коннектор ему не нужен.
+    if (!projectList(chat).length && chat.projectless !== true) continue
+    const service = chat.service
+    if (typeof service === 'string' && Object.prototype.hasOwnProperty.call(SERVICE_SCHEMAS, service)) {
+      services.add(service)
+    }
+  }
+  return services
+}
+
+// P2-14: секреты только запрошенных сервисов. Без списка читаются все записи
+// (совместимость со старыми вызовами), со списком — ни одна чужая запись.
+function secretEnvOf(registry, services) {
   const secretEnv = {}
   const connectors = registry && registry.connectors
-  if (connectors && typeof connectors === 'object') {
-    for (const entry of Object.values(connectors)) {
-      if (entry && entry.env && typeof entry.env === 'object') Object.assign(secretEnv, entry.env)
-    }
+  if (!connectors || typeof connectors !== 'object') return secretEnv
+  let entries
+  if (services instanceof Set) {
+    entries = [...services].map(service => connectors[service])
+  } else if (Array.isArray(services)) {
+    entries = services.map(service => connectors[service])
+  } else {
+    entries = Object.values(connectors)
+  }
+  for (const entry of entries) {
+    if (entry && entry.env && typeof entry.env === 'object') Object.assign(secretEnv, entry.env)
   }
   return secretEnv
 }
@@ -377,7 +404,8 @@ async function runExportBatch(manifest, options = {}) {
   const clientFactory = typeof options.createClient === 'function' ? options.createClient : createClient
   // Токен забираем один раз до первого клиента и стираем из env моста.
   const ydxToken = typeof options.ydxToken === 'string' ? options.ydxToken : takeYdxToken()
-  const secretEnv = secretEnvOf(registry)
+  // P2-14: для redact довольно env только тех сервисов, что есть в этом пакете.
+  const secretEnv = secretEnvOf(registry, requiredConnectorServices(manifest))
   // Токен — секрет и для redact: код/сообщение коннектора не должны вернуть его
   // в отчёт, даже если коннектор эхом повторит значение.
   if (ydxToken) secretEnv[YDX_CONNECTOR_TOKEN] = ydxToken
@@ -1037,7 +1065,11 @@ async function runExportBatch(manifest, options = {}) {
       const candidateCode = codeOf(error, 'adapter_error')
       const code = ['EXPORT_CANCELLED', 'RUN_MISMATCH'].includes(candidateCode) ? candidateCode : ((chat.service === 'ydx' && candidateCode === 'MALFORMED_RESPONSE') || ['ADAPTER_INVALID', 'CHAT_TIMEOUT', 'REQUEST_TIMEOUT', 'CONNECTOR_EXIT', 'CONNECTOR_SPAWN', 'PROTOCOL_ERROR', 'CONNECTOR_MISSING', 'TOOL_NOT_ALLOWED', 'TIMEZONE_UNCONFIRMED'].includes(candidateCode) ? candidateCode : 'adapter_error')
       const failed = { pinId: chat.pinId, service: chat.service, status: 'error', code, coverage: null, count: 0, undated: 0, ...(isV2 ? { acquisition: code === 'EXPORT_CANCELLED' ? 'cancelled' : 'error', complete: false } : {}) }
-      const errorEntry = { code, message: 'Не удалось собрать данные чата' }
+      // P2-14: отсутствие настройки коннектора — не ошибка чтения источника:
+      // код и сообщение называют именно коннектор сервиса.
+      const errorEntry = code === 'CONNECTOR_MISSING'
+        ? { code, message: 'коннектор не настроен: ' + safe(typeof chat.service === 'string' && chat.service ? chat.service : 'unknown') }
+        : { code, message: 'Не удалось собрать данные чата' }
       return {
         chat: failed,
         projects,
@@ -1657,7 +1689,7 @@ async function probeMode(argv, deps = {}) {
   let registry = deps.registry && typeof deps.registry === 'object' ? deps.registry : null
   if (!registry) {
     try {
-      registry = loadRegistry(deps.registryPath, deps.registryRoots)
+      registry = loadRegistry(deps.registryPath, deps.registryRoots, { services: [service] })
     } catch (error) {
       const payload = {
         ok: false,
@@ -1720,7 +1752,7 @@ async function probeMode(argv, deps = {}) {
   const safe = text => {
     const raw = String(text === undefined || text === null ? '' : text)
     let out
-    try { out = redact(raw, secretEnvOf(registry)) } catch { out = raw }
+    try { out = redact(raw, secretEnvOf(registry, [service])) } catch { out = raw }
     if (clientSafe) {
       try { out = clientSafe(out) } catch {}
     }
@@ -1867,18 +1899,26 @@ async function main(argv = [], deps = {}) {
       : []
     assertManifest(manifest)
 
-    const registry = deps.registry || loadRegistry(args.registry, deps.registryRoots)
+    // P2-14: после проверки схемы сначала определяем нужные внешние сервисы.
+    // Полностью подготовленный пакет (TG/MAX из окна ChatHub) несёт сообщения
+    // сам — реестр для него не читается; для остальных проверяем только те
+    // записи, без которых манифест не обойдётся.
+    const services = requiredConnectorServices(manifest)
+    let registry
+    if (deps.registry) {
+      registry = deps.registry
+    } else if (services.size === 0) {
+      registry = { version: 1, connectors: {} }
+      log({ event: 'registry_skipped' })
+    } else {
+      registry = loadRegistry(args.registry, deps.registryRoots, { services: [...services] })
+    }
     activeRegistry = registry
     const adapters = deps.adapters || loadAdapters()
-    const safe = text => redact(text, secretEnvOf(registry))
+    const safe = text => redact(text, secretEnvOf(registry, services))
 
     // Клиенты поднимаем только для сервисов, которые реально нужны манифесту.
-    // prefetched-чаты (MAX из окна ChatHub) коннектор не требуют вовсе.
     const clients = {}
-    const services = new Set(manifest.chats
-      .filter(chat => !isPrefetched(chat))
-      .map(chat => chat && chat.service)
-      .filter(service => typeof service === 'string'))
     const makeClient = typeof deps.createClient === 'function' ? deps.createClient : createClient
     // P2-05: токен не изымается, пока не подтверждено доверие к ydx-записи.
     const ydxTrusted = !services.has('ydx') || typeof deps.createClient === 'function' ||
@@ -1941,7 +1981,11 @@ async function main(argv = [], deps = {}) {
     const code = ['MANIFEST_INVALID', 'MANIFEST_TOO_LARGE', 'REGISTRY_MISSING', 'REGISTRY_INVALID', 'EXPORT_FAILED'].includes(candidateCode) ? candidateCode : 'EXPORT_FAILED'
     const message = code === 'MANIFEST_TOO_LARGE'
       ? 'manifest превысил допустимый размер'
-      : 'Не удалось выполнить выгрузку'
+      : code === 'REGISTRY_MISSING'
+        ? 'реестр коннекторов не найден: нужный коннектор не настроен'
+        : code === 'REGISTRY_INVALID'
+          ? 'файл реестра коннекторов повреждён'
+          : 'Не удалось выполнить выгрузку'
     const report = buildReport({
       exportedAt,
       files: [],

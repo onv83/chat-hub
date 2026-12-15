@@ -164,8 +164,15 @@ function validateConnector(entry, roots, service, options = {}) {
   return result
 }
 
+// P2-14: реестр читается точечно. Вызывающий перечисляет сервисы, которые
+// реально нужны запуску; записи остальных сервисов не валидируются и не
+// попадают в результат. Без services сохраняется полная проверка — так реестр
+// читают установка, статус и старые вызовы.
 function loadRegistry(filePath, roots, options = {}) {
   const target = filePath || defaultRegistryPath()
+  const only = Array.isArray(options.services)
+    ? new Set(options.services.filter(service => typeof service === 'string' && service !== ''))
+    : null
   let raw
   try {
     raw = fs.readFileSync(target, 'utf8')
@@ -189,6 +196,7 @@ function loadRegistry(filePath, roots, options = {}) {
 
   const connectors = {}
   for (const [service, entry] of Object.entries(parsed.connectors)) {
+    if (only && !only.has(service)) continue
     if (typeof service !== 'string' || service.trim() === '') {
       throw makeError('REGISTRY_INVALID', 'имя сервиса должно быть непустой строкой')
     }
