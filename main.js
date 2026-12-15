@@ -11,6 +11,14 @@ const os = require('os')
 const crypto = require('crypto')
 const { installGuestNotificationPolicy } = require('./guest-notification-policy')
 
+// P2-12: общий с мостом потоковый декодер и пределы чтения. Модуль грузится
+// лениво, как остальные mcp-export-модули: main.js должен загружаться и без него.
+let mcpByteStreamCache = null
+function mcpByteStreamModule() {
+  if (!mcpByteStreamCache) mcpByteStreamCache = require('./mcp-export/core/byte-stream')
+  return mcpByteStreamCache
+}
+
 // Корпоративные хосты не должны уходить в системный прокси, если он включён.
 // Список задаётся локально через CHATHUB_PROXY_BYPASS (через запятую), шаблоны
 // вроде *.example.com поддерживаются Electron; в публичном коде адресов нет.
@@ -2155,6 +2163,8 @@ function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLi
   const effectiveLimit = Number.isSafeInteger(chatMessageLimit) && chatMessageLimit >= MCP_CHAT_MESSAGE_LIMIT_MIN && chatMessageLimit <= MCP_CHAT_MESSAGE_LIMIT_MAX
     ? chatMessageLimit
     : mcpChatMessageLimitValue(manifest && manifest.chatMessageLimit)
+  // Модуль нужен до spawn: ошибка загрузки не должна оставить живой child.
+  const stream = mcpByteStreamModule()
   return new Promise(resolve => {
     let child
     try {
@@ -2179,8 +2189,13 @@ function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLi
       resolve({ ok: false, code: 'EXPORT_FAILED' })
       return
     }
-    const state = { child, finished: false, cancelled: false, timer: null, stdout: '', stderr: '' }
+    const state = { child, finished: false, cancelled: false, timer: null, stderr: '' }
     mcpExportState = state
+    // P2-12: stdout декодируется потоково и ограничен по байтам. Отчёт — JSON
+    // целиком в памяти, поэтому предел обязателен, а код отказа — явный.
+    const stdoutLimit = stream.limitFromEnv('CHATHUB_BRIDGE_STDOUT_MAX_BYTES', stream.DEFAULT_MAX_OUTPUT_BYTES)
+    const stdout = stream.createUtf8Collector({ maxBytes: stdoutLimit, code: 'EXPORT_OUTPUT_LIMIT' })
+    const stderrDecoder = stream.createUtf8Decoder()
     const finish = report => {
       if (state.finished) return
       state.finished = true
@@ -2197,15 +2212,28 @@ function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLi
     const drainStderr = () => {
       let index
       while ((index = state.stderr.indexOf('\n')) >= 0) {
-        const line = state.stderr.slice(0, index).trim()
+        let line = state.stderr.slice(0, index).trim()
         state.stderr = state.stderr.slice(index + 1)
+        // Одна гигантская строка не должна раздувать событие прогресса.
+        if (line.length > stream.DEFAULT_MAX_LINE_CHARS) line = line.slice(0, stream.DEFAULT_MAX_LINE_CHARS) + '…'
         if (line) emitMcpProgressLine(line)
       }
+      // Хвост без перевода строки ограничен: причина сбоя — в конце строки,
+      // поэтому сохраняем последние символы, а не первые.
+      if (state.stderr.length > stream.DEFAULT_MAX_LINE_CHARS) {
+        state.stderr = state.stderr.slice(-stream.DEFAULT_MAX_LINE_CHARS)
+      }
     }
-    child.stdout.on('data', chunk => { if (!state.finished && mcpExportActive === generation) state.stdout += String(chunk) })
+    child.stdout.on('data', chunk => {
+      if (state.finished || mcpExportActive !== generation) return
+      if (stdout.push(chunk)) return
+      // Предел превышен: читать дальше некуда, отчёт не станет валидным.
+      killMcpTree(child)
+      finish({ ok: false, code: 'EXPORT_OUTPUT_LIMIT' })
+    })
     child.stderr.on('data', chunk => {
       if (state.finished || mcpExportActive !== generation) return
-      state.stderr += String(chunk)
+      state.stderr += stderrDecoder.write(chunk)
       drainStderr()
     })
     child.on('error', () => finish({ ok: false, code: 'EXPORT_FAILED' }))
@@ -2213,10 +2241,11 @@ function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLi
     try { child.stdin.end(JSON.stringify(manifest)) } catch { killMcpTree(child); finish({ ok: false, code: 'EXPORT_FAILED' }) }
     child.on('close', () => {
       if (state.finished || mcpExportActive !== generation) return
+      state.stderr += stderrDecoder.end()
       drainStderr()
       const rest = state.stderr.trim()
-      if (rest) emitMcpProgressLine(rest)
-      finish(parseMcpReport(state.stdout) || { ok: false, code: 'EXPORT_FAILED' })
+      if (rest) emitMcpProgressLine(rest.length > stream.DEFAULT_MAX_LINE_CHARS ? rest.slice(0, stream.DEFAULT_MAX_LINE_CHARS) + '…' : rest)
+      finish(parseMcpReport(stdout.result().text) || { ok: false, code: 'EXPORT_FAILED' })
     })
   })
 }
@@ -2452,7 +2481,7 @@ function qaSelectExportBatch(manifest, service, indices) {
   const candidates = manifest.chats.filter(chat => chat && chat.service === service)
   if (new Set(selected).size !== selected.length || selected.some(i => !Number.isSafeInteger(i) || i >= candidates.length)) throw new Error('QA_BATCH_INVALID')
   const chats = selected.map(i => candidates[i])
-  return { ...manifest, chats, selectedChats: chats, skipped: [] }
+  return { ...manifest, chats, selectedChats: chats.map(chat => ({ pinId: chat.pinId, service: chat.service })), skipped: [] }
 }
 
 // P1-02: краткий план до запуска. Путь и охват renderer не передаёт — main
@@ -2651,13 +2680,17 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     if (result && Array.isArray(result.errors)) aggregate.errors.push(...result.errors)
     const entries = result && Array.isArray(result.chats) ? result.chats : []
     if (entries.length === 1 && String(entries[0].pinId) === String(chat.pinId) && entries[0].service === chat.service) aggregate.chats.push(entries[0])
-    else batchError(chat, result && ['EXPORT_TIMEOUT', 'EXPORT_CANCELLED', 'EXPORT_FAILED'].includes(result.code) ? result.code : 'EXPORT_BATCH_FAILED')
+    else batchError(chat, result && ['EXPORT_TIMEOUT', 'EXPORT_CANCELLED', 'EXPORT_FAILED', 'EXPORT_OUTPUT_LIMIT'].includes(result.code) ? result.code : 'EXPORT_BATCH_FAILED')
   }
   try {
+    // Основа manifest на одну запись: копируем общие поля один раз, дальше
+    // меняются только chats/selectedChats/batchStart. Сам чат передаётся
+    // ссылкой — второй копии объекта (с prefetched-сообщениями) нет.
+    const batchManifestBase = { ...manifest, skipped: [], maxNotes: [] }
     for (let batchIndex = 0; batchIndex < selectedChats.length; batchIndex++) {
       const selected = selectedChats[batchIndex]
       if (active.cancelled) { batchError(selected, 'EXPORT_CANCELLED'); continue }
-      manifest = { ...manifest, chats: [selected], selectedChats: [selected], skipped: [], maxNotes: [], batchStart: batchIndex + 1 }
+      manifest = modules.plan.singleChatManifest(batchManifestBase, selected, batchIndex + 1)
       active.phase = 'prefetch'
       active.service = ''
       try {
@@ -2696,8 +2729,12 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
       const collected = run.status === 'ok' && run.value
         ? run.value
         : { prefetched: checkpoint, notes: [run.status === 'cancelled' ? 'MAX: EXPORT_CANCELLED' : (run.status === 'timeout' ? 'MAX: MAX_HOST_TIMEOUT' : 'MAX: MAX_HOST_FAILED')] }
+      // Записи checkpoint уже прошли maxPublicEntry (санитизация и копия
+      // сообщений) — второй копии того же массива здесь не делаем. Не
+      // попавшие в checkpoint (отмена) санитизируются как раньше.
       for (const chat of maxChats) {
-        chat.prefetched = maxPublicEntry(collected.prefetched.get(chat.pinId) || maxPrefetchedFailure())
+        chat.prefetched = checkpoint.get(chat.pinId)
+          || maxPublicEntry(collected.prefetched.get(chat.pinId) || maxPrefetchedFailure())
       }
       // Один host-повтор для MAX: новый сбор того же пина со свежим control,
       // без checkpoint и прогресса — файл и уведомления остаются однократными.

@@ -16,6 +16,9 @@ const { verifyFileIntegrity, INTEGRITY_CODES } = require('../core/export-integri
 const { createClient, redact, unwrapToolResult } = require('./mcp-client')
 const { loadRegistry } = require('./registry')
 const { buildReport, writeStdout } = require('./report')
+// P2-12: общие пределы чтения и планирование имён — одна реализация на мост и main.
+const { readUtf8Stream, limitFromEnv, DEFAULT_MAX_MANIFEST_BYTES } = require('../core/byte-stream')
+const { normalizeEntryName, prepareEntries, findOwnedName, hasOwnerMarker } = require('../core/naming-plan')
 
 const DAY_MS = 24 * 60 * 60 * 1000
 // Fixed TG diagnostics that may cross the report boundary. A code is a label,
@@ -90,6 +93,12 @@ function makeError(code, message) {
   const error = new Error(`${code}: ${message}`)
   error.code = code
   return error
+}
+
+// Имя резервной копии прошлой версии файла: одно правило и для планирования
+// имени, и для учёта файлов, появившихся в каталоге в этом прогоне.
+function prevFileName(name) {
+  return name.slice(0, -3) + '.prev.md'
 }
 
 function codeOf(error, fallback) {
@@ -1371,6 +1380,36 @@ async function runExportBatch(manifest, options = {}) {
       }
       return file
     }
+    // Каталог читается один раз на прогон. Имена, записанные в этом прогоне,
+    // учитывает usedNames, поэтому повторный readdir на каждую группу не нужен
+    // и не может «потерять» только что записанный файл.
+    let dirEntries = []
+    try { dirEntries = fs.readdirSync(manifest.exportDir) } catch (error) {
+      // A custom writer can use a virtual destination; the real writer validates it.
+      let missing = false
+      try { missing = error?.code === 'ENOENT' } catch {}
+      if (!missing) throw error
+    }
+    const preparedEntries = prepareEntries(dirEntries)
+    const byKey = new Map()
+    for (const item of preparedEntries) {
+      if (!byKey.has(item.key)) byKey.set(item.key, [])
+      byKey.get(item.key).push(item.name)
+    }
+    // Снимок каталога не знает про файлы этого прогона. Добавляем записанное
+    // имя и созданный .prev: иначе следующая группа могла бы занять чужую
+    // резервную копию, если имя чата само заканчивается на «.prev».
+    const rememberWritten = name => {
+      const add = value => {
+        const key = normalizeEntryName(value)
+        const list = byKey.get(key)
+        if (!list) { byKey.set(key, [value]); return }
+        if (!list.includes(value)) list.push(value)
+      }
+      add(name)
+      const previous = prevFileName(name)
+      try { if (fs.existsSync(path.join(manifest.exportDir, previous))) add(previous) } catch {}
+    }
     for (const [key, sections] of groups) {
       try {
       const perChat = key.startsWith('chat:')
@@ -1399,25 +1438,19 @@ async function runExportBatch(manifest, options = {}) {
       const owner = crypto.createHash('sha256').update(key).digest('hex')
       const marker = `<!-- chathub-export-owner-v1:${owner} -->`
       const yamlMarker = `# chathub-export-owner-v1:${owner}`
-      const nameKey = name => name.normalize('NFC').toUpperCase()
-      const prevName = name => name.slice(0, -3) + '.prev.md'
-      let entries = []
-      try { entries = fs.readdirSync(manifest.exportDir) } catch (error) {
-        // A custom writer can use a virtual destination; the real writer validates it.
-        let missing = false
-        try { missing = error?.code === 'ENOENT' } catch {}
-        if (!missing) throw error
-      }
-      const byKey = new Map()
-      for (const entry of entries) {
-        const k = nameKey(entry)
-        if (!byKey.has(k)) byKey.set(k, [])
-        byKey.get(k).push(entry)
-      }
+      // Маркер стоит в начале файла: читаем префикс, а не всю прежнюю выгрузку.
+      const markerForms = [marker, '---\n' + yamlMarker]
+      const nameKey = normalizeEntryName
+      const prevName = prevFileName
+      // Внутри группы одно и то же имя может проверяться несколько раз
+      // (occupied и поиск владельца): результат чтения префикса кэшируем.
+      const ownedCache = new Map()
       const isOwned = entry => {
         if (!entry) return false
-        const text = fs.readFileSync(path.join(manifest.exportDir, entry), 'utf8')
-        return text.startsWith(marker + '\n') || text.startsWith('---\n' + yamlMarker + '\n')
+        if (ownedCache.has(entry)) return ownedCache.get(entry)
+        const owned = hasOwnerMarker(path.join(manifest.exportDir, entry), markerForms)
+        ownedCache.set(entry, owned)
+        return owned
       }
       const occupied = candidate => {
         const primaries = byKey.get(nameKey(candidate)) || []
@@ -1430,12 +1463,8 @@ async function runExportBatch(manifest, options = {}) {
       }
       // Search owner among the preferred base and numbered variants before
       // allocating a vacant base; this survives changed manifest composition.
-      let name = null
-      for (const entry of entries) {
-        const esc = nameKey(preferredName.slice(0, -3)).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        if (!new RegExp('^' + esc + '(?:-[0-9]+)?\\.MD$').test(nameKey(entry))) continue
-        if (!occupied(entry) && isOwned(entry)) { name = entry; break }
-      }
+      // Шаблон имени компилируется один раз на группу (findOwnedName).
+      let name = findOwnedName(preparedEntries, preferredName, { isOwned, occupied })
       if (!name) {
         name = preferredName
         let index = 2
@@ -1481,6 +1510,7 @@ async function runExportBatch(manifest, options = {}) {
         const count = sections.reduce((sum, section) => sum + section.messages.length, 0)
         const file = recordCommitted(target, path.join(manifest.exportDir, name), content, perChat ? chatTitle : project, count, null, key)
         verifyCommittedFile(target, content, sections, file)
+        rememberWritten(name)
         log({ event: 'file_written', project: perChat ? chatTitle : project, count })
       } catch (error) {
         const detail = describeWriteError(error)
@@ -1488,6 +1518,7 @@ async function runExportBatch(manifest, options = {}) {
           const count = sections.reduce((sum, section) => sum + section.messages.length, 0)
           const file = recordCommitted(detail.path, path.join(manifest.exportDir, name), content, perChat ? chatTitle : project, count, detail.recoveryPath, key)
           verifyCommittedFile(detail.path, content, sections, file)
+          rememberWritten(name)
           warnings.push({ code: detail.code, path: detail.path, recoveryPath: detail.recoveryPath })
           requiredNotes.push(`EXPORT_RECOVERY_CLEANUP_FAILED: записан ${detail.path}; возможно остался recovery ${detail.recoveryPath}`)
           log({ event: 'file_written_recovery_warning', project: perChat ? chatTitle : project, count, code: detail.code })
@@ -1698,6 +1729,34 @@ function loadAdapters() {
   }
 }
 
+// P2-12: manifest читается потоково и с пределом. Предел сужается через
+// CHATHUB_MANIFEST_MAX_BYTES (диагностика/тесты), по умолчанию — 64 МиБ.
+const MAX_MANIFEST_BYTES = limitFromEnv('CHATHUB_MANIFEST_MAX_BYTES', DEFAULT_MAX_MANIFEST_BYTES)
+
+// Чтение manifest: файл — с проверкой размера, stdin — потоково. Возвращает
+// текст; превышение предела — MANIFEST_TOO_LARGE, а не «пустой» manifest.
+async function readManifestText(source, deps = {}) {
+  const maxBytes = Number.isSafeInteger(deps.maxManifestBytes) && deps.maxManifestBytes > 0
+    ? deps.maxManifestBytes
+    : MAX_MANIFEST_BYTES
+  if (source !== '-') {
+    let size = null
+    try { size = fs.statSync(source).size } catch { size = null }
+    if (size !== null && size > maxBytes) {
+      throw makeError('MANIFEST_TOO_LARGE', `manifest больше предела ${maxBytes} байт`)
+    }
+    const text = fs.readFileSync(source, 'utf8')
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw makeError('MANIFEST_TOO_LARGE', `manifest больше предела ${maxBytes} байт`)
+    }
+    return text
+  }
+  const stream = deps.stdin || process.stdin
+  const read = await readUtf8Stream(stream, { maxBytes, code: 'MANIFEST_TOO_LARGE' })
+  if (!read.ok) throw makeError('MANIFEST_TOO_LARGE', `manifest превысил предел ${maxBytes} байт`)
+  return read.text
+}
+
 async function main(argv = [], deps = {}) {
   if (Array.isArray(argv) && argv[0] === '--probe') return probeMode(argv.slice(1), deps)
   const now = deps.now instanceof Date ? deps.now : new Date()
@@ -1714,8 +1773,10 @@ async function main(argv = [], deps = {}) {
     const args = parseArgs(argv)
     let manifest
     try {
-      manifest = JSON.parse(fs.readFileSync(args.manifest === '-' ? 0 : args.manifest, 'utf8'))
-    } catch {
+      manifest = JSON.parse(await readManifestText(args.manifest, deps))
+    } catch (error) {
+      // Предел — отдельный код: пустой manifest выглядел бы как битый JSON.
+      if (codeOf(error, '') === 'MANIFEST_TOO_LARGE') throw error
       throw makeError('MANIFEST_INVALID', `не удалось прочитать manifest: ${args.manifest}`)
     }
     if (args.out) {
@@ -1787,8 +1848,10 @@ async function main(argv = [], deps = {}) {
     return report
   } catch (error) {
     const candidateCode = codeOf(error, 'EXPORT_FAILED')
-    const code = ['MANIFEST_INVALID', 'REGISTRY_MISSING', 'REGISTRY_INVALID', 'EXPORT_FAILED'].includes(candidateCode) ? candidateCode : 'EXPORT_FAILED'
-    const message = 'Не удалось выполнить выгрузку'
+    const code = ['MANIFEST_INVALID', 'MANIFEST_TOO_LARGE', 'REGISTRY_MISSING', 'REGISTRY_INVALID', 'EXPORT_FAILED'].includes(candidateCode) ? candidateCode : 'EXPORT_FAILED'
+    const message = code === 'MANIFEST_TOO_LARGE'
+      ? 'manifest превысил допустимый размер'
+      : 'Не удалось выполнить выгрузку'
     const report = buildReport({
       exportedAt,
       files: [],

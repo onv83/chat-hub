@@ -23,6 +23,38 @@ function formatExportedAt(date) {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}+07:00`
 }
 
+// Единственная авторитетная коллекция записей — chats. selectedChats несёт
+// только ссылки на них: иначе тот же объект (с prefetched-сообщениями)
+// сериализуется в manifest дважды.
+function chatRef(chat) {
+  if (!chat || typeof chat !== 'object') return null
+  const ref = { pinId: chat.pinId }
+  if (typeof chat.service === 'string' && chat.service) ref.service = chat.service
+  return ref
+}
+
+function selectedChatRefs(chats) {
+  const refs = []
+  for (const chat of Array.isArray(chats) ? chats : []) {
+    const ref = chatRef(chat)
+    if (ref) refs.push(ref)
+  }
+  return refs
+}
+
+// Manifest ровно на одну запись: сама запись передаётся ссылкой, а не копией.
+function singleChatManifest(manifest, chat, batchStart) {
+  const batch = Number.isSafeInteger(batchStart) && batchStart > 0 ? { batchStart } : {}
+  return {
+    ...manifest,
+    chats: [chat],
+    selectedChats: selectedChatRefs([chat]),
+    skipped: [],
+    maxNotes: [],
+    ...batch
+  }
+}
+
 function deriveChatId(service, url) {
   if (service === 'tg') {
     // Telegram адресуется якорем: #@username или #-100… (peer id).
@@ -106,7 +138,7 @@ function buildManifest(pins, options) {
       depthDays: null
     } : { depthDays: options.depthDays }),
     exportDir: options.exportDir,
-    ...(options.schemaVersion === 2 ? { selectedChats: chats } : {}),
+    ...(options.schemaVersion === 2 ? { selectedChats: selectedChatRefs(chats) } : {}),
     chats,
     skipped
   }
@@ -151,13 +183,12 @@ function selectPins(manifest, pinIds) {
   const chats = (Array.isArray(manifest.chats) ? manifest.chats : [])
     .filter(chat => chat && allowed.has(String(chat.pinId)))
   if (!chats.length) return { ok: false, code: 'PINS_NOT_FOUND' }
-  const selectedChats = Array.isArray(manifest.selectedChats)
-    ? manifest.selectedChats.filter(chat => chat && allowed.has(String(chat.pinId)))
-    : chats
+  // selectedChats — производная от chats: те же пины, но ссылками.
+  const selectedChats = selectedChatRefs(chats)
   const skipped = Array.isArray(manifest.skipped)
     ? manifest.skipped.filter(chat => chat && allowed.has(String(chat.pinId)))
     : []
   return { ok: true, manifest: { ...manifest, chats, selectedChats, skipped } }
 }
 
-module.exports = { buildManifest, deriveChatId, groupByProject, normalizePinIds, selectPins }
+module.exports = { buildManifest, deriveChatId, groupByProject, normalizePinIds, selectPins, chatRef, selectedChatRefs, singleChatManifest }
