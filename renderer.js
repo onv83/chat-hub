@@ -10704,6 +10704,10 @@ function mcpErrorExplanation(code) {
   switch (code) {
     case 'EXPORT_DIR_MISSING': return 'Сначала выберите папку выгрузки.'
     case 'EXPORT_DIR_FORBIDDEN': return 'Эта папка внутри профиля ChatHub или путь не абсолютный. Выберите другую папку.'
+    case 'EXPORT_DIR_NOT_CANONICAL': return 'Путь папки изменился: он ведёт через ссылку. Выберите папку заново.'
+    case 'EXPORT_DIR_UNVERIFIED': return 'Не удалось проверить папку выгрузки. Выберите другую папку.'
+    case 'EXPORT_DIR_NOT_DIR': return 'Путь выгрузки не является папкой. Выберите другую папку.'
+    case 'EXPORT_DIR_NOT_WRITABLE': return 'Нет доступа на запись в папку выгрузки. Выберите другую папку.'
     case 'NO_PROJECTS': return 'В избранном нет чатов с заполненным проектом.'
     case 'EXPORT_BUSY': return 'Выгрузка уже идёт. Дождитесь окончания или отмените её.'
     case 'PINS_EMPTY': return 'Не выбрано ни одного чата для повторной выгрузки.'
@@ -12591,6 +12595,9 @@ function initMcpSettings(sec) {
         dirInput.value = state.cfg.mcpExportDir
         mcpSetFieldStatus(dirStatus, '')
         setMcpReport(report, ['Папка выгрузки сохранена.'])
+      } else if (result && result.canceled === false && result.ok === false) {
+        // Main не подтвердил каталог: не сохраняем путь и говорим почему.
+        setMcpReport(report, [mcpErrorExplanation(result.code)])
       }
     } catch (error) {
       state.cfg.mcpExportDir = previousDir
@@ -13329,6 +13336,7 @@ function renderPinRows(host) {
         if (result && result.ok === true) {
           const count = Number.isFinite(result.count) ? result.count : 0
           let text = 'Список избранного: ' + count + ' чатов → ' + result.path
+          if (result.conflict === true) text += '; файл с тем же именем принадлежал другому приложению, сохранено под свободным именем'
           if (result.readback === 'failed') text += '; файл записан, но проверка чтением не удалась'
           if (result.warning && result.warning.code === 'EXPORT_RECOVERY_CLEANUP_FAILED') {
             text += '; возможно остался recovery: ' + result.warning.recoveryPath
@@ -13534,7 +13542,10 @@ function favoritesExportErrorText(code) {
   if (code === 'EXPORT_DIR_MISSING') return 'Не удалось выгрузить избранное: папка не найдена'
   if (code === 'EXPORT_DIR_NOT_DIR') return 'Не удалось выгрузить избранное: путь не является папкой'
   if (code === 'EXPORT_DIR_NOT_WRITABLE') return 'Не удалось выгрузить избранное: нет доступа к папке'
+  if (code === 'EXPORT_DIR_FORBIDDEN') return 'Не удалось выгрузить избранное: папка внутри профиля ChatHub или путь относительный'
+  if (code === 'EXPORT_DIR_NOT_CANONICAL' || code === 'EXPORT_DIR_UNVERIFIED') return 'Не удалось выгрузить избранное: папка подменена ссылкой или не проверяется'
   if (code === 'EXPORT_NAME_INVALID') return 'Не удалось выгрузить избранное: недопустимое имя файла'
+  if (code === 'EXPORT_TARGET_FOREIGN' || code === 'EXPORT_PREV_FOREIGN') return 'Не удалось выгрузить избранное: одноимённый файл создан другим приложением'
   return 'Не удалось выгрузить избранное' + (code ? ': ' + code : '')
 }
 

@@ -613,7 +613,10 @@ test('mcpChooseDir: путь берётся из диалога, аргумен�
   const chosen = path.join(f.dir, 'export-choice')
   f.dialogState.result = { canceled: false, filePaths: [chosen] }
   const result = await f.invoke('mcp:choose-dir', 'C:/evil', { path: 'C:/evil' })
-  assert.deepEqual(plain(result), { canceled: false, path: chosen })
+  // main закрепляет выбор: отдаёт канонический путь и подтверждает его (ok),
+  // а сам каталог создаёт, потому что диалог шёл с createDirectory.
+  assert.deepEqual(plain(result), { canceled: false, path: chosen, ok: true })
+  assert.equal(fs.statSync(chosen).isDirectory(), true)
   assert.equal(f.dialogState.calls.length, 1)
   assert.equal(f.dialogState.calls[0][0], f.windows[0])
   assert.deepEqual(Array.from(f.dialogState.calls[0][1].properties), ['openDirectory', 'createDirectory'])
@@ -1477,4 +1480,174 @@ test('favorites:export отказывает чужому sender и ничего 
   assert.match(String(error.message), /Unauthorized IPC sender/)
   assert.equal(value, undefined)
   assert.deepEqual(fs.readdirSync(exportDir), [])
+})
+
+/* ---------- P1-04: единая проверка каталога и чужой одноимённый файл ---------- */
+
+const favoritesCore = appRequire('./mcp-export/core/favorites')
+const writeCore = appRequire('./mcp-export/core/write')
+
+test('mcpChooseDir: профиль, относительный путь и файл вместо каталога не подтверждаются', async t => {
+  const f = fixture(t, { config: { services: [], pinned: basePinned } })
+  const file = path.join(f.dir, 'not-a-dir.txt')
+  fs.writeFileSync(file, 'x')
+  for (const [bad, code] of [[f.profileDir, 'EXPORT_DIR_FORBIDDEN'], ['relative/choice', 'EXPORT_DIR_FORBIDDEN'], [file, 'EXPORT_DIR_NOT_DIR']]) {
+    f.dialogState.result = { canceled: false, filePaths: [bad] }
+    const result = await f.invoke('mcp:choose-dir')
+    assert.equal(result.canceled, false, String(bad))
+    assert.equal(result.ok, false, String(bad))
+    assert.equal(result.path, '', 'путь не подтверждён: ' + bad)
+    assert.equal(result.code, code, String(bad))
+  }
+  // Подтверждённый путь main отдаёт каноническим: «..» в выборе не сохраняется.
+  const messy = path.join(f.dir, 'nested', '..', 'export-choice-canonical')
+  f.dialogState.result = { canceled: false, filePaths: [messy] }
+  const canonical = await f.invoke('mcp:choose-dir')
+  assert.equal(canonical.ok, true)
+  assert.equal(canonical.path, path.resolve(messy))
+})
+
+test('mcpChooseDir: каталог, заменённый ссылкой, не подтверждается', async t => {
+  const f = fixture(t, { config: { services: [], pinned: basePinned } })
+  const real = fs.mkdtempSync(path.join(scratch, 'choose-real-'))
+  const link = path.join(f.dir, 'choose-link')
+  fs.symlinkSync(real, link, 'junction')
+  t.after(() => { try { fs.unlinkSync(link) } catch {}; fs.rmSync(real, { recursive: true, force: true }) })
+  f.dialogState.result = { canceled: false, filePaths: [link] }
+  const result = await f.invoke('mcp:choose-dir')
+  assert.equal(result.ok, false)
+  assert.equal(result.path, '')
+  assert.equal(result.code, 'EXPORT_DIR_NOT_CANONICAL')
+})
+
+test('mcpExport: каталог, заменённый ссылкой, не запускает мост', async t => {
+  const real = fs.mkdtempSync(path.join(scratch, 'export-real-'))
+  const link = path.join(scratch, 'export-link-' + process.pid + '-' + Date.now())
+  fs.symlinkSync(real, link, 'junction')
+  t.after(() => { try { fs.unlinkSync(link) } catch {}; fs.rmSync(real, { recursive: true, force: true }) })
+  const f = fixture(t, { config: exportConfig(link) })
+  const result = await f.invoke('mcp:export')
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'EXPORT_DIR_NOT_CANONICAL')
+  assert.equal(f.spawns.length, 0)
+  assert.deepEqual(fs.readdirSync(real), [])
+})
+
+test('favorites:export: без подтверждения и с относительным путём файл не пишется', async t => {
+  const empty = fixture(t, { config: { services: [], pinned: basePinned } })
+  assert.equal((await empty.invoke('favorites:export')).code, 'CANCELLED')
+  assert.equal(empty.saveState.calls.length, 1)
+  const relativePath = path.join('relative', 'fav-exports-' + process.pid)
+  const relative = fixture(t, { config: exportConfig(relativePath) })
+  const result = await relative.invoke('favorites:export')
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'EXPORT_DIR_FORBIDDEN')
+  assert.equal(fs.existsSync(path.resolve(relativePath)), false)
+})
+
+test('favorites:export: профиль, удалённый и подменённый каталоги не получают файл', async t => {
+  const f = fixture(t, { config: { services: [], pinned: basePinned } })
+  assert.equal(await f.saveConfig({ ...f.config, mcpExportDir: path.join(f.profileDir, 'exports') }), true)
+  const forbidden = await f.invoke('favorites:export')
+  assert.equal(forbidden.ok, false)
+  assert.equal(forbidden.code, 'EXPORT_DIR_FORBIDDEN')
+  assert.equal(fs.readdirSync(f.profileDir).some(name => name.endsWith('.md')), false)
+  assert.equal(fs.existsSync(path.join(f.profileDir, 'exports')), false)
+
+  const real = fs.mkdtempSync(path.join(scratch, 'fav-dir-'))
+  assert.equal(await f.saveConfig({ ...f.config, mcpExportDir: real }), true)
+  // Каталог исчез после подтверждения: отказ, а не запись «рядом».
+  fs.rmSync(real, { recursive: true, force: true })
+  const missing = await f.invoke('favorites:export')
+  assert.equal(missing.ok, false)
+  assert.equal(missing.code, 'EXPORT_DIR_MISSING')
+
+  // Тот же путь после подтверждения подменён ссылкой на чужой каталог.
+  const target = fs.mkdtempSync(path.join(scratch, 'fav-target-'))
+  fs.symlinkSync(target, real, 'junction')
+  t.after(() => { try { fs.unlinkSync(real) } catch {}; fs.rmSync(target, { recursive: true, force: true }) })
+  const changed = await f.invoke('favorites:export')
+  assert.equal(changed.ok, false)
+  assert.equal(changed.code, 'EXPORT_DIR_NOT_CANONICAL')
+  assert.deepEqual(fs.readdirSync(target), [])
+})
+
+test('favorites:export: чужой одноимённый файл и его .prev не меняются, файл получает суффикс', async t => {
+  const exportDir = fs.mkdtempSync(path.join(scratch, 'fav-conflict-'))
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const name = favoritesCore.fileName(new Date())
+  const foreignPath = path.join(exportDir, name)
+  const foreignPrevPath = path.join(exportDir, writeCore.previousName(name))
+  const foreign = Buffer.from('# Чужой файл\nне трогать\n', 'utf8')
+  const foreignPrev = Buffer.from('чужая предыдущая версия\n', 'utf8')
+  fs.writeFileSync(foreignPath, foreign)
+  fs.writeFileSync(foreignPrevPath, foreignPrev)
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const result = await f.invoke('favorites:export')
+  assert.equal(result.ok, true)
+  assert.equal(result.conflict, true)
+  assert.equal(result.count, 3)
+  assert.equal(result.readback, 'verified')
+  assert.equal(path.basename(result.path), name.replace(/\.md$/, '-2.md'))
+  assert.equal(path.resolve(result.requested), path.resolve(foreignPath))
+  assert.deepEqual(fs.readFileSync(foreignPath), foreign, 'чужой файл байт-в-байт')
+  assert.deepEqual(fs.readFileSync(foreignPrevPath), foreignPrev, 'чужая предыдущая копия байт-в-байт')
+  assert.match(fs.readFileSync(result.path, 'utf8'), /^count: 3$/m)
+  assert.equal(fs.readdirSync(exportDir).some(entry => entry.includes('.tmp-')), false)
+})
+
+test('favorites:export: чужой .prev не затирается, выгрузка уходит суффиксом', async t => {
+  const exportDir = fs.mkdtempSync(path.join(scratch, 'fav-own-prev-'))
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const name = favoritesCore.fileName(new Date())
+  const ownContent = favoritesCore.renderFavoritesMarkdown([], { exportedAt: '2026-01-01T00:00:00.000Z' })
+  const ownPath = path.join(exportDir, name)
+  const prevPath = path.join(exportDir, writeCore.previousName(name))
+  fs.writeFileSync(ownPath, ownContent)
+  fs.writeFileSync(prevPath, 'чужая предыдущая копия')
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const result = await f.invoke('favorites:export')
+  assert.equal(result.ok, true)
+  assert.equal(result.conflict, true)
+  assert.equal(path.basename(result.path), name.replace(/\.md$/, '-2.md'))
+  assert.equal(fs.readFileSync(ownPath, 'utf8'), ownContent, 'наша прошлая выгрузка не изменена')
+  assert.equal(fs.readFileSync(prevPath, 'utf8'), 'чужая предыдущая копия')
+  assert.equal(result.readback, 'verified')
+})
+
+test('favorites:export: своя прошлая выгрузка перезаписывается с .prev, имя остаётся датой', async t => {
+  const exportDir = fs.mkdtempSync(path.join(scratch, 'fav-own-'))
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const first = await f.invoke('favorites:export')
+  assert.equal(first.ok, true)
+  assert.match(path.basename(first.path), /^favorites_\d{8}\.md$/)
+  const firstContent = fs.readFileSync(first.path, 'utf8')
+  const second = await f.invoke('favorites:export')
+  assert.equal(second.ok, true)
+  assert.equal(second.path, first.path, 'формат имени и путь не меняются')
+  assert.equal(second.conflict, undefined)
+  const prev = path.join(exportDir, writeCore.previousName(path.basename(first.path)))
+  assert.equal(fs.readFileSync(prev, 'utf8'), firstContent, 'прошлая версия сохранена в .prev')
+  assert.equal(second.readback, 'verified')
+})
+
+test('favorites:export: если каталог нельзя проверить (realpath), файл не пишется', async t => {
+  const exportDir = fs.mkdtempSync(path.join(scratch, 'fav-unverified-'))
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, { config: exportConfig(exportDir) })
+  const original = fs.realpathSync
+  fs.realpathSync = () => {
+    const error = new Error('access denied')
+    error.code = 'EACCES'
+    throw error
+  }
+  try {
+    const result = await f.invoke('favorites:export')
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'EXPORT_DIR_UNVERIFIED')
+  } finally {
+    fs.realpathSync = original
+  }
+  assert.deepEqual(fs.readdirSync(exportDir), [], 'при отказе проверить запись не начинается')
 })

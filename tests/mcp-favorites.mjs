@@ -119,3 +119,20 @@ test('Шапка YAML цитирует exported_at и не печатает по
   assert.equal(markdown.includes('SID=1'), false)
   assert.equal(markdown.includes('token'), false)
 })
+
+test('isFavoritesMarkdown: своя выгрузка опознаётся, чужой Markdown — нет', () => {
+  const own = favorites.renderFavoritesMarkdown([pin()], { exportedAt: EXPORTED_AT })
+  assert.equal(favorites.isFavoritesMarkdown(own), true)
+  // Чужой файл с тем же именем не должен считаться нашей прошлой версией:
+  // иначе его перезапишут и уведут в .prev.
+  assert.equal(favorites.isFavoritesMarkdown('# Чужой файл\nтекст\n'), false)
+  assert.equal(favorites.isFavoritesMarkdown('---\ntitle: чужое\n---\n\n# Другое\n'), false)
+  assert.equal(favorites.isFavoritesMarkdown('---\nexported_at: "2026-01-01"\ncount: 1\n---\n\n# Чужое\n'), false)
+  assert.equal(favorites.isFavoritesMarkdown('---\nexported_at: "2026-01-01"\n---\n\n# Избранное\n'), false)
+  assert.equal(favorites.isFavoritesMarkdown('---\ncount: 1\n---\n\n# Избранное\n'), false)
+  assert.equal(favorites.isFavoritesMarkdown(''), false)
+  assert.equal(favorites.isFavoritesMarkdown(null), false)
+  assert.equal(favorites.isFavoritesMarkdown(Buffer.from(own)), false, 'принимается только строка')
+  // Усечённая выгрузка без закрывающей шапки — тоже не наша версия.
+  assert.equal(favorites.isFavoritesMarkdown(own.split('---').slice(0, 2).join('---')), false)
+})

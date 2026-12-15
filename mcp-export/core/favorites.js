@@ -35,6 +35,19 @@ function fileName(date) {
   return `favorites_${dateStamp(date)}.md`
 }
 
+// Признак файла, созданного этой выгрузкой: YAML-шапка с exported_at/count и
+// заголовок «# Избранное». Чужой Markdown с тем же именем не перезаписываем и
+// его предыдущую копию не трогаем — рядом появится файл со свободным суффиксом.
+// Проверка линейная: чужой файл может быть большим, квадратичный разбор тут не нужен.
+function isFavoritesMarkdown(text) {
+  if (typeof text !== 'string' || !text.startsWith('---\n')) return false
+  const end = text.indexOf('\n---\n', 4)
+  if (end < 0) return false
+  const head = text.slice(4, end + 1)
+  if (!/(^|\n)exported_at: "/.test(head) || !/(^|\n)count: \d+(\n|$)/.test(head)) return false
+  return text.startsWith('\n\n# Избранное\n', end + 4)
+}
+
 // Как в markdown.js: значение YAML всегда в кавычках, служебные символы экранируются.
 function yamlQuote(value) {
   const text = String(value ?? '')
@@ -110,4 +123,4 @@ function renderFavoritesMarkdown(pins, options = {}) {
   return lines.join('\n')
 }
 
-module.exports = { renderFavoritesMarkdown, fileName, escapeCell, serviceName, COLUMNS, SERVICE_NAMES }
+module.exports = { renderFavoritesMarkdown, fileName, isFavoritesMarkdown, escapeCell, serviceName, COLUMNS, SERVICE_NAMES }

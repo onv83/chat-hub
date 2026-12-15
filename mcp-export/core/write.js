@@ -54,6 +54,19 @@ function validateDirectory(dir) {
   } catch {
     throw new Error(`EXPORT_DIR_NOT_WRITABLE: каталог экспорта недоступен на запись: ${dir}`)
   }
+  // Канонический путь: подменённый каталог (ссылка или junction) увёл бы
+  // запись в чужое место. Невозможность проверить — отказ, а не «наверное, всё
+  // в порядке»: без realpath нельзя доказать, что пишем именно в этот каталог.
+  let canonical
+  try {
+    canonical = fs.realpathSync(dir)
+  } catch {
+    throw new Error(`EXPORT_DIR_UNVERIFIED: не удалось проверить каталог экспорта: ${dir}`)
+  }
+  const fold = value => process.platform === 'win32' ? value.toLowerCase() : value
+  if (fold(path.resolve(canonical)) !== fold(path.resolve(dir))) {
+    throw new Error(`EXPORT_DIR_NOT_CANONICAL: путь каталога экспорта изменился: ${dir}`)
+  }
 }
 
 // Копия предыдущей версии: 14544_01012027.md → 14544_01012027.prev.md.
@@ -120,27 +133,136 @@ function writeFileExclusiveForDev(dir, name, content) {
   }
 }
 
-function writeFileAtomic(dir, name, content) {
+// Обычный файл на месте цели. Ссылка, каталог или устройство «нашей прошлой
+// выгрузкой» считаться не могут: такой объект не читаем как версию и не
+// заменяем — вызывающий решает, писать ли рядом.
+function readRegularFile(target) {
+  let stat
+  try {
+    stat = fs.lstatSync(target)
+  } catch (error) {
+    if (fsCode(error) === 'ENOENT' || fsCode(error) === 'ENOTDIR') return null
+    throw error
+  }
+  if (!stat.isFile()) throw failure('EXPORT_TARGET_NOT_FILE', { path: target }, null, null)
+  try {
+    return { content: fs.readFileSync(target) }
+  } catch (error) {
+    if (fsCode(error) === 'ENOENT') return null
+    throw error
+  }
+}
+
+// Свободное имя рядом с занятым: favorites_15122026.md → favorites_15122026-2.md.
+// Формат имени, который формирует вызывающий, не меняется — суффикс получает
+// только конфликтная копия.
+function suffixedName(name, index) {
+  const dot = name.toLowerCase().endsWith('.md') ? name.length - 3 : name.length
+  return `${name.slice(0, dot)}-${index}${name.slice(dot)}`
+}
+
+// Исключительная публикация: временный файл (wx + fsync) и жёсткая ссылка на
+// целевое имя. linkSync сам падает EEXIST, поэтому существующий файл не
+// перезаписывается даже при гонке; если ФС не умеет жёсткие ссылки — открытие
+// цели с флагом wx. В обоих случаях чужое имя остаётся нетронутым.
+function publishExclusive(temporary, target, content) {
+  try {
+    fs.linkSync(temporary, target)
+    return
+  } catch (error) {
+    if (fsCode(error) === 'EEXIST') throw error
+  }
+  let descriptor
+  let made = false
+  try {
+    descriptor = fs.openSync(target, 'wx')
+    made = true
+    fs.writeFileSync(descriptor, content)
+    try {
+      fs.fsyncSync(descriptor)
+    } catch (error) {
+      if (fsCode(error) !== 'ENOSYS' && fsCode(error) !== 'EINVAL') throw error
+    }
+    fs.closeSync(descriptor)
+    descriptor = undefined
+  } catch (error) {
+    if (descriptor !== undefined) { try { fs.closeSync(descriptor) } catch {} }
+    if (made) { try { fs.rmSync(target, { force: true }) } catch {} }
+    throw error
+  }
+}
+
+function atomicCreate(directory, name, content) {
+  const target = path.join(directory, name)
+  const suffix = crypto.randomBytes(6).toString('hex')
+  const temporary = path.join(directory, `${name}.tmp-${process.pid}-${suffix}`)
+  let descriptor
+  try {
+    descriptor = fs.openSync(temporary, 'wx')
+    fs.writeFileSync(descriptor, content)
+    try {
+      fs.fsyncSync(descriptor)
+    } catch (error) {
+      if (fsCode(error) !== 'ENOSYS' && fsCode(error) !== 'EINVAL') throw error
+    }
+    fs.closeSync(descriptor)
+    descriptor = undefined
+    publishExclusive(temporary, target, content)
+    return target
+  } catch (error) {
+    if (descriptor !== undefined) { try { fs.closeSync(descriptor) } catch {} }
+    if (fsCode(error) === 'EACCES' || fsCode(error) === 'EPERM' || fsCode(error) === 'EROFS') {
+      throw new Error(`EXPORT_DIR_NOT_WRITABLE: не удалось записать файл экспорта: ${target}`)
+    }
+    throw error
+  } finally {
+    try { fs.rmSync(temporary, { force: true }) } catch {}
+  }
+}
+
+// Чужой одноимённый файл не перезаписываем: пишем рядом первым свободным
+// суффиксом. Ни цель, ни её .prev при этом не читаются как наши версии и не
+// изменяются.
+function writeBeside(directory, name, content) {
+  for (let index = 2; index <= 100; index++) {
+    const candidate = suffixedName(name, index)
+    try {
+      return atomicCreate(directory, candidate, content)
+    } catch (error) {
+      if (fsCode(error) === 'EEXIST') continue
+      throw error
+    }
+  }
+  throw failure('EXPORT_NAME_CONFLICT', { path: path.join(directory, name) }, null, null)
+}
+
+function refuseForeign(directory, name, content, onConflict, code) {
+  if (onConflict === 'suffix') return writeBeside(directory, name, content)
+  throw failure(code, { path: path.join(directory, name) }, null, null)
+}
+
+function writeFileAtomic(dir, name, content, options = {}) {
   if (process.env.CHATHUB_DEV_DATA) return writeFileExclusiveForDev(dir, name, content)
   validateName(name)
   const directory = path.resolve(dir)
   validateDirectory(directory)
-  // Перед перезаписью существующего файла сохраняем его копию: если новый
-  // прогон окажется хуже (усечённый чат), у человека останется прежняя версия.
-  let existing = null
-  try {
-    existing = fs.readFileSync(path.join(directory, name))
-  } catch (error) {
-    // Файла ещё нет — перезаписывать нечего, .prev не создаём.
-    if (fsCode(error) !== 'ENOENT') throw error
-  }
+  // options.isOwn — предикат «это файл нашей выгрузки». Без него поведение
+  // прежнее: перезапись с сохранением .prev. Для «Избранного» предикат задан,
+  // а onConflict='suffix' запрещает затирать чужой одноимённый файл.
+  const isOwn = options && typeof options.isOwn === 'function' ? options.isOwn : null
+  const onConflict = options && options.onConflict === 'suffix' ? 'suffix' : 'error'
+  const owned = state => !isOwn || isOwn(state.content.toString('utf8'))
+  // Конечный объект проверяем ДО чтения предыдущей версии: только обычный
+  // файл (не ссылка и не каталог) может считаться нашей прошлой выгрузкой.
+  const existing = readRegularFile(path.join(directory, name))
+  // Файла ещё нет — перезаписывать нечего, .prev не создаём.
   if (existing === null) return atomicReplace(directory, name, content)
+  if (!owned(existing)) return refuseForeign(directory, name, content, onConflict, 'EXPORT_TARGET_FOREIGN')
   const previous = previousName(name)
   const backupPath = path.join(directory, previous)
-  let oldBackup = null
-  try { oldBackup = fs.readFileSync(backupPath) } catch (error) {
-    if (fsCode(error) !== 'ENOENT') throw error
-  }
+  const oldBackup = readRegularFile(backupPath)
+  // Чужой .prev тоже не трогаем: его содержимое не наша прошлая версия.
+  if (oldBackup !== null && !owned(oldBackup)) return refuseForeign(directory, name, content, onConflict, 'EXPORT_PREV_FOREIGN')
   // Preserve the old generation independently before changing .prev. If rollback
   // fails, keep the recovery file and report both failures and its exact path.
   const recoveryName = `${previous}.recovery-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
@@ -155,7 +277,7 @@ function writeFileAtomic(dir, name, content) {
   if (oldBackup !== null) {
     const fd = fs.openSync(recoveryPath, 'wx')
     try {
-      try { fs.writeFileSync(fd, oldBackup); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+      try { fs.writeFileSync(fd, oldBackup.content); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
     } catch (error) {
       // close may itself have failed before closing the descriptor.
       try { fs.closeSync(fd) } catch {}
@@ -164,7 +286,7 @@ function writeFileAtomic(dir, name, content) {
     }
   }
   try {
-    atomicReplace(directory, previous, existing)
+    atomicReplace(directory, previous, existing.content)
   } catch (error) {
     if (oldBackup !== null) cleanupRecovery(error)
     throw error

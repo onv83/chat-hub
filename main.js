@@ -700,16 +700,108 @@ ipcMain.handle('mcp:prefetch-progress', (event, payload) => {
 })
 
 // exportDir не должен лежать в профиле: отчёты и manifest там не место, а
-// профиль — единственный каталог, который main знает точно.
+// профиль — единственный каталог, который main знает точно. Кроме профиля
+// запрещены установка ChatHub, системные каталоги, корень диска и сам домашний
+// каталог; подкаталоги дома (Документы, Рабочий стол) писать можно.
 function mcpExportDirIsForbidden(dir) {
   if (typeof dir !== 'string' || !path.isAbsolute(dir)) return true
-  let profile = ''
-  try { profile = path.resolve(app.getPath('userData')) } catch { profile = '' }
-  if (!profile) return false
   const fold = value => process.platform === 'win32' ? value.toLowerCase() : value
   const target = fold(path.resolve(dir))
-  const base = fold(profile)
-  return target === base || target.startsWith(base + path.sep)
+  const inside = base => target === base || target.startsWith(base + path.sep)
+  // Профиль: config.json, реестр коннекторов и сессии.
+  try { if (inside(fold(path.resolve(app.getPath('userData'))))) return true } catch {}
+  // Установка приложения и системные каталоги — целиком.
+  const subtrees = [__dirname, process.env.SystemRoot || process.env.windir, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData]
+  for (const root of subtrees) {
+    if (typeof root !== 'string' || !root.trim() || !path.isAbsolute(root)) continue
+    if (inside(fold(path.resolve(root)))) return true
+  }
+  // Корень диска и домашний каталог — только точное совпадение.
+  if (target === fold(path.parse(target).root)) return true
+  const home = process.env.USERPROFILE || (process.env.HOMEDRIVE && process.env.HOMEPATH ? process.env.HOMEDRIVE + process.env.HOMEPATH : '')
+  if (typeof home === 'string' && home.trim() && path.isAbsolute(home) && target === fold(path.resolve(home))) return true
+  return false
+}
+
+// Канонический путь без требования существования листа: недосозданный каталог
+// выгрузки проверяется по реальному родителю, чтобы ссылка в родителе не
+// подменила место записи. null — канонизировать нечего (корень без realpath).
+function canonicalExportPath(absolute) {
+  const missing = []
+  let current = absolute
+  for (let depth = 0; depth < 64; depth++) {
+    try {
+      const real = fs.realpathSync(current)
+      return missing.length ? path.join(real, ...missing.reverse()) : real
+    } catch (error) {
+      const code = error && typeof error.code === 'string' ? error.code : ''
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+      const parent = path.dirname(current)
+      if (parent === current) return null
+      missing.push(path.basename(current))
+      current = parent
+    }
+  }
+  return null
+}
+
+// Единая проверка каталога выгрузки Markdown: диалог выбора, «Открыть папку»,
+// выгрузка чатов и выгрузка избранного проходят только через неё. Путь обязан
+// быть абсолютным и каноническим (realpath), каталог — существующим и вне
+// запрещённых корней. Если проверить нельзя, ответ — отказ: молча писать «куда
+// получилось» запрещено.
+function resolveExportDir(raw, options = {}) {
+  const value = typeof raw === 'string' ? raw.trim() : ''
+  if (!value) return { ok: false, code: 'EXPORT_DIR_MISSING' }
+  // Длина и управляющие символы уже отсечены validateConfig, но вызов может
+  // прийти и из диалога, поэтому проверяем здесь же.
+  if (value.length > 500 || /[\x00-\x1F]/.test(value)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
+  if (!path.isAbsolute(value)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
+  const absolute = path.resolve(value)
+  let canonical
+  try {
+    canonical = canonicalExportPath(absolute)
+  } catch (error) {
+    const code = error && typeof error.code === 'string' ? error.code : ''
+    return { ok: false, code: code === 'ENOENT' || code === 'ENOTDIR' ? 'EXPORT_DIR_MISSING' : 'EXPORT_DIR_UNVERIFIED' }
+  }
+  if (canonical === null) return { ok: false, code: 'EXPORT_DIR_MISSING' }
+  const fold = value => process.platform === 'win32' ? value.toLowerCase() : value
+  // Каталог «изменился», если запрошенный путь и realpath — разные объекты:
+  // ссылка, junction или короткое имя не должны уводить запись в сторону.
+  if (fold(path.resolve(canonical)) !== fold(absolute)) return { ok: false, code: 'EXPORT_DIR_NOT_CANONICAL' }
+  if (mcpExportDirIsForbidden(canonical)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
+  let stat = null
+  try {
+    stat = fs.lstatSync(canonical)
+  } catch (error) {
+    const code = error && typeof error.code === 'string' ? error.code : ''
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      // Запуску выгрузки чатов лист может ещё не существовать: место записи
+      // проверит мост перед первой записью, а запреты уже проверены выше.
+      if (options.mustExist === false) return { ok: true, path: canonical }
+      if (options.create !== true) return { ok: false, code: 'EXPORT_DIR_MISSING' }
+      try {
+        fs.mkdirSync(canonical)
+      } catch (mkdirError) {
+        const mkdirCode = mkdirError && typeof mkdirError.code === 'string' ? mkdirError.code : ''
+        if (mkdirCode === 'EACCES' || mkdirCode === 'EPERM' || mkdirCode === 'EROFS') return { ok: false, code: 'EXPORT_DIR_NOT_WRITABLE' }
+        return { ok: false, code: mkdirCode === 'EEXIST' ? 'EXPORT_DIR_NOT_DIR' : 'EXPORT_DIR_MISSING' }
+      }
+      try { stat = fs.lstatSync(canonical) } catch { return { ok: false, code: 'EXPORT_DIR_UNVERIFIED' } }
+    } else if (code === 'EACCES' || code === 'EPERM') {
+      return { ok: false, code: 'EXPORT_DIR_NOT_WRITABLE' }
+    } else {
+      return { ok: false, code: 'EXPORT_DIR_UNVERIFIED' }
+    }
+  }
+  if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) return { ok: false, code: 'EXPORT_DIR_NOT_DIR' }
+  try {
+    fs.accessSync(canonical, fs.constants.W_OK)
+  } catch {
+    return { ok: false, code: 'EXPORT_DIR_NOT_WRITABLE' }
+  }
+  return { ok: true, path: canonical }
 }
 
 function mcpDepthDays() {
@@ -1947,7 +2039,7 @@ ipcMain.handle('mcp:choose-dir', async event => {
     if (!qaMvpIsTargetDev()) return { ok: false, code: 'QA_DISABLED' }
     const fixed = "C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2/output"
     try { if (fs.lstatSync(fixed).isSymbolicLink() || path.resolve(fs.realpathSync(fixed)).toLowerCase() !== path.resolve(fixed).toLowerCase() || !fs.statSync(fixed).isDirectory()) return { ok: false, code: 'QA_PATH_INVALID' } } catch { return { ok: false, code: 'QA_PATH_INVALID' } }
-    return { canceled: false, path: fixed }
+    return { canceled: false, path: fixed, ok: true }
   }
   const options = { properties: ['openDirectory', 'createDirectory'] }
   let result
@@ -1960,7 +2052,13 @@ ipcMain.handle('mcp:choose-dir', async event => {
   const chosen = result && !result.canceled && Array.isArray(result.filePaths) && typeof result.filePaths[0] === 'string'
     ? result.filePaths[0]
     : ''
-  return { canceled: !chosen, path: chosen }
+  if (!chosen) return { canceled: true, path: '' }
+  // Выбор закрепляется за main: renderer получает только канонический путь,
+  // прошедший ту же проверку, что и обе записи Markdown. Недопустимый или
+  // непроверяемый выбор не отдаём вовсе — иначе его сохранили бы как есть.
+  const checked = resolveExportDir(chosen, { create: true })
+  if (!checked.ok) return { canceled: false, path: '', ok: false, code: checked.code }
+  return { canceled: false, path: checked.path, ok: true }
 })
 
 ipcMain.handle('mcp:open-dir', async event => {
@@ -1975,16 +2073,16 @@ ipcMain.handle('mcp:open-dir', async event => {
   }
   // Путь renderer не передаёт: открываем только сохранённую папку выгрузки.
   // Не создаём её и не открываем профиль — при отсутствии честно говорим код.
-  const exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
-  if (!exportDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
-  if (mcpExportDirIsForbidden(exportDir)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
-  let stat = null
-  try { stat = fs.statSync(exportDir) } catch { return { ok: false, code: 'EXPORT_DIR_NOT_FOUND' } }
-  if (!stat || typeof stat.isDirectory !== 'function' || !stat.isDirectory()) {
-    return { ok: false, code: 'EXPORT_DIR_NOT_FOUND' }
+  const configuredDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
+  if (!configuredDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
+  const checked = resolveExportDir(configuredDir)
+  if (!checked.ok) {
+    // Для проводника «нет каталога» и «это не каталог» — одно и то же.
+    const code = checked.code === 'EXPORT_DIR_MISSING' || checked.code === 'EXPORT_DIR_NOT_DIR' ? 'EXPORT_DIR_NOT_FOUND' : checked.code
+    return { ok: false, code }
   }
   try {
-    const failure = await shell.openPath(exportDir)
+    const failure = await shell.openPath(checked.path)
     if (failure) return { ok: false, code: 'OPEN_DIR_FAILED' }
   } catch {
     return { ok: false, code: 'OPEN_DIR_FAILED' }
@@ -2270,7 +2368,12 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     catch { return { ok: false, code: 'QA_PATH_INVALID' } }
   }
   if (!exportDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
-  if (mcpExportDirIsForbidden(exportDir)) return { ok: false, code: 'EXPORT_DIR_FORBIDDEN' }
+  // P1-04: та же проверка каталога, что у диалога и «Избранного». Для запуска
+  // моста лист может ещё не существовать: проверяем реального родителя, а
+  // существование и запись окончательно проверит write.js перед первой записью.
+  const checkedExportDir = resolveExportDir(exportDir, { mustExist: false })
+  if (!checkedExportDir.ok) return { ok: false, code: checkedExportDir.code }
+  exportDir = checkedExportDir.path
   // P1-02: ревизия и лимит подтверждаются main. Renderer присылает ревизию из
   // плана; смена ревизии означает, что параметры изменились после просмотра, —
   // запуск останавливается до повторного подтверждения.
@@ -2556,9 +2659,13 @@ ipcMain.handle('mcp:cancel', (event, runId) => {
   return true
 })
 
-// Коды записи файла избранного: ошибки writeFileAtomic несут префикс кода,
-// остальное — общий EXPORT_FAILED.
-const FAVORITES_EXPORT_CODES = ['EXPORT_DIR_MISSING', 'EXPORT_DIR_NOT_DIR', 'EXPORT_DIR_NOT_WRITABLE', 'EXPORT_NAME_INVALID']
+// Коды записи файла избранного: ошибки writeFileAtomic и единой проверки
+// каталога несут префикс кода, остальное — общий EXPORT_FAILED.
+const FAVORITES_EXPORT_CODES = [
+  'EXPORT_DIR_MISSING', 'EXPORT_DIR_NOT_DIR', 'EXPORT_DIR_NOT_WRITABLE', 'EXPORT_DIR_FORBIDDEN',
+  'EXPORT_DIR_NOT_CANONICAL', 'EXPORT_DIR_UNVERIFIED', 'EXPORT_NAME_INVALID',
+  'EXPORT_TARGET_NOT_FILE', 'EXPORT_TARGET_FOREIGN', 'EXPORT_PREV_FOREIGN', 'EXPORT_NAME_CONFLICT'
+]
 function favoritesExportErrorCode(error) {
   let message = ''
   try { message = error && typeof error.message === 'string' ? error.message : '' } catch {}
@@ -2595,9 +2702,15 @@ ipcMain.handle('favorites:export', async event => {
   const defaultName = favoritesCore.fileName(now)
   const exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
 
-  let directory = exportDir
+  let directory = ''
   let name = defaultName
-  if (!directory) {
+  if (exportDir) {
+    // Та же проверка, что у диалога выбора и выгрузки чатов: без диалога в
+    // невалидный, относительный или подменённый каталог не пишем вовсе.
+    const checked = resolveExportDir(exportDir)
+    if (!checked.ok) return { ok: false, code: checked.code }
+    directory = checked.path
+  } else {
     const options = {
       title: 'Выгрузить избранное в Markdown',
       defaultPath: defaultName,
@@ -2614,12 +2727,28 @@ ipcMain.handle('favorites:export', async event => {
     if (!picked || picked.canceled || typeof picked.filePath !== 'string' || !picked.filePath) {
       return { ok: false, code: 'CANCELLED' }
     }
-    directory = path.dirname(picked.filePath)
+    // Подтверждённый диалогом путь проходит ту же проверку: профиль, ссылка
+    // или недоступный каталог — отказ до записи, имя файла берём из диалога.
+    const checked = resolveExportDir(path.dirname(picked.filePath))
+    if (!checked.ok) return { ok: false, code: checked.code }
+    directory = checked.path
     name = path.basename(picked.filePath)
   }
   try {
-    const written = writeCore.writeFileAtomic(directory, name, content)
-    return { ok: true, path: written, count: pins.length, ...favoritesReadback(written, content) }
+    // Чужой одноимённый Markdown (и его .prev) не перезаписываем: выгрузка
+    // уходит рядом свободным суффиксом, а проверка чтением подтверждает файл.
+    const written = writeCore.writeFileAtomic(directory, name, content, {
+      isOwn: favoritesCore.isFavoritesMarkdown,
+      onConflict: 'suffix'
+    })
+    const conflict = path.basename(written) !== name
+    return {
+      ok: true,
+      path: written,
+      count: pins.length,
+      ...(conflict ? { conflict: true, requested: path.join(directory, name) } : {}),
+      ...favoritesReadback(written, content)
+    }
   } catch (error) {
     const detail = writeCore.describeWriteError(error)
     if (detail && detail.code === 'EXPORT_RECOVERY_CLEANUP_FAILED' && detail.committed === true && typeof detail.path === 'string' && typeof detail.recoveryPath === 'string') {

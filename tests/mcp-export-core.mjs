@@ -693,6 +693,107 @@ test('Небезопасные имена файлов отклоняются с
   assert.deepEqual(fs.readdirSync(dir), [])
 })
 
+/* ---------- P1-04: чужой одноимённый файл, конечный объект и каталог ---------- */
+
+// Предикат принадлежности в тестах — тот же контракт, что у «Избранного»:
+// нашей считается только выгрузка с шапкой.
+const ownFavorite = text => text.startsWith('---\nfavorites_test: true\n')
+const favoriteContent = marker => `---\nfavorites_test: true\n---\n\n# Избранное\n\n${marker}\n`
+
+test('Чужой одноимённый файл и его .prev не меняются, новая версия — свободным суффиксом', t => {
+  const { writeFileAtomic, previousName } = core('write')
+  const dir = tempDir(t)
+  const name = 'favorites_15122026.md'
+  const prev = previousName(name)
+  const foreignBytes = Buffer.from('чужойMarkdown', 'utf8')
+  const foreignPrevBytes = Buffer.from('чужаяПредыдущая', 'utf8')
+  fs.writeFileSync(path.join(dir, name), foreignBytes)
+  fs.writeFileSync(path.join(dir, prev), foreignPrevBytes)
+  const result = writeFileAtomic(dir, name, favoriteContent('версия 1'), { isOwn: ownFavorite, onConflict: 'suffix' })
+  assert.equal(path.basename(result), 'favorites_15122026-2.md')
+  assert.deepEqual(fs.readFileSync(path.join(dir, name)), foreignBytes, 'чужой файл байт-в-байт')
+  assert.deepEqual(fs.readFileSync(path.join(dir, prev)), foreignPrevBytes, 'чужая предыдущая копия байт-в-байт')
+  assert.equal(fs.readFileSync(result, 'utf8'), favoriteContent('версия 1'))
+  assert.equal(fs.readdirSync(dir).some(entry => entry.includes('.tmp-')), false, 'временных файлов нет')
+  // Повторная выгрузка: чужое имя по-прежнему занято, суффикс следующий свободный.
+  const second = writeFileAtomic(dir, name, favoriteContent('версия 2'), { isOwn: ownFavorite, onConflict: 'suffix' })
+  assert.equal(path.basename(second), 'favorites_15122026-3.md')
+  assert.deepEqual(fs.readFileSync(path.join(dir, name)), foreignBytes)
+  assert.deepEqual(fs.readFileSync(path.join(dir, prev)), foreignPrevBytes)
+})
+
+test('Без onConflict чужой файл даёт EXPORT_TARGET_FOREIGN и не меняется', t => {
+  const { writeFileAtomic, describeWriteError } = core('write')
+  const dir = tempDir(t)
+  const name = 'favorites_15122026.md'
+  fs.writeFileSync(path.join(dir, name), 'чужой')
+  let error = null
+  try { writeFileAtomic(dir, name, favoriteContent('наша'), { isOwn: ownFavorite }) } catch (caught) { error = caught }
+  assert.ok(error)
+  assert.equal(describeWriteError(error).code, 'EXPORT_TARGET_FOREIGN')
+  assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'чужой')
+  assert.deepEqual(fs.readdirSync(dir), [name])
+})
+
+test('Каталог на месте конечного файла отклоняется EXPORT_TARGET_NOT_FILE до чтения .prev', t => {
+  const { writeFileAtomic, describeWriteError } = core('write')
+  const dir = tempDir(t)
+  const name = 'favorites_15122026.md'
+  fs.mkdirSync(path.join(dir, name))
+  let error = null
+  try { writeFileAtomic(dir, name, favoriteContent('наша'), { isOwn: ownFavorite, onConflict: 'suffix' }) } catch (caught) { error = caught }
+  assert.ok(error)
+  assert.equal(describeWriteError(error).code, 'EXPORT_TARGET_NOT_FILE')
+  assert.equal(fs.statSync(path.join(dir, name)).isDirectory(), true, 'объект не заменён файлом')
+  assert.deepEqual(fs.readdirSync(dir), [name])
+})
+
+test('Чужой .prev не затирается и не читается как наша версия: выгрузка уходит суффиксом', t => {
+  const { writeFileAtomic, previousName } = core('write')
+  const dir = tempDir(t)
+  const name = 'favorites_15122026.md'
+  const prev = path.join(dir, previousName(name))
+  fs.writeFileSync(path.join(dir, name), favoriteContent('наша старая'))
+  fs.writeFileSync(prev, 'чужая предыдущая копия')
+  const result = writeFileAtomic(dir, name, favoriteContent('наша новая'), { isOwn: ownFavorite, onConflict: 'suffix' })
+  assert.equal(path.basename(result), 'favorites_15122026-2.md')
+  assert.equal(fs.readFileSync(prev, 'utf8'), 'чужая предыдущая копия')
+  assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), favoriteContent('наша старая'))
+  assert.equal(fs.readFileSync(result, 'utf8'), favoriteContent('наша новая'))
+})
+
+test('Каталог, заменённый ссылкой, отклоняется EXPORT_DIR_NOT_CANONICAL', t => {
+  const { writeFileAtomic } = core('write')
+  const real = tempDir(t)
+  const link = path.join(path.dirname(real), 'mcp-export-core-link-' + process.pid + '-' + Date.now())
+  t.after(() => { try { fs.unlinkSync(link) } catch {} })
+  try {
+    fs.symlinkSync(real, link, 'junction')
+  } catch (error) {
+    t.skip('ссылки недоступны: ' + (error && error.code))
+    return
+  }
+  assert.throws(() => writeFileAtomic(link, '14544_23112026.md', 'текст'), /EXPORT_DIR_NOT_CANONICAL/)
+  assert.deepEqual(fs.readdirSync(real), [], 'через ссылку ничего не записано')
+})
+
+test('Невозможность проверить каталог (realpath) — отказ EXPORT_DIR_UNVERIFIED, без записи', t => {
+  const { writeFileAtomic } = core('write')
+  const dir = tempDir(t)
+  const original = fs.realpathSync
+  fs.realpathSync = () => {
+    const error = new Error('access denied')
+    error.code = 'EACCES'
+    throw error
+  }
+  try {
+    assert.throws(() => writeFileAtomic(dir, '14544_23112026.md', 'текст'), /EXPORT_DIR_UNVERIFIED/)
+  } finally {
+    fs.realpathSync = original
+  }
+  assert.deepEqual(fs.readdirSync(dir), [], 'при отказе проверить запись не начинается')
+})
+
 function manifestOf(pins) {
   const { buildManifest } = core('plan')
   return buildManifest(pins, {
