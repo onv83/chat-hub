@@ -2,6 +2,8 @@
 
 const { spawn } = require('node:child_process')
 
+const { PROTECTED_ENV_KEYS } = require('./connector-schema')
+
 const INITIALIZE_PARAMS = {
   protocolVersion: '2024-11-05',
   capabilities: {},
@@ -71,6 +73,27 @@ function safeBaseEnv() {
   return env
 }
 
+// P2-05: env записи не может переопределять PATH/загрузчики даже если запись
+// пришла не из проверенного реестра. Секреты и параметры сервиса остаются.
+function mergeExtraEnv(env) {
+  const extra = {}
+  if (env === undefined || env === null) return extra
+  if (typeof env !== 'object' || Array.isArray(env)) {
+    throw makeError('MCP_ENV_INVALID', 'env коннектора должен быть объектом строк')
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== 'string') throw makeError('MCP_ENV_INVALID', `env.${key} должен быть строкой`)
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw makeError('MCP_ENV_INVALID', `env.${key}: недопустимое имя переменной`)
+    }
+    if (PROTECTED_ENV_KEYS.has(key)) {
+      throw makeError('MCP_ENV_FORBIDDEN', `env.${key} управляет загрузкой процесса и запрещён`)
+    }
+    extra[key] = value
+  }
+  return extra
+}
+
 // M9-R2 D2: секрет — значение от 8 символов ИЛИ непустое значение под
 // секретным именем ключа (TOKEN/SECRET/PASSWORD/PASS/KEY/CREDENTIAL).
 const SECRET_ENV_NAME = /TOKEN|SECRET|PASSWORD|PASS|KEY|CREDENTIAL/i
@@ -113,7 +136,7 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: false,
     windowsHide: true,
-    env: { ...safeBaseEnv(), ...env }
+    env: { ...safeBaseEnv(), ...mergeExtraEnv(env) }
   })
 
   const pending = new Map()
@@ -375,4 +398,4 @@ function createClient({ command, args = [], env = {}, timeoutMs = 30000, onStder
   }
 }
 
-module.exports = { createClient, redact, safeBaseEnv, unwrapToolResult, consumeStdout }
+module.exports = { createClient, mergeExtraEnv, redact, safeBaseEnv, unwrapToolResult, consumeStdout }

@@ -1203,6 +1203,45 @@ function mcpConnectorEntryForYandex(service, entry, token) {
   return { ...entry, env: { ...base, YANDEX_TELEMOST_OAUTH_TOKEN: token } }
 }
 
+// P2-05: издатель пакета, если система умеет проверить Authenticode. Это
+// дополнительная улика к SHA-256 (хеш — основной якорь и проверяется всегда).
+// Любая ошибка/недоступность провайдера не мешает установке: trust всё равно
+// фиксирует хеш файла.
+const AUTHENTICODE_TIMEOUT_MS = 15000
+function readAuthenticodeSignature(filePath) {
+  return new Promise(resolve => {
+    const target = typeof filePath === 'string' ? filePath : ''
+    if (!target || /[\x00-\x1f\x7f]/.test(target)) {
+      resolve(null)
+      return
+    }
+    const literal = target.replace(/'/g, "''")
+    const script = "$ErrorActionPreference='SilentlyContinue'; " +
+      "$s=Get-AuthenticodeSignature -LiteralPath '" + literal + "'; " +
+      "if ($s) { [pscustomobject]@{ Status=[string]$s.Status; " +
+      "Subject=if ($s.SignerCertificate) { [string]$s.SignerCertificate.Subject } else { '' } } | ConvertTo-Json -Compress }"
+    try {
+      const child = execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { windowsHide: true, timeout: AUTHENTICODE_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+        (error, stdout) => {
+          if (error) { resolve(null); return }
+          let parsed
+          try { parsed = JSON.parse(String(stdout || '').trim()) } catch { resolve(null); return }
+          const subject = parsed && typeof parsed.Subject === 'string' ? parsed.Subject.trim() : ''
+          const status = parsed && typeof parsed.Status === 'string' ? parsed.Status : ''
+          if (!subject && status !== 'Valid') { resolve(null); return }
+          resolve({ publisher: subject, signed: status === 'Valid' })
+        }
+      )
+      if (child && typeof child.on === 'function') child.on('error', () => resolve(null))
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
 // M9-R2 D5: активный manifest помним на уровне модуля, чтобы снять его при выходе.
 let activeMcpManifestPath = ''
 
@@ -2156,6 +2195,30 @@ function killMcpTree(child) {
   return killed
 }
 
+// P2-05: мосту — только необходимое окружение, а не весь process.env main.
+// Системные пути нужны Node/коннекторам, CHATHUB_* — только диагностические
+// пределы; произвольные переменные (токены, креды, NODE_OPTIONS) не наследуются.
+const MCP_BRIDGE_ENV_KEYS = Object.freeze([
+  'PATH', 'PATHEXT', 'SYSTEMDRIVE', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
+  'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'LANG',
+  'PYTHONIOENCODING', 'NUMBER_OF_PROCESSORS',
+  'CHATHUB_DEV_DATA', 'CHATHUB_RUN_BUDGET_MS', 'CHATHUB_YDX_TOKEN_TTL_MS',
+  'CHATHUB_MANIFEST_MAX_BYTES', 'CHATHUB_BRIDGE_STDOUT_MAX_BYTES'
+])
+
+function mcpBridgeEnv(ydxToken, effectiveLimit) {
+  const env = {}
+  for (const key of MCP_BRIDGE_ENV_KEYS) {
+    const value = process.env[key]
+    if (typeof value === 'string') env[key] = value
+  }
+  env.ELECTRON_RUN_AS_NODE = '1'
+  env.CHATHUB_CHAT_MESSAGE_LIMIT = String(effectiveLimit)
+  // Токен — единственный секрет моста; в аргументы и manifest он не попадает.
+  if (typeof ydxToken === 'string' && ydxToken !== '') env[YANDEX_TOKEN_ENV] = ydxToken
+  return env
+}
+
 function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLimit) {
   const generation = mcpExportActive
   // Явный параметр запуска главнее manifest/конфига; мост получает и
@@ -2169,10 +2232,7 @@ function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLi
     let child
     try {
       // Токен Яндекса — только в env дочернего моста; в аргументах его нет.
-      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
-      delete env[YANDEX_TOKEN_ENV]
-      if (typeof ydxToken === 'string' && ydxToken !== '') env[YANDEX_TOKEN_ENV] = ydxToken
-      env.CHATHUB_CHAT_MESSAGE_LIMIT = String(effectiveLimit)
+      const env = mcpBridgeEnv(ydxToken, effectiveLimit)
       child = spawn(process.execPath, [
         mcpBridgePath(),
         '--manifest', '-',
@@ -2373,6 +2433,8 @@ ipcMain.handle('mcp:connector-install', async (event, service) => {
       registryPath: modules.registry.defaultRegistryPath(),
       // Коннектор MM читает config.json именно этого профиля (portable/dev/обычный).
       chatHubConfig: CONFIG_PATH,
+      // P2-05: издатель фиксируется вместе с хешем, если Authenticode доступен.
+      signature: readAuthenticodeSignature,
       // Токен подмешивается только в запись probe; в реестр он не попадает.
       probe: ydxToken
         ? (name, entry, options) => modules.install.probeConnector(name, mcpConnectorEntryForYandex(name, entry, ydxToken), options)
@@ -2417,6 +2479,8 @@ ipcMain.handle('mcp:connector-connect', async (event, service) => {
       baseDir: path.dirname(dir),
       registryPath: modules.registry.defaultRegistryPath(),
       chatHubConfig: CONFIG_PATH,
+      // P2-05: издатель фиксируется вместе с хешем, если Authenticode доступен.
+      signature: readAuthenticodeSignature,
       // Токен нужен только для probe и в реестр не записывается.
       probe: ydxToken
         ? (name, entry, options) => modules.install.probeConnector(name, mcpConnectorEntryForYandex(name, entry, ydxToken), options)

@@ -12,6 +12,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const scratchRoot = process.env.TMPDIR || os.tmpdir()
 const fixture = path.join(root, 'tests', 'fixtures', 'fake-connector.mjs')
 const mainPath = path.join(root, 'mcp-export', 'bridge', 'main.js')
+const { buildTrustRecord } = require(path.join(root, 'mcp-export', 'bridge', 'trust.js'))
+// Фикстуры моста используют служебные args/env (fixture, FAKE_*): строгие
+// схемы сервисов проверяются отдельными тестами, здесь нужен старый режим.
+const TEST_REGISTRY_OPTIONS = { allowExtraArgs: true, allowExtraEnv: true }
 
 const DAY_MS = 24 * 60 * 60 * 1000
 // Момент съёмки фикстур. Без явного `now` глубина считается от реальных часов:
@@ -60,7 +64,7 @@ test('bridge: Mattermost history_range all CallToolResult envelopes work end-to-
       env: { RANGE_MODE: mode, RANGE_CALL_LOG: callLog },
       tools: ['mmchat_whoami', 'mmchat_history_range']
     }))
-    const registry = loadRegistry(file, allowedRoots())
+    const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
     const report = await runExport(manifest(out, [chat()], { depthDays: 7 }), {
       registry,
       adapters,
@@ -143,7 +147,7 @@ function writeJson(file, value) {
 }
 
 function connector(overrides = {}) {
-  return {
+  const entry = {
     mode: 'existing',
     command: process.execPath,
     args: [fixture],
@@ -151,6 +155,12 @@ function connector(overrides = {}) {
     tools: ['mmchat_read_channel'],
     ...overrides
   }
+  // P2-05: фикстура из настоящего файла получает отпечаток установки, иначе
+  // production-путь запуска (без внедрённого createClient) её отвергнет.
+  if (entry.trust === undefined && fs.existsSync(entry.command)) {
+    entry.trust = buildTrustRecord(entry, { service: 'mm', cache: true })
+  }
+  return entry
 }
 
 function registryFile(dir, entry) {
@@ -254,7 +264,7 @@ test('bridge: Mattermost range context obtains authenticated timezone before ada
     env: { FAKE_CALL_LOG: callLog },
     tools: ['mmchat_whoami', 'mmchat_history_range']
   }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const now = new Date('2026-11-23T23:30:00Z')
   const report = await runExport(manifest(dir, [chat()], { depthDays: 7 }), {
     registry,
@@ -306,21 +316,21 @@ test('реестр: относительный путь command отвергае
   const { loadRegistry } = bridge('registry')
   const dir = tempDir(t)
   const file = registryFile(dir, connector({ command: 'node.exe' }))
-  assert.throws(() => loadRegistry(file, allowedRoots()), { code: 'REGISTRY_UNSAFE_COMMAND' })
+  assert.throws(() => loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS), { code: 'REGISTRY_UNSAFE_COMMAND' })
 })
 
 test('реестр: UNC-путь command отвергается', t => {
   const { loadRegistry } = bridge('registry')
   const dir = tempDir(t)
   const file = registryFile(dir, connector({ command: '\\\\server\\share\\node.exe' }))
-  assert.throws(() => loadRegistry(file, allowedRoots()), { code: 'REGISTRY_UNSAFE_COMMAND' })
+  assert.throws(() => loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS), { code: 'REGISTRY_UNSAFE_COMMAND' })
 })
 
 test('реестр: ключ shell в записи отвергается', t => {
   const { loadRegistry } = bridge('registry')
   const dir = tempDir(t)
   const file = registryFile(dir, connector({ shell: true }))
-  assert.throws(() => loadRegistry(file, allowedRoots()), { code: 'REGISTRY_UNSAFE_COMMAND' })
+  assert.throws(() => loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS), { code: 'REGISTRY_UNSAFE_COMMAND' })
 })
 
 test('реестр: tools не массив непустых строк даёт REGISTRY_INVALID', t => {
@@ -328,7 +338,7 @@ test('реестр: tools не массив непустых строк даёт
   const dir = tempDir(t)
   for (const tools of [undefined, 'mmchat_read_channel', [], [''], [42]]) {
     const file = registryFile(dir, connector({ tools }))
-    assert.throws(() => loadRegistry(file, allowedRoots()), { code: 'REGISTRY_INVALID' })
+    assert.throws(() => loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS), { code: 'REGISTRY_INVALID' })
   }
 })
 
@@ -337,7 +347,7 @@ test('реестр: env не объект строк даёт REGISTRY_INVALID',
   const dir = tempDir(t)
   for (const env of [null, [], 'TOKEN=1', { TOKEN: 42 }]) {
     const file = registryFile(dir, connector({ env }))
-    assert.throws(() => loadRegistry(file, allowedRoots()), { code: 'REGISTRY_INVALID' })
+    assert.throws(() => loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS), { code: 'REGISTRY_INVALID' })
   }
 })
 
@@ -378,7 +388,7 @@ test('мост: инструмент вне белого списка не вы�
     env: { FAKE_CALL_LOG: callLog },
     tools: ['mmchat_read_channel']
   }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const adapters = {
     mm: async (current, ctx) => {
       await ctx.request('dangerous_send', { channel: current.chatId })
@@ -448,7 +458,7 @@ test('секрет из env не попадает ни в отчёт, ни в st
   const file = registryFile(dir, connector({
     env: { FAKE_TOKEN: token, FAKE_SLEEP_MS: '0' }
   }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const log = []
   const adapters = {
     mm: async (current, ctx) => {
@@ -478,7 +488,7 @@ test('CLI: stdout содержит ровно один JSON-объект', async
   const out = tempDir(t, 'mcp-bridge-out-')
   const file = registryFile(dir, connector())
   writeJson(path.join(dir, 'manifest.json'), manifest(out, [chat()]))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const adapters = {
     mm: async () => ({ messages: [message()], coverage: 'full' })
   }
@@ -752,7 +762,7 @@ function ydxBridgeChat(overrides = {}) {
 }
 
 function ydxRegistryEntry(overrides = {}) {
-  return {
+  const entry = {
     mode: 'existing',
     command: process.execPath,
     args: [fixture],
@@ -760,6 +770,8 @@ function ydxRegistryEntry(overrides = {}) {
     tools: YDX_TOOLS.slice(),
     ...overrides
   }
+  if (entry.trust === undefined) entry.trust = buildTrustRecord(entry, { service: 'ydx', cache: true })
+  return entry
 }
 
 test('YANDEX-ADAPTER: ydx без токена даёт TOKEN_MISSING и не поднимает коннектор', async t => {
@@ -946,7 +958,7 @@ test('CLI --probe: один JSON в stdout, tools из tools/list, whoami выз
   const { main } = bridge('main')
   const dir = tempDir(t)
   const file = probeRegistry(dir, 'mm', probeConnectorEntry({ env: { FAKE_TOOLS: 'mmchat_whoami' } }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const output = captureStream()
   const payload = await main(['--probe', 'mm'], { registry, stdout: output })
 
@@ -987,7 +999,7 @@ test('CLI --probe: ошибка коннектора даёт код и не р�
   const file = probeRegistry(dir, 'mm', probeConnectorEntry({
     env: { FAKE_TOOLS: 'mmchat_whoami', FAKE_EXIT_MIDCALL: '1', FAKE_TOKEN: token }
   }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const output = captureStream()
   const payload = await main(['--probe', 'mm'], { registry, stdout: output })
 
@@ -1003,7 +1015,7 @@ test('CLI --probe: расхождение набора инструментов 
   const dir = tempDir(t)
   // Коннектор отдаёт только mmchat_read_channel, а ждём mmchat_whoami.
   const file = probeRegistry(dir, 'mm', probeConnectorEntry())
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const output = captureStream()
   const payload = await main(['--probe', 'mm'], { registry, stdout: output })
 
@@ -1020,7 +1032,7 @@ test('CLI --probe: код ошибки whoami маскируется, секре
   const dir = tempDir(t)
   const token = 'sekrettoken123'
   const file = probeRegistry(dir, 'mm', probeConnectorEntry({ tools: ['mmchat_whoami'], env: {} }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const output = captureStream()
   const fake = {
     async tools() { return ['mmchat_whoami'] },
@@ -1164,7 +1176,7 @@ test('P0: runExport с настоящими адаптерами пишет MD �
   }
   const payloadFile = writeJson(path.join(dir, 'mm-payload.json'), payload)
   const file = registryFile(dir, connector({ env: { FAKE_PAYLOAD_FILE: payloadFile } }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const now = new Date('2026-11-23T12:00:00+07:00')
 
   const report = await runExport(manifest(out, [chat()]), { registry, adapters, now })
@@ -1233,7 +1245,7 @@ test('P1: невалидное числовое время из конверта
   }
   const payloadFile = writeJson(path.join(dir, 'mm-payload.json'), payload)
   const file = registryFile(dir, connector({ env: { FAKE_PAYLOAD_FILE: payloadFile } }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const now = new Date('2026-11-23T12:00:00+07:00')
 
   const report = await runExport(manifest(out, [chat()]), { registry, adapters, now })
@@ -1260,7 +1272,7 @@ test('P0: isError и не-JSON текст коннектора доходят д
   ]
   for (const item of cases) {
     const file = registryFile(dir, connector({ env: item.env }))
-    const registry = loadRegistry(file, allowedRoots())
+    const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
     const report = await runExport(manifest(out, [chat()]), { registry, adapters, now })
     assert.equal(report.ok, false, item.code)
     assert.equal(report.chats[0].status, 'error', item.code)
@@ -1392,7 +1404,7 @@ test('runExport: код из error.data.code замазан секретом и�
     args: [connectorScript],
     env: { FAKE_TOKEN: token }
   }))
-  const registry = loadRegistry(file, allowedRoots())
+  const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const adapters = {
     mm: async (current, ctx) => ctx.request('mmchat_read_channel', { channel: current.chatId })
   }

@@ -191,7 +191,7 @@ function fixture(t, options = {}) {
       if (name === './mcp-export/bridge/registry') return registryStub
       return appRequire(name)
     },
-    process: { env: {}, pid: process.pid, platform: 'win32', execPath: process.execPath },
+    process: { env: { ...(options.mainEnv || {}) }, pid: process.pid, platform: 'win32', execPath: process.execPath },
     __dirname: appDir,
     __filename: path.join(appDir, 'main.js'),
     console: { error() {}, warn() {}, log() {} },
@@ -393,6 +393,29 @@ test('mcpExport: успешный запуск передаёт --manifest/--out
   assert.deepEqual(Array.from(spawn.options.stdio), ['ignore', 'pipe', 'pipe'])
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
   assert.deepEqual(plain(await pending), report)
+})
+
+// P2-05: мост не наследует весь process.env main — только системные пути и
+// известные CHATHUB_* пределы. Токен и посторонние секреты не утекают.
+test('mcpExport: мосту передаётся только необходимое окружение', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-env-whitelist')
+  const mainEnv = {
+    PATH: 'C:/Windows/System32',
+    SYSTEMROOT: 'C:/Windows',
+    NODE_OPTIONS: '--require C:/evil/hook.js',
+    CHATHUB_SECRET_LEAK: 'super-secret-value'
+  }
+  const f = fixture(t, { config: exportConfig(exportDir), mainEnv })
+  const pending = f.invoke('mcp:export')
+  assert.equal(f.spawns.length, 1)
+  const [spawn] = f.spawns
+  assert.equal(spawn.options.env.PATH, 'C:/Windows/System32')
+  assert.equal(spawn.options.env.SYSTEMROOT, 'C:/Windows')
+  assert.equal(spawn.options.env.ELECTRON_RUN_AS_NODE, '1')
+  assert.equal('NODE_OPTIONS' in spawn.options.env, false, 'NODE_OPTIONS не наследуется')
+  assert.equal('CHATHUB_SECRET_LEAK' in spawn.options.env, false, 'посторонний секрет не наследуется')
+  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  await pending
 })
 
 test('mcpExport: manifest содержит только пины с проектом и валидными projects, depthDays из конфига', async t => {
@@ -1034,6 +1057,22 @@ test('mcpProbe: без записи в реестре — NOT_INSTALLED без s
   }
   assert.deepEqual(plain(await f.invoke('mcp:probe', 'tg')), { ok: false, code: 'INVALID_SERVICE' })
   assert.equal(f.spawns.length, 0)
+})
+
+// P2-05: запись без зафиксированного доверия (старый реестр или подмена)
+// не получает запуск и сервисные полномочия.
+test('mcpProbe: запись без доверия не запускает коннектор', async t => {
+  const registry = {
+    version: 1,
+    connectors: {
+      mm: { mode: 'existing', command: 'C:/Users/Lenovo/mcp/mm/run.exe', args: [], env: {}, tools: ['mmchat_whoami'] }
+    }
+  }
+  const f = fixture(t, { config: { services: [], pinned: [] }, registry })
+  const result = await f.invoke('mcp:probe', 'mm')
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'CONNECTOR_UNTRUSTED')
+  assert.equal(f.spawns.length, 0, 'недоверенный коннектор не должен запускаться')
 })
 
 test('mcp IPC: каналы коннекторов отвергают чужой sender', async t => {

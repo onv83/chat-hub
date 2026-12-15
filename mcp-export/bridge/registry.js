@@ -4,6 +4,9 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const { SERVICE_SCHEMAS, validateServiceArgs, validateServiceEnv } = require('./connector-schema')
+const { validateTrustRecord } = require('./trust')
+
 function makeError(code, message) {
   const error = new Error(`${code}: ${message}`)
   error.code = code
@@ -100,26 +103,20 @@ function validateCommand(command, roots) {
   return resolved
 }
 
-function validateArgs(args) {
-  if (!Array.isArray(args)) throw makeError('REGISTRY_INVALID', 'args должен быть массивом строк')
-  const result = []
-  for (const value of args) {
-    if (typeof value !== 'string') throw makeError('REGISTRY_INVALID', 'args должен быть массивом строк')
-    if (value.includes('\0')) throw makeError('REGISTRY_INVALID', 'args не может содержать \\0')
-    result.push(value)
+function validateArgs(args, service, options) {
+  try {
+    return validateServiceArgs(service, args, options)
+  } catch (error) {
+    throw makeError('REGISTRY_INVALID', error && error.message ? error.message : 'args не по схеме сервиса')
   }
-  return result
 }
 
-function validateEnv(env) {
-  if (env === undefined) return {}
-  if (!isPlainObject(env)) throw makeError('REGISTRY_INVALID', 'env должен быть объектом строк')
-  const result = {}
-  for (const [key, value] of Object.entries(env)) {
-    if (typeof value !== 'string') throw makeError('REGISTRY_INVALID', `env.${key} должен быть строкой`)
-    result[key] = value
+function validateEnv(env, service, options) {
+  try {
+    return validateServiceEnv(service, env, options)
+  } catch (error) {
+    throw makeError('REGISTRY_INVALID', error && error.message ? error.message : 'env не по схеме сервиса')
   }
-  return result
 }
 
 function validateTools(tools) {
@@ -137,7 +134,9 @@ function validateTools(tools) {
 }
 
 // Проверка одной записи реестра. roots можно переопределить в тестах.
-function validateConnector(entry, roots) {
+// service включает закрытую схему args/env; без него — только общая проверка
+// типов (используется тестами путей и старыми вызовами).
+function validateConnector(entry, roots, service, options = {}) {
   if (!isPlainObject(entry)) throw makeError('REGISTRY_INVALID', 'запись коннектора должна быть объектом')
   if (Object.prototype.hasOwnProperty.call(entry, 'shell')) {
     throw makeError('REGISTRY_UNSAFE_COMMAND', 'ключ shell запрещён')
@@ -146,16 +145,26 @@ function validateConnector(entry, roots) {
     throw makeError('REGISTRY_INVALID', 'mode должен быть bundled или existing')
   }
   const command = validateCommand(entry.command, normalizeRoots(roots))
-  return {
+  const result = {
     mode: entry.mode,
     command,
-    args: validateArgs(entry.args),
-    env: validateEnv(entry.env),
+    args: validateArgs(entry.args, service, options),
+    env: validateEnv(entry.env, service, options),
     tools: validateTools(entry.tools)
   }
+  // P2-05: отпечаток установки — часть записи. Отсутствие trust допустимо
+  // только для чтения старого реестра: запуск такую запись не получит.
+  if (entry.trust !== undefined) {
+    try {
+      result.trust = validateTrustRecord(entry.trust)
+    } catch (error) {
+      throw makeError('REGISTRY_INVALID', error && error.message ? error.message : 'некорректная запись доверия')
+    }
+  }
+  return result
 }
 
-function loadRegistry(filePath, roots) {
+function loadRegistry(filePath, roots, options = {}) {
   const target = filePath || defaultRegistryPath()
   let raw
   try {
@@ -183,9 +192,20 @@ function loadRegistry(filePath, roots) {
     if (typeof service !== 'string' || service.trim() === '') {
       throw makeError('REGISTRY_INVALID', 'имя сервиса должно быть непустой строкой')
     }
-    connectors[service] = validateConnector(entry, roots)
+    // P2-05: неизвестный сервис не имеет схемы — запись не принимается.
+    if (!Object.prototype.hasOwnProperty.call(SERVICE_SCHEMAS, service)) {
+      throw makeError('REGISTRY_INVALID', `неизвестный сервис в реестре: ${service}`)
+    }
+    connectors[service] = validateConnector(entry, roots, service, options)
   }
   return { version: 1, connectors }
 }
 
-module.exports = { ALLOWED_ROOTS, YANDEX_INTEGRATION_ROOT, defaultRegistryPath, loadRegistry, validateConnector }
+module.exports = {
+  ALLOWED_ROOTS,
+  SERVICE_SCHEMAS,
+  YANDEX_INTEGRATION_ROOT,
+  defaultRegistryPath,
+  loadRegistry,
+  validateConnector
+}

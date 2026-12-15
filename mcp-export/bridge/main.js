@@ -15,6 +15,8 @@ const { buildChatWindow } = require('../core/message-order')
 const { verifyFileIntegrity, INTEGRITY_CODES } = require('../core/export-integrity')
 const { createClient, redact, unwrapToolResult } = require('./mcp-client')
 const { loadRegistry } = require('./registry')
+const { verifyEntryTrust } = require('./trust')
+const { createTokenStore } = require('./token-store')
 const { buildReport, writeStdout } = require('./report')
 // P2-12: общие пределы чтения и планирование имён — одна реализация на мост и main.
 const { readUtf8Stream, limitFromEnv, DEFAULT_MAX_MANIFEST_BYTES } = require('../core/byte-stream')
@@ -233,21 +235,44 @@ function secretEnvOf(registry) {
 const YDX_TOKEN_ENV = 'CHATHUB_YDX_TOKEN'
 const YDX_CONNECTOR_TOKEN = 'YANDEX_TELEMOST_OAUTH_TOKEN'
 
+// P2-05: секрет ограничен временем жизни прогона. TTL можно сузить через env
+// (диагностика/тесты), верхняя граница — в token-store.
+function ydxTokenTtlMs() {
+  const requested = Number(process.env.CHATHUB_YDX_TOKEN_TTL_MS)
+  return Number.isFinite(requested) && requested > 0 ? requested : undefined
+}
+const ydxTokenStore = createTokenStore({ ttlMs: ydxTokenTtlMs() })
+
 // Забрать токен из своего env и сразу стереть его: другие коннекторы и их
 // потомки не должны унаследовать секрет. Повторный вызов вернёт null.
 function takeYdxToken() {
   const raw = typeof process.env[YDX_TOKEN_ENV] === 'string' ? process.env[YDX_TOKEN_ENV].trim() : ''
   try { delete process.env[YDX_TOKEN_ENV] } catch {}
+  if (!raw) return null
+  ydxTokenStore.load(raw)
   return raw || null
 }
 
-// env конкретного коннектора. Для ydx нужен токен; без него клиент не создаём —
-// чат получит TOKEN_MISSING, а MM/MAX продолжают работу.
+function clearYdxToken() {
+  ydxTokenStore.clear()
+}
+
+// env конкретного коннектора. Для ydx нужен токен; без него (или после
+// истечения TTL) клиент не создаём — чат получит явный код, а MM/MAX
+// продолжают работу. Возвращает { ok, env } либо { ok: false, code }.
 function connectorEnv(service, entry, ydxToken) {
   const base = entry && entry.env && typeof entry.env === 'object' ? entry.env : {}
-  if (service !== 'ydx') return { ...base }
-  if (typeof ydxToken !== 'string' || ydxToken === '') return null
-  return { ...base, [YDX_CONNECTOR_TOKEN]: ydxToken }
+  if (service !== 'ydx') return { ok: true, env: { ...base } }
+  if (ydxTokenStore.expired()) {
+    return { ok: false, code: 'TOKEN_EXPIRED', message: 'срок жизни токена Яндекса истёк' }
+  }
+  const runtimeToken = typeof ydxToken === 'string' && ydxToken !== ''
+    ? ydxToken
+    : ydxTokenStore.get()
+  if (!runtimeToken) {
+    return { ok: false, code: 'TOKEN_MISSING', message: 'токен Яндекса не передан' }
+  }
+  return { ok: true, env: { ...base, [YDX_CONNECTOR_TOKEN]: runtimeToken } }
 }
 
 function stderrLogger(service, log, safe) {
@@ -268,7 +293,7 @@ function codeText(value, fallback, env) {
 
 // A v2 user run is written one chat at a time. Project files are explicit
 // per-chat parts, so a later failure cannot replace an earlier project's data.
-async function runExport(manifest, options = {}) {
+async function runExportInner(manifest, options = {}) {
   assertManifest(manifest)
   if (manifest.schemaVersion !== 2) return runExportBatch(manifest, options)
   const files = [], chats = [], errors = [], fileOutcomes = [], warnings = []
@@ -386,16 +411,23 @@ async function runExportBatch(manifest, options = {}) {
 
   function createConnectorClient(service) {
     const entry = registry.connectors[service]
-    const env = connectorEnv(service, entry, ydxToken)
-    if (!env) throw makeError('TOKEN_MISSING', 'токен Яндекса не передан мосту')
+    if (!entry) throw makeError('CONNECTOR_MISSING', `нет коннектора для сервиса ${service}`)
     const limitedMm = !!process.env.CHATHUB_DEV_DATA && service === 'mm'
+    // P2-05: production-клиент поднимается только у записи с проверенным
+    // отпечатком. Внедрённый createClient — тестовый шов, процесса не запускает.
+    if (!limitedMm && typeof options.createClient !== 'function') {
+      const trust = verifyEntryTrust(entry, service)
+      if (!trust.ok) throw makeError(trust.code, trust.message)
+    }
+    const prepared = connectorEnv(service, entry, ydxToken)
+    if (!prepared.ok) throw makeError(prepared.code, prepared.message)
     const command = limitedMm ? path.join(path.dirname(entry.command), 'python.exe') : entry.command
     const args = limitedMm ? ['-u', path.join(__dirname, 'mm-dev-limited.py')] : entry.args
     if (limitedMm && !fs.existsSync(command)) throw makeError('CONNECTOR_SPAWN', 'DEV Mattermost Python unavailable')
     const client = clientFactory({
       command,
       args,
-      env,
+      env: prepared.env,
       timeoutMs,
       onStderr: stderrLogger(service, log, safe)
     })
@@ -1577,6 +1609,15 @@ async function runExportBatch(manifest, options = {}) {
   }
 }
 
+// P2-05: секрет живёт ровно один вызов выгрузки — и при ошибке тоже.
+async function runExport(manifest, options = {}) {
+  try {
+    return await runExportInner(manifest, options)
+  } finally {
+    clearYdxToken()
+  }
+}
+
 // --- режим --probe: проверка соединения без выгрузки ---
 // Печатает ровно один JSON в stdout: { ok, service, tools, identity?, code?, message? }.
 // Секреты из env коннектора редактируются клиентом (client.redact).
@@ -1622,16 +1663,31 @@ async function probeMode(argv, deps = {}) {
     return payload
   }
 
+  // P2-05: сначала отпечаток установки, потом токен и запуск. Недоверенная
+  // запись не получает ни сервисных полномочий, ни процесса.
+  const trust = verifyEntryTrust(entry, service)
+  if (!trust.ok) {
+    const payload = {
+      ok: false,
+      service,
+      tools: [],
+      code: trust.code,
+      message: redact(trust.message, {})
+    }
+    write(payload)
+    return payload
+  }
+
   // Яндекс проверяется только с токеном: без него коннектор не запускаем.
   let probeEntry = entry
   if (service === 'ydx') {
-    const env = connectorEnv(service, entry, takeYdxToken())
-    if (!env) {
-      const payload = { ok: false, service, tools: [], code: 'TOKEN_MISSING', message: 'токен Яндекса не передан' }
+    const prepared = connectorEnv(service, entry, takeYdxToken())
+    if (!prepared.ok) {
+      const payload = { ok: false, service, tools: [], code: prepared.code, message: prepared.message }
       write(payload)
       return payload
     }
-    probeEntry = { ...entry, env }
+    probeEntry = { ...entry, env: prepared.env }
   }
 
   // P2-2: печатаемые code/message проходят redact. Клиентский redact ловим
@@ -1661,11 +1717,16 @@ async function probeMode(argv, deps = {}) {
     const { probeConnector } = require('../registry/install')
     verdict = await probeConnector(service, probeEntry, {
       timeoutMs: deps.timeoutMs,
-      createClient
+      createClient,
+      // Отпечаток уже проверен выше, до выдачи токена: второй раз не читаем
+      // весь пакет на том же запуске.
+      trustChecked: true
     })
   } catch (error) {
     verdict = { ok: false, code: codeOf(error, 'PROBE_FAILED'), message: error && error.message }
   }
+  // P2-05: секрет не переживает проверку.
+  clearYdxToken()
 
   const payload = {
     ok: verdict.ok === true,
@@ -1804,21 +1865,33 @@ async function main(argv = [], deps = {}) {
       .map(chat => chat && chat.service)
       .filter(service => typeof service === 'string'))
     const makeClient = typeof deps.createClient === 'function' ? deps.createClient : createClient
-    // Токен Яндекса забираем до первого клиента: в process.env он не остаётся,
-    // поэтому ни MM-, ни MAX-коннектор его не унаследует.
-    const ydxToken = services.has('ydx') ? takeYdxToken() : null
+    // P2-05: токен не изымается, пока не подтверждено доверие к ydx-записи.
+    const ydxTrusted = !services.has('ydx') || typeof deps.createClient === 'function' ||
+      (() => {
+        const entry = registry.connectors.ydx
+        return !!entry && verifyEntryTrust(entry, 'ydx').ok
+      })()
+    const ydxToken = services.has('ydx') && ydxTrusted ? takeYdxToken() : null
     for (const service of services) {
       // DEV MM must be created by runExport's scoped wrapper, not the shared executable.
       if (process.env.CHATHUB_DEV_DATA && service === 'mm') continue
       const entry = registry.connectors[service]
       if (!entry || typeof adapters[service] !== 'function') continue
-      const env = connectorEnv(service, entry, ydxToken)
+      // P2-05: недоверенной записи не передаём ни env, ни процесс.
+      if (typeof deps.createClient !== 'function') {
+        const trust = verifyEntryTrust(entry, service)
+        if (!trust.ok) {
+          log({ event: 'connector_untrusted', service, code: trust.code })
+          continue
+        }
+      }
+      const prepared = connectorEnv(service, entry, ydxToken)
       // ydx без токена: клиента нет, чат получит TOKEN_MISSING от runExport.
-      if (!env) continue
+      if (!prepared.ok) continue
       clients[service] = makeClient({
         command: entry.command,
         args: entry.args,
-        env,
+        env: prepared.env,
         timeoutMs: Number.isFinite(args.timeout) ? args.timeout : 30000,
         onStderr: stderrLogger(service, log, safe)
       })
@@ -1840,6 +1913,8 @@ async function main(argv = [], deps = {}) {
         writeFile: deps.writeFile
       })
     } finally {
+      // P2-05: даже при фатальной ошибке секрет не остаётся в памяти моста.
+      clearYdxToken()
       for (const client of Object.values(clients)) {
         try { await client.close() } catch {}
       }

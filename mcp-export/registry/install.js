@@ -6,6 +6,7 @@ const crypto = require('node:crypto')
 
 const { ALLOWED_ROOTS, defaultRegistryPath, loadRegistry, validateConnector } = require('../bridge/registry')
 const { unwrapToolResult } = require('../bridge/mcp-client')
+const { buildTrustRecord, verifyEntryTrust } = require('../bridge/trust')
 const { candidates, prepareMaxProfile } = require('./seed')
 
 const DEFAULT_PROBE_TIMEOUT_MS = 45000
@@ -54,6 +55,15 @@ async function probeConnector(service, entry, options = {}) {
     ? options.createClient
     : require('../bridge/mcp-client').createClient
   const target = entry && typeof entry === 'object' ? entry : {}
+  // P2-05: перед запуском процесса перепроверяем отпечаток установки. Если
+  // проверка недоступна (нет trust/файл не читается) — честный отказ, а не
+  // доверие по расположению. Внедрённый createClient процесс не запускает.
+  if (options.trustChecked !== true && typeof options.createClient !== 'function') {
+    const trust = verifyEntryTrust(target, service)
+    if (!trust.ok) {
+      return { ok: false, code: trust.code, message: trust.message }
+    }
+  }
 
   let client = null
   let timer = null
@@ -119,7 +129,10 @@ async function probeConnector(service, entry, options = {}) {
 
 function readRegistryOrEmpty(filePath, roots) {
   try {
-    return loadRegistry(filePath, rootsOf(roots))
+    // Чужие записи при установке не переписываем и не отбрасываем: строгие
+    // схемы применяются при чтении мостом. Новые записи валидируются строго в
+    // buildEntry.
+    return loadRegistry(filePath, rootsOf(roots), { allowExtraArgs: true, allowExtraEnv: true })
   } catch (error) {
     if (error && error.code === 'REGISTRY_MISSING') return { version: 1, connectors: {} }
     throw error
@@ -157,7 +170,7 @@ function writeRegistryAtomic(filePath, registry) {
   }
 }
 
-function buildEntry(mode, command, base, roots) {
+function buildEntry(mode, command, base, roots, service) {
   try {
     return {
       ok: true,
@@ -167,11 +180,40 @@ function buildEntry(mode, command, base, roots) {
         args: base ? base.args : [],
         env: base ? base.env : {},
         tools: base ? base.desiredTools : []
-      }, rootsOf(roots))
+      }, rootsOf(roots), service)
     }
   } catch (error) {
     return { ok: false, code: codeOf(error, 'REGISTRY_INVALID'), message: messageOf(error) }
   }
+}
+
+// P2-05: отпечаток фиксируется до probe (проверяем именно тот файл, который
+// будем запускать) и пересчитывается после commit профиля MAX, когда меняется
+// путь в env записи. Подпись/издатель — если системный провайдер доступен.
+async function attachTrust(entry, service, options = {}) {
+  const previous = entry.trust
+  let signature = null
+  if (!previous && typeof options.signature === 'function') {
+    try { signature = await options.signature(entry.command) } catch { signature = null }
+  }
+  const trust = buildTrustRecord(entry, {
+    service,
+    signature,
+    now: options.now,
+    cache: options.trustCache === true,
+    reuse: previous
+  })
+  // Второй вызов внутри установки (после commit профиля MAX) меняет только
+  // env: отпечатки файла и пакета уже посчитаны, повторно не читаем 100+ МБ.
+  if (previous && previous.scheme === trust.scheme) {
+    trust.sha256 = previous.sha256
+    trust.bytes = previous.bytes
+    if (previous.package) trust.package = previous.package
+    if (previous.publisher) trust.publisher = previous.publisher
+    if (typeof previous.signed === 'boolean') trust.signed = previous.signed
+  }
+  entry.trust = trust
+  return entry
 }
 
 // F1: MAX читает chat_hub_config из своего конфига, поэтому для профиля ChatHub
@@ -253,10 +295,18 @@ async function installConnector(service, options = {}) {
   }
   const profile = withMaxProfile(service, candidate, options, registryPath)
   if (!profile.ok) return profile
-  const built = buildEntry('bundled', candidate.command, candidate, roots)
+  const built = buildEntry('bundled', candidate.command, candidate, roots, service)
   if (!built.ok) {
     discardProfile(profile)
     return built
+  }
+  // P2-05: сначала фиксируем отпечаток пакета, затем запускаем probe.
+  const trusted = await attachTrust(built.entry, service, options)
+    .then(() => ({ ok: true }))
+    .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
+  if (!trusted.ok) {
+    discardProfile(profile)
+    return trusted
   }
 
   let verdict
@@ -277,6 +327,11 @@ async function installConnector(service, options = {}) {
     discardProfile(profile)
     return committed
   }
+  // Профиль MAX меняет путь в env — привязка пересчитывается под финальную запись.
+  const finalTrust = await attachTrust(built.entry, service, options)
+    .then(() => ({ ok: true }))
+    .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
+  if (!finalTrust.ok) return finalTrust
   return storeEntry(service, registryPath, roots, built.entry)
 }
 
@@ -302,10 +357,18 @@ async function connectExisting(service, options = {}) {
   }
   const profile = withMaxProfile(service, base, { ...options, baseDir }, registryPath)
   if (!profile.ok) return profile
-  const built = buildEntry('existing', exePath, base, roots)
+  const built = buildEntry('existing', exePath, base, roots, service)
   if (!built.ok) {
     discardProfile(profile)
     return built
+  }
+  // P2-05: доверие фиксируется по выбранному exe до probe.
+  const trusted = await attachTrust(built.entry, service, options)
+    .then(() => ({ ok: true }))
+    .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
+  if (!trusted.ok) {
+    discardProfile(profile)
+    return trusted
   }
 
   let verdict
@@ -325,6 +388,11 @@ async function connectExisting(service, options = {}) {
     discardProfile(profile)
     return committed
   }
+  // Финальный env MAX — часть привязки.
+  const finalTrust = await attachTrust(built.entry, service, options)
+    .then(() => ({ ok: true }))
+    .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
+  if (!finalTrust.ok) return finalTrust
   return storeEntry(service, registryPath, roots, built.entry)
 }
 
