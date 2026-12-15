@@ -926,3 +926,184 @@ test('result from a previous document does not change counters', async () => {
   assert.equal(JSON.stringify(h.state.unreadTotals.p1), JSON.stringify({ c: 4, m: 0 }))
   assert.equal(h.state.unreadTotalsAt.p1, 50000)
 })
+
+/* ---------- P2-06: каденция опроса по сервисам ----------
+   Один сервис без событийного покрытия не должен ускорять опрос остальных:
+   у каждого свой интервал и своё ближайшее время проверки, таймер просыпается
+   к самому раннему сроку и опрашивает только должные сервисы. */
+function cadenceHarness(options = {}) {
+  let now = Number.isFinite(options.now) ? options.now : 1000000
+  let sequence = 0
+  const timers = new Map(), polls = []
+  const armed = Object.assign({}, options.armed || {})
+  const blind = Object.assign({}, options.blind || {})
+  const partial = Object.assign({}, options.partial || {})
+  const visibleTabs = new Set(options.visibleTabs || [])
+  const combinedVisible = options.combinedVisible === true
+  const state = {
+    cfg: { services: (options.services || ['tg', 'max', 'mm']).map(id => ({ id })), pinned: [] },
+    svcViews: {}, pinViews: {},
+    unreadPollLastAt: Object.assign({}, options.lastAt || {}),
+    unreadCounterTrustedAt: Object.assign({}, options.trustedAt || {})
+  }
+  for (const svc of state.cfg.services) state.svcViews[svc.id] = { isConnected: true }
+  const ctx = vm.createContext({
+    state, URL, console,
+    document: { querySelector(selector) {
+      const pane = /^section\[data-tab="svc:([a-z]+)"\]$/.exec(selector)
+      if (pane && visibleTabs.has(pane[1])) return { classList: { contains: name => name === 'visible' } }
+      if (selector === 'section[data-tab="combined"]' && combinedVisible) return { classList: { contains: name => name === 'visible' } }
+      return null
+    } },
+    Date: class extends Date { static now() { return now } },
+    setTimeout(fn, delay) { const id = ++sequence; timers.set(id, { fn, at: now + delay }); return id },
+    clearTimeout(id) { timers.delete(id) },
+    EVENT_FASTPATH_SERVICES: ['tg', 'max', 'ydx'],
+    UNREAD_POLL_BASE_MS: 5000,
+    UNREAD_POLL_MM_MS: 15000,
+    eventFastpathSettings: () => Object.assign({ enabled: true, debounceMs: 250, safetyPollSeconds: 30, maxStallReloadScans: 3 }, options.settings || {}),
+    eventFastpathArmed: id => armed[id] === true,
+    eventFastpathBlindService: id => blind[id] === true,
+    eventFastpathPartialService: id => partial[id] === true,
+    eventFastpathEnsureArmed() {},
+    pollUnreadService: async svc => { polls.push(svc.id) },
+    refreshUnreadPresentation() {},
+    refreshSelectedUnread: async () => {}
+  })
+  const names = [
+    'unreadCounterTrustedAt', 'unreadCounterNoteTrusted', 'unreadCounterAgeMs', 'unreadCounterAges',
+    'unreadServiceVisible', 'unreadServiceCovered', 'unreadServiceIntervalMs',
+    'unreadPollPlan', 'unreadPollWaitMs', 'unreadPollDueServices', 'unreadPollIntervalMs',
+    'scheduleUnreadPolling', 'pollUnread', 'runUnreadJob', 'unreadViewState',
+    'eventFastpathStats', 'eventFastpathEntry', 'eventFastpathEntries', 'eventFastpathWatch',
+    'eventFastpathPinKeys', 'eventFastpathTitleKey', 'eventFastpathGuestBusy', 'eventFastpathPinsFor',
+    'eventFastpathSweep', 'eventFastpathCoverage', 'eventFastpathReport',
+    'maxStallState', 'maxStallReloadSettings', 'maxStallReport'
+  ]
+  for (const name of names) vm.runInContext(extract(name), ctx)
+  return {
+    ctx, state, timers, polls, coverage: { armed, blind, partial },
+    async tick(ms) {
+      now += ms
+      for (const [id, timer] of [...timers]) if (timer.at <= now) { timers.delete(id); timer.fn() }
+      await flush()
+    }
+  }
+}
+
+test('P2-06: неполный список одного сервиса не ускоряет остальные', () => {
+  const h = cadenceHarness({ armed: { tg: true, max: true }, partial: { tg: true }, trustedAt: { max: 999000 } })
+  h.state.unreadPollLastAt = { tg: 999000, max: 999000, mm: 999000 }
+  // Частичный список TG — короткий интервал только у него.
+  assert.equal(h.ctx.unreadServiceIntervalMs('tg'), 5000)
+  // Покрытый MAX со свежим достоверным счётчиком — страховочная пауза.
+  assert.equal(h.ctx.unreadServiceIntervalMs('max'), 30000)
+  // Mattermost не наследует чужой частый цикл: у него свой пол (API 30 с).
+  assert.equal(h.ctx.unreadServiceIntervalMs('mm'), 15000)
+  // Ближайший срок — у TG; остальные ждут своего часа и не попадают в проход.
+  assert.equal(h.ctx.unreadPollWaitMs(999000), 5000)
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(999000)), [], 'чужие сроки ещё не наступили')
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1004000)), ['tg'])
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1010000)), ['tg'])
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1014000)), ['tg', 'mm'])
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1029000)), ['tg', 'max', 'mm'])
+  // TG «прозрел»: его интервал становится страховочным, каденция остальных та же.
+  h.coverage.partial.tg = false
+  h.ctx.unreadCounterNoteTrusted('tg', 999000)
+  assert.equal(h.ctx.unreadServiceIntervalMs('tg'), 30000)
+  assert.equal(h.ctx.unreadServiceIntervalMs('mm'), 15000)
+  assert.equal(h.ctx.unreadPollIntervalMs(), 15000, 'ближайший срок теперь у MM')
+})
+
+test('P2-06: покрытый сервис без достоверного счётчика ускоряется один', () => {
+  const h = cadenceHarness({ armed: { tg: true, max: true }, trustedAt: { tg: 995000 } })
+  // MAX покрыт наблюдателем, но достоверного ответа от него ещё не было:
+  // длинная пауза не подтверждена.
+  assert.equal(h.ctx.unreadServiceIntervalMs('max'), 5000)
+  h.ctx.unreadCounterNoteTrusted('max')
+  assert.equal(h.ctx.unreadServiceIntervalMs('max'), 30000)
+  // Счётчик постарел (61 с > 2 × 30 с) — короткий интервал снова только у MAX.
+  h.state.unreadCounterTrustedAt.max = 1000000 - 61000
+  assert.equal(h.ctx.unreadServiceIntervalMs('max'), 5000)
+  assert.equal(h.ctx.unreadServiceIntervalMs('tg'), 30000, 'у TG свой свежий счётчик')
+  h.state.unreadPollLastAt = { tg: 999000, max: 999000, mm: 999000 }
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1004000)), ['max'], 'ускорен только MAX')
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1029000)), ['tg', 'max', 'mm'], 'страховочные сроки наступают у каждого свои')
+  assert.equal(h.ctx.unreadPollPlan(999000).find(p => p.serviceId === 'mm').nextAt, 1014000, 'MM ждёт свои 15 с, а не чужой 5-секундный цикл')
+})
+
+test('P2-06: возраст последнего достоверного счётчика виден и растёт', () => {
+  const h = cadenceHarness({ services: ['tg', 'max'] })
+  assert.equal(h.ctx.unreadCounterAgeMs('tg'), null, 'до ответа возраст неизвестен, а не ноль')
+  h.ctx.unreadCounterNoteTrusted('tg', 999000)
+  assert.equal(h.ctx.unreadCounterAgeMs('tg'), 1000)
+  assert.equal(h.ctx.unreadCounterAgeMs('tg', 1044000), 45000, 'счётчик стареет без новых ответов')
+  assert.deepEqual({ ...h.ctx.unreadCounterAges(1044000) }, { tg: 45000, max: null })
+  // Метрика доступна в диагностическом отчёте и не содержит идентификаторов чатов.
+  const report = h.ctx.eventFastpathReport()
+  assert.equal(report.counterAgeMs.tg, 1000)
+  assert.equal(report.counterAgeMs.max, null)
+  assert.deepEqual(report.pollPlan.map(p => [p.serviceId, p.intervalMs, p.covered]), [['tg', 5000, false], ['max', 5000, false]])
+})
+
+test('P2-06: видимая вкладка и открытый чат «Сборной» читаются коротким интервалом', () => {
+  const h = cadenceHarness({ armed: { tg: true, max: true }, trustedAt: { tg: 1000000, max: 1000000 }, visibleTabs: ['max'] })
+  // Видимая вкладка: пользователь видит бейдж, редкая страховка неуместна.
+  assert.equal(h.ctx.unreadServiceIntervalMs('max'), 5000)
+  assert.equal(h.ctx.unreadServiceIntervalMs('tg'), 30000, 'скрытый покрытый — страховочная пауза')
+  // «Сборная» с выбранным чатом MAX — тот же видимый случай, без чужого цикла.
+  const c = cadenceHarness({ services: ['max'], armed: { max: true }, trustedAt: { max: 1000000 }, combinedVisible: true })
+  c.state.cfg.pinned = [{ id: 'p1', serviceId: 'max' }]
+  c.state.activePinId = 'p1'
+  assert.equal(c.ctx.unreadServiceIntervalMs('max'), 5000)
+  c.state.activePinId = ''
+  assert.equal(c.ctx.unreadServiceIntervalMs('max'), 30000, 'без выбранного чата — снова страховка')
+})
+
+test('P2-06: событие обновляет только свой сервис и не двигает чужой срок', async () => {
+  const h = cadenceHarness({ services: ['tg', 'max'], armed: { tg: true, max: true }, trustedAt: { tg: 1000000, max: 1000000 } })
+  h.state.cfg.pinned = [{ id: 'p1', serviceId: 'tg', url: 'https://fixture.invalid/k/#111' }]
+  h.state.unreadPollLastAt = { tg: 999000, max: 999000 }
+  const swept = await h.ctx.eventFastpathSweep('tg', [{ pid: '111', title: 'chat' }])
+  assert.deepEqual(Array.from(swept), ['p1'])
+  assert.deepEqual(h.polls, ['tg'], 'событие читает только свой сервис')
+  assert.equal(h.state.unreadPollLastAt.max, 999000, 'чужой срок не сдвинут')
+  assert.equal(h.state.unreadPollLastAt.tg, 999000, 'событие не заменяет страховочный скан')
+  // Событие не создаёт «должный» проход: оба сервиса ждут своих сроков, и
+  // ближайшая проверка остаётся страховочной, а не событийной.
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1000000)), [], 'событие не двигает расписание')
+  assert.equal(h.ctx.unreadPollWaitMs(1000000), 29000)
+})
+
+test('P2-06: планировщик просыпается к ближайшему сроку и опрашивает только должные сервисы', async () => {
+  const h = cadenceHarness({ now: 999000, armed: { tg: true, max: true }, partial: { tg: true }, trustedAt: { max: 999000 } })
+  h.state.unreadPollLastAt = { tg: 999000, max: 999000, mm: 999000 }
+  h.ctx.scheduleUnreadPolling()
+  assert.equal(h.timers.size, 1)
+  assert.equal([...h.timers.values()][0].at, 1004000, 'таймер — на ближайший срок TG')
+  await h.tick(5000)
+  assert.deepEqual(h.polls, ['tg'], 'в проход попал только неполный источник')
+  assert.equal(h.state.unreadPollLastAt.tg, 1004000, 'своя проверка отмечена')
+  assert.equal(h.state.unreadPollLastAt.max, 999000)
+  assert.equal(h.state.unreadPollLastAt.mm, 999000)
+  assert.equal([...h.timers.values()][0].at, 1009000, 'следующий срок — снова TG')
+  await h.tick(5000)
+  assert.deepEqual(h.polls, ['tg', 'tg'])
+  await h.tick(5000)
+  assert.deepEqual(h.polls, ['tg', 'tg', 'tg', 'mm'], 'MM приходит по своему сроку, а не по чужому')
+})
+
+test('P2-06: должный сервис не получает второй физический вызов и укладывается в бюджет', async () => {
+  const h = harness(['max']), stuck = deferred()
+  h.replies.max = () => stuck.promise
+  const first = h.ctx.pollUnread({ services: ['max'] })
+  await flush()
+  const second = h.ctx.pollUnread({ services: ['max'] })
+  await flush()
+  assert.equal(h.calls.max, 1, 'повторный проход ждёт тот же физический вызов')
+  await h.tick(5000)
+  await Promise.all([first, second])
+  assert.equal(h.state.unreadJobs.size, 0, 'бюджет задачи освобождает планировщик')
+  stuck.reject(Error('late')); await flush()
+  assert.equal(h.state.unreadTotals.max, undefined, 'поздний ответ снятой задачи не применяется')
+})
