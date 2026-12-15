@@ -3253,6 +3253,109 @@ function pumpPreload() {
   try { wv.setAttribute('src', url) } catch (e) { done() }
 }
 
+// Страховка CSS: один контроллер на все живые пин-вьюхи (P2-09). Раньше каждая
+// вьюха держала собственный setInterval(5 с) и опрашивала гостя через IPC —
+// стоимость росла линейно по числу вьюх. Теперь таймер один: он проверяет
+// вьюху один раз на поколение документа и после неудачи повторяет редко.
+const CSS_PROBE_TICK_MS = 5000
+const CSS_PROBE_RETRY_MS = 60000
+const CSS_PROBE_MAX_RETRY_MS = 300000
+const cssProbeController = { timer: 0 }
+
+function cssProbeEntry(view) {
+  let entry = view.__chatHubCssProbe
+  if (!entry) {
+    entry = view.__chatHubCssProbe = { epoch: -1, ok: false, pending: false, fails: 0, nextAt: 0 }
+  }
+  return entry
+}
+
+function cssProbeDue(view, now) {
+  const entry = cssProbeEntry(view)
+  const epoch = Number(view.__chatHubNavigationEpoch) || 0
+  // Новый документ проверяем сразу, даже если старый вызов ещё не ответил:
+  // его результат уже не относится к текущему поколению.
+  if (entry.epoch !== epoch) return true
+  if (entry.pending) return false
+  if (entry.ok) return false
+  return now >= entry.nextAt
+}
+
+function cssProbeRetryDelay(fails) {
+  const step = Math.max(0, Math.min(3, Number(fails) - 1))
+  return Math.min(CSS_PROBE_MAX_RETRY_MS, CSS_PROBE_RETRY_MS * Math.pow(2, step))
+}
+
+function cssProbeFailed(view, pinId, entry, now, repair) {
+  entry.ok = false
+  entry.fails += 1
+  entry.nextAt = now + cssProbeRetryDelay(entry.fails)
+  if (repair === false) return
+  // Чинить вид имеет смысл только там, где ему нужны свои правила: у Телемоста
+  // (скрытие рельса) или у сервиса с пользовательским columnCss.
+  const pin = ((state.cfg && state.cfg.pinned) || []).find(p => p.id === pinId)
+  if (!pin || state.pinViews[pinId] !== view || view.isConnected === false) return
+  const own = String(((state.cfg && state.cfg.columnCss) || {})[pin.serviceId] || '').trim()
+  if ((pin.serviceId === 'ydx' || own) && typeof applyColumnTweaks === 'function') {
+    try {
+      const pending = applyColumnTweaks(view, pin, 4)
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+    } catch (e) {}
+  }
+}
+
+function cssProbeSweep(now) {
+  now = Number(now) || Date.now()
+  const seen = new Set()
+  const jobs = []
+  for (const [pinId, view] of Object.entries(state.pinViews || {})) {
+    if (!view || view.isConnected === false || seen.has(view)) continue
+    seen.add(view)
+    if (typeof view.executeJavaScript !== 'function') continue
+    if (!cssProbeDue(view, now)) continue
+    const entry = cssProbeEntry(view)
+    const token = {}
+    entry.epoch = Number(view.__chatHubNavigationEpoch) || 0
+    entry.active = token
+    entry.pending = true
+    let answer
+    try { answer = view.executeJavaScript('!!window.__chatHubCssTimer') } catch (e) { answer = Promise.reject(e) }
+    const job = Promise.resolve(answer).then(ok => {
+      if (state.pinViews[pinId] !== view || view.isConnected === false) return
+      if ((Number(view.__chatHubNavigationEpoch) || 0) !== entry.epoch) return
+      if (ok === true) {
+        entry.ok = true
+        entry.fails = 0
+        entry.nextAt = 0
+        return
+      }
+      cssProbeFailed(view, pinId, entry, now, true)
+    }, () => {
+      if (state.pinViews[pinId] !== view || view.isConnected === false) return
+      if ((Number(view.__chatHubNavigationEpoch) || 0) !== entry.epoch) return
+      // Отказ eval (замороженный гость) не лечится повторной записью CSS.
+      cssProbeFailed(view, pinId, entry, now, false)
+    }).then(() => {
+      if (entry.active === token) { entry.active = null; entry.pending = false }
+    }, () => {
+      if (entry.active === token) { entry.active = null; entry.pending = false }
+    })
+    jobs.push(job)
+  }
+  return Promise.all(jobs)
+}
+
+function ensureCssProbe() {
+  if (cssProbeController.timer || typeof setInterval !== 'function') return
+  cssProbeController.timer = setInterval(() => {
+    try {
+      const pending = cssProbeSweep(Date.now())
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+      return pending
+    } catch (e) {}
+  }, CSS_PROBE_TICK_MS)
+}
+
 // webview на конкретный чат из избранного: создаётся заранее (renderChatList)
 // и сам грузит страницу чата. Открытие чата = показ этой вьюхи — мгновенно,
 // без повторной загрузки мессенджера.
@@ -3307,20 +3410,10 @@ function ensurePinView(p) {
     // Пользователь переключил чат внутри вьюхи — имя в шапке сменилось.
     if (svc.id === 'max' && typeof readMaxRemoteTitle === 'function') readMaxRemoteTitle(p.id).catch(() => {})
   }, 400))
-  // страховка: если CSS потерялся (медленный старт SPA, самообновление страницы) — вернуть
-  // Keep the physical slot until settlement: a timeout cannot cancel guest JS.
-  let cssProbePending = false
-  wv.__hubTimer = setInterval(async () => {
-    if (cssProbePending || state.pinViews[p.id] !== wv || wv.isConnected === false) return
-    cssProbePending = true
-    try {
-      const ok = await wv.executeJavaScript('!!window.__chatHubCssTimer')
-      if (ok || state.pinViews[p.id] !== wv || wv.isConnected === false) return
-      // Телемост: рельс скрываем даже без пользовательского columnCss.
-      if (svc.id === 'ydx' || String((state.cfg.columnCss || {})[svc.id] || '').trim()) applyColumnTweaks(wv, p, 4)
-    } catch (e) {}
-    finally { cssProbePending = false }
-  }, 5000)
+  // страховка: если CSS потерялся (медленный старт SPA, самообновление страницы) —
+  // вернуть. Проверку ведёт один общий контроллер (cssProbeSweep): таймер не
+  // создаётся на каждую вьюху, а после неудачи повтор редкий.
+  if (typeof ensureCssProbe === 'function') ensureCssProbe()
   enqueueLoad(wv, p.url, p.id === state.cfg.selectedPinId)
   return wv
 }
@@ -3329,7 +3422,8 @@ function ensurePinView(p) {
 // убивает процесс мессенджера, освобождая оперативку; при следующем открытии
 // чат загрузится заново (пара секунд)
 function destroyPinView(pid, v) {
-  try { clearInterval(v.__hubTimer) } catch (e) {}
+  // Общий CSS-контроллер не принадлежит вьюхе: он сам пропускает отсоединённые.
+  try { delete v.__chatHubCssProbe } catch (e) {}
   // выкидываем из очереди предзагрузки, если ещё ждёт
   for (let i = preloadQueue.length - 1; i >= 0; i--) {
     if (preloadQueue[i].wv === v) preloadQueue.splice(i, 1)
@@ -7189,58 +7283,192 @@ function setRowAvatar(row, dataUrl) {
 /* ---------- код, исполняемый ВНУТРИ страниц мессенджеров ---------- */
 
 // Применение CSS-правил как inline-стилей: обходит CSP и специфичность SPA.
+// P2-09: правила разбираются один раз на текст CSS; наблюдатель ставится на
+// сами панели (корни применённых правил), а не на весь документ; при изменении
+// DOM стилизуются только добавленные узлы, а не вся страница; неизменившиеся
+// свойства не переписываются. Интервал 3 с и кадр/100 мс остаются страховкой.
 function __chatHubApplyCss(css) {
-  const apply = () => {
-    for (const rule of String(css).split('}')) {
-      const idx = rule.indexOf('{')
-      if (idx < 0) continue
-      const sels = rule.slice(0, idx).trim()
-      const decls = rule.slice(idx + 1).trim()
-      if (!sels) continue
-      for (const sel of sels.split(',')) {
-        let els = []
-        try { els = Array.from(document.querySelectorAll(sel)) } catch (e) {}
-        for (const el of els) {
-          for (const d of decls.split(';')) {
-            const m = d.match(/^\s*([-a-zA-Z]+)\s*:\s*(.+?)\s*(!important)?\s*$/)
-            if (m) el.style.setProperty(m[1], m[2], m[3] ? 'important' : '')
-          }
-        }
+  const text = String(css == null ? '' : css)
+  const box = window.__chatHubCssState || (window.__chatHubCssState = {
+    css: null, rules: [], roots: [], observer: null, pending: null,
+    scratch: undefined, generation: 0
+  })
+  const asList = value => Array.isArray(value) ? value : (value ? [value] : [])
+  const parseRules = source => {
+    const rules = []
+    for (const chunk of source.split('}')) {
+      const brace = chunk.indexOf('{')
+      if (brace < 0) continue
+      const selectors = chunk.slice(0, brace).trim()
+      if (!selectors) continue
+      const decls = []
+      for (const part of chunk.slice(brace + 1).split(';')) {
+        const m = part.match(/^\s*([-a-zA-Z]+)\s*:\s*(.+?)\s*(!important)?\s*$/)
+        if (m) decls.push({ name: m[1], value: m[2], priority: m[3] ? 'important' : '', canon: null })
+      }
+      if (!decls.length) continue
+      for (const selector of selectors.split(',')) {
+        const one = selector.trim()
+        if (one) rules.push({ selector: one, decls })
       }
     }
+    return rules
   }
-  apply()
-  if (window.__chatHubCssTimer) clearInterval(window.__chatHubCssTimer)
-  window.__chatHubCssTimer = setInterval(apply, 3000)
-  // SPA (MAX) перерисовывает панель в произвольный момент: между тиками
-  // интервала панель успевает «мигнуть». MutationObserver пере-применяет
-  // правила сразу после изменения DOM (дебаунс на rAF; в скрытой вьюхе rAF
-  // заморожен — там по-прежнему работает интервал выше)
-  if (window.__chatHubCssMo) { try { window.__chatHubCssMo.disconnect() } catch (e) {} }
-  if (window.__chatHubCssCancelPending) window.__chatHubCssCancelPending()
-  try {
-    let pending = null
-    const cancelPending = () => {
-      if (!pending) return
-      cancelAnimationFrame(pending.frame)
-      clearTimeout(pending.timer)
-      pending = null
+  const scratchStyle = () => {
+    if (box.scratch !== undefined) return box.scratch
+    try { box.scratch = document.createElement('div').style } catch (e) { box.scratch = null }
+    return box.scratch
+  }
+  // Тот же вид, в котором CSSOM вернёт inline-значение: сравнение отсекает
+  // повторную запись 0/0px, #fff/rgb() и других эквивалентных форм.
+  const canonical = decl => {
+    if (decl.canon !== null) return decl.canon
+    const style = scratchStyle()
+    if (!style) { decl.canon = ''; return '' }
+    try {
+      style.setProperty(decl.name, decl.value, decl.priority)
+      decl.canon = String(style.getPropertyValue(decl.name) || '')
+    } catch (e) { decl.canon = '' }
+    return decl.canon
+  }
+  const sameValue = (el, decl) => {
+    let current = '', priority = ''
+    try { current = String(el.style.getPropertyValue(decl.name) || '') } catch (e) { return false }
+    try { priority = el.style.getPropertyPriority ? String(el.style.getPropertyPriority(decl.name) || '') : '' } catch (e) {}
+    if (priority.toLowerCase() !== decl.priority) return false
+    const wanted = canonical(decl)
+    if (wanted) return current.toLowerCase() === wanted.toLowerCase()
+    const norm = value => String(value || '').replace(/\s+/g, '').toLowerCase()
+    const zero = value => /^0(?:\.0+)?(?:px|em|rem|%|pt|pc|in|cm|mm|ex|ch|vh|vw|vmin|vmax)?$/.test(value)
+    const a = norm(current), b = norm(decl.value)
+    return a === b || (zero(a) && zero(b))
+  }
+  const applyRule = (el, rule) => {
+    if (!el || el.nodeType !== 1 || el.isConnected === false || !el.style) return 0
+    let writes = 0
+    for (const decl of rule.decls) {
+      if (sameValue(el, decl)) continue
+      try { el.style.setProperty(decl.name, decl.value, decl.priority); writes += 1 } catch (e) {}
     }
-    window.__chatHubCssCancelPending = cancelPending
-    window.__chatHubCssMo = new MutationObserver(() => {
-      if (pending) return
-      const job = {}
-      pending = job
-      const go = () => {
-        if (pending !== job) return
-        cancelPending()
-        apply()
+    return writes
+  }
+  // Полный проход — только при установке и по страховочному интервалу.
+  const applyAll = () => {
+    const roots = []
+    for (const rule of box.rules) {
+      let nodes = []
+      try { nodes = Array.from(document.querySelectorAll(rule.selector)) } catch (e) { nodes = [] }
+      for (const el of nodes) {
+        applyRule(el, rule)
+        if (roots.indexOf(el) < 0) roots.push(el)
       }
-      job.frame = requestAnimationFrame(go)
-      job.timer = setTimeout(go, 100)
-    })
-    window.__chatHubCssMo.observe(document.documentElement, { childList: true, subtree: true })
-  } catch (e) {}
+    }
+    return roots
+  }
+  // Событие наблюдателя: стилизуем только добавленные узлы (и совпавших
+  // потомков), не перебирая документ. true — узел сам попал под правило и
+  // становится новым корнем наблюдения (панель появилась позже).
+  const applySubtree = node => {
+    if (!node || node.nodeType !== 1 || node.isConnected === false) return false
+    let self = false
+    for (const rule of box.rules) {
+      let hit = false
+      try { hit = typeof node.matches === 'function' && node.matches(rule.selector) } catch (e) { hit = false }
+      if (hit) { applyRule(node, rule); self = true }
+      let nodes = []
+      try { nodes = Array.from(node.querySelectorAll ? node.querySelectorAll(rule.selector) : []) } catch (e) { nodes = [] }
+      for (const el of nodes) applyRule(el, rule)
+    }
+    return self
+  }
+  const observeRoots = roots => {
+    const wanted = []
+    for (const el of roots) {
+      if (!el || el.nodeType !== 1 || el.isConnected === false) continue
+      if (el === document.documentElement || el === document.body) continue
+      // Наблюдаем самые узкие панели: если корень содержит другой корень,
+      // подписываться на весь его поддерев (ленту) не нужно.
+      let coversAnother = false
+      for (const other of roots) {
+        if (other !== el && other && other.nodeType === 1 && typeof el.contains === 'function' && el.contains(other)) { coversAnother = true; break }
+      }
+      if (coversAnother) continue
+      if (wanted.indexOf(el) < 0) wanted.push(el)
+    }
+    const same = box.roots.length === wanted.length && box.roots.every((el, index) => el === wanted[index])
+    if (same && box.observer) return
+    if (box.observer) { try { box.observer.disconnect() } catch (e) {} }
+    box.roots = wanted
+    box.observer = null
+    if (!wanted.length || typeof MutationObserver !== 'function') return
+    const observer = new MutationObserver(handle)
+    for (const el of wanted) {
+      try { observer.observe(el, { childList: true, subtree: true }) } catch (e) {}
+    }
+    box.observer = observer
+  }
+  const cancelPending = () => {
+    if (!box.pending) return
+    if (typeof cancelAnimationFrame === 'function') { try { cancelAnimationFrame(box.pending.frame) } catch (e) {} }
+    clearTimeout(box.pending.timer)
+    box.pending = null
+  }
+  window.__chatHubCssCancelPending = cancelPending
+  const handle = mutations => {
+    if (!box.rules.length) return
+    const job = box.pending
+    const added = []
+    let removed = false
+    for (const mutation of (mutations || [])) {
+      if (!mutation || (mutation.type && mutation.type !== 'childList')) continue
+      for (const node of asList(mutation.addedNodes)) if (node && node.nodeType === 1) added.push(node)
+      if (mutation.removedNodes && mutation.removedNodes.length) removed = true
+    }
+    if (!added.length && !removed) return
+    if (job) {
+      for (const node of added) if (job.nodes.indexOf(node) < 0) job.nodes.push(node)
+      job.removed = job.removed || removed
+      return
+    }
+    const next = { nodes: added, removed, frame: 0, timer: 0 }
+    box.pending = next
+    const run = () => {
+      if (box.pending !== next) return
+      cancelPending()
+      const roots = []
+      for (const node of next.nodes) {
+        if (!applySubtree(node)) continue
+        // Узел внутри уже наблюдаемой панели не становится отдельным корнем.
+        let covered = false
+        for (const el of box.roots) {
+          if (el && el !== node && typeof el.contains === 'function' && el.contains(node)) { covered = true; break }
+        }
+        if (!covered) roots.push(node)
+      }
+      if (next.removed) {
+        for (const el of box.roots) if (el.isConnected !== false && roots.indexOf(el) < 0) roots.push(el)
+      }
+      if (roots.length) observeRoots(box.roots.concat(roots))
+    }
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : fn => setTimeout(fn, 0)
+    next.frame = raf(run)
+    next.timer = setTimeout(run, 100)
+  }
+  if (box.css !== text) {
+    box.css = text
+    box.rules = parseRules(text)
+    box.generation += 1
+    cancelPending()
+    if (box.observer) { try { box.observer.disconnect() } catch (e) {} }
+    box.observer = null
+    box.roots = []
+  }
+  cancelPending()
+  observeRoots(applyAll())
+  if (!window.__chatHubCssTimer) {
+    // Запасной механизм: SPA может потерять inline-стили между событиями.
+    window.__chatHubCssTimer = setInterval(() => { observeRoots(applyAll()) }, 3000)
+  }
   return true
 }
 
@@ -7258,24 +7486,76 @@ function applyYdxHideCss(wv, serviceId, attempt) {
   if (!wv || wv.isConnected === false || typeof wv.executeJavaScript !== 'function') return false
   const css = ydxHideCssFor(serviceId)
   if (!css) return false
-  try {
-    const pending = wv.executeJavaScript('(' + __chatHubApplyCss.toString() + ')(' + JSON.stringify(css) + ')')
-    if (pending && typeof pending.catch === 'function') pending.catch(() => {})
-  } catch (e) { return false }
-  // SPA может отрисовать рельс позже; несколько повторов, как у columnCss.
   const retry = Number.isFinite(attempt) && attempt > 0 ? attempt : 0
-  if (retry < 4) setTimeout(() => applyYdxHideCss(wv, serviceId, retry + 1), 2500)
-  return true
+  const epoch = Number(wv.__chatHubNavigationEpoch) || 0
+  const box = wv.__chatHubYdxHide || (wv.__chatHubYdxHide = { epoch, applied: false, pending: null, timer: 0 })
+  if (box.epoch !== epoch) {
+    box.epoch = epoch
+    box.applied = false
+    box.pending = null
+    if (box.timer) { clearTimeout(box.timer); box.timer = 0 }
+  }
+  // Ручной/повторный запуск в том же поколении не плодит вторую цепочку.
+  if (retry === 0 && box.timer) { clearTimeout(box.timer); box.timer = 0 }
+  let pending
+  try { pending = wv.executeJavaScript('(' + __chatHubApplyCss.toString() + ')(' + JSON.stringify(css) + ')') } catch (e) { return false }
+  if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+  // Одна цепочка повторов на поколение документа: SPA может отрисовать рельс
+  // позже dom-ready, но дублирующие подписки не запускают свои таймеры.
+  if (retry < 4 && !box.timer) {
+    const expected = epoch
+    box.timer = setTimeout(() => {
+      box.timer = 0
+      if (wv.isConnected === false || (Number(wv.__chatHubNavigationEpoch) || 0) !== expected) return
+      applyYdxHideCss(wv, serviceId, retry + 1)
+    }, 2500)
+  }
+  return pending || true
 }
 
 // Сервисная вкладка: подписка на обе точки готовности гостя. Функция ничего не
-// делает для tg/mm/max — их вид не меняется.
+// делает для tg/mm/max — их вид не меняется. Первый запуск делает dom-ready;
+// dom-ready и did-finish-load делят одно поколение, поэтому на документ
+// приходится максимум один запуск.
 function wireYdxHide(wv, serviceId) {
   if (ydxHideCssFor(serviceId) === '') return false
-  const run = () => applyYdxHideCss(wv, serviceId, 0)
+  const run = () => {
+    const epoch = Number(wv.__chatHubNavigationEpoch) || 0
+    const box = wv.__chatHubYdxHide || (wv.__chatHubYdxHide = { epoch, applied: false, pending: null, timer: 0 })
+    if (box.epoch !== epoch) { box.epoch = epoch; box.applied = false; box.pending = null }
+    if (box.applied || box.pending) return false
+    const pending = applyYdxHideCss(wv, serviceId, 0)
+    if (!pending) return false
+    if (pending === true) { box.applied = true; return true }
+    box.pending = pending
+    Promise.resolve(pending).then(() => {
+      if (box.epoch !== epoch) return
+      box.applied = true
+      box.pending = null
+    }, () => {
+      if (box.epoch !== epoch) return
+      box.pending = null
+    })
+    return true
+  }
+  try {
+    wv.addEventListener('did-start-loading', () => {
+      // Своё поколение документа: по нему гасятся запоздавшие ответы прежней
+      // загрузки и её цепочка повторов.
+      wv.__chatHubNavigationEpoch = (Number(wv.__chatHubNavigationEpoch) || 0) + 1
+      const box = wv.__chatHubYdxHide
+      if (!box) return
+      box.epoch = -1
+      box.applied = false
+      box.pending = null
+      if (box.timer) { clearTimeout(box.timer); box.timer = 0 }
+    })
+  } catch (e) {}
   try { wv.addEventListener('dom-ready', run) } catch (e) {}
   try { wv.addEventListener('did-finish-load', run) } catch (e) {}
-  run()
+  // Гость ещё грузится: первый запуск делает dom-ready. Немедленный eval до
+  // готовности документа был лишним дублем (и обычно падал).
+  if (wv.__chatHubDomReady === true) run()
   return true
 }
 
@@ -11743,14 +12023,34 @@ async function applyColumnTweaks(wv, p, attempt) {
   // один вызов __chatHubApplyCss держит оба правила в одном интервале/наблюдателе.
   const css = columnCssForService(svc.id, (state.cfg.columnCss || {})[svc.id])
   if (css) {
-    // webview.insertCSS в Electron не доходит до гостевой страницы, а <style>-тег
-    // проигрывает собственным стилям SPA — применяем правила как inline-стили
-    // (работает вопреки CSP) и обновляем их периодически внутри самой страницы
-    try {
-      await wv.executeJavaScript('(' + __chatHubApplyCss.toString() + ')(' + JSON.stringify(css) + ')')
-    } catch {}
-    // несколько повторных попыток: обработчик может сработать раньше отрисовки SPA
-    if (attempt < 4) setTimeout(() => applyColumnTweaks(wv, p, attempt + 1), 2500)
+    // Одна цепочка запусков на поколение документа и текст CSS: dom-ready,
+    // did-finish-load и did-navigate-in-page не дублируют повторы друг друга.
+    const epoch = Number(wv.__chatHubNavigationEpoch) || 0
+    const key = epoch + '\u0000' + css
+    let chain = wv.__chatHubColumnCss
+    if (!chain || chain.key !== key) {
+      if (chain && chain.timer) clearTimeout(chain.timer)
+      chain = wv.__chatHubColumnCss = { key, timer: 0, launched: false }
+    }
+    if (attempt > 0 || !chain.launched) {
+      chain.launched = true
+      // webview.insertCSS в Electron не доходит до гостевой страницы, а <style>-тег
+      // проигрывает собственным стилям SPA — применяем правила как inline-стили
+      // (работает вопреки CSP) и обновляем их периодически внутри самой страницы
+      try {
+        await wv.executeJavaScript('(' + __chatHubApplyCss.toString() + ')(' + JSON.stringify(css) + ')')
+      } catch {
+        if (wv.__chatHubColumnCss === chain && attempt === 0) chain.launched = false
+      }
+      // несколько повторных попыток: обработчик может сработать раньше отрисовки SPA
+      if (attempt < 4 && !chain.timer) {
+        chain.timer = setTimeout(() => {
+          chain.timer = 0
+          if (wv.__chatHubColumnCss !== chain || wv.isConnected === false) return
+          applyColumnTweaks(wv, p, attempt + 1).catch(() => {})
+        }, 2500)
+      }
+    }
   }
   const z = Number((state.cfg.zoom || {})[svc.id] || 1)
   if (z && z !== 1) { try { wv.setZoomFactor(z) } catch {} }

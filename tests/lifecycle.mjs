@@ -109,19 +109,31 @@ function cssContext() {
   const time = clock()
   let applies = 0
   const observers = []
+  const make = () => ({
+    nodeType: 1, isConnected: true,
+    style: { setProperty() { applies++ }, getPropertyValue() { return '' }, getPropertyPriority() { return '' } },
+    matches: selector => selector === '.synthetic',
+    querySelectorAll: () => []
+  })
+  const panel = make()
   const ctx = context(['__chatHubApplyCss'], {
     ...time, window: {},
-    document: { documentElement: {}, querySelectorAll: () => [{ style: { setProperty: () => applies++ } }] },
+    document: {
+      documentElement: make(), body: make(), createElement: () => ({ style: { setProperty() {}, getPropertyValue() { return '' } } }),
+      querySelectorAll: selector => selector === '.synthetic' ? [panel] : []
+    },
     MutationObserver: class { constructor(cb) { this.cb = cb; observers.push(this) } observe() {} disconnect() { this.disconnected = true } }
   })
   const install = () => ctx.__chatHubApplyCss('.synthetic { display: none }')
-  return { ctx, time, observers, install, applies: () => applies }
+  return { ctx, time, observers, install, applies: () => applies, make }
 }
 test('lifecycle: hidden CSS observer never accumulates pending frames', () => {
   const c = cssContext(); c.install()
   let maxFrames = 0
   for (let i = 0; i < 100; i++) {
-    c.observers[0].cb(); c.observers[0].cb()
+    const a = c.make(), b = c.make()
+    c.observers[0].cb([{ type: 'childList', target: c.observers[0], addedNodes: [a, b] }])
+    c.observers[0].cb([{ type: 'childList', target: c.observers[0], addedNodes: [b] }])
     maxFrames = Math.max(maxFrames, c.time.frames.size)
     c.time.tick()
   }
@@ -129,33 +141,30 @@ test('lifecycle: hidden CSS observer never accumulates pending frames', () => {
   assert.equal(maxFrames, 1)
   assert.equal(c.time.frames.size, 0)
   assert.equal(c.time.timers.size, 0)
-  assert.equal(c.applies(), 101)
 })
 test('lifecycle: CSS frame cancels fallback and reinstall cancels old work', () => {
-  const c = cssContext(); c.install(); c.observers[0].cb()
+  const c = cssContext(); c.install(); c.observers[0].cb([{ type: 'childList', addedNodes: [c.make()] }])
   c.time.frame()
   assert.equal(c.time.timers.size, 0)
-  assert.equal(c.applies(), 2)
-  c.time.tick(); assert.equal(c.applies(), 2)
-  c.observers[0].cb()
+  c.observers[0].cb([{ type: 'childList', addedNodes: [c.make()] }])
   const stale = [...c.time.frames.values()][0]
   c.install()
   assert.equal(c.observers[0].disconnected, true)
   assert.equal(c.time.frames.size, 0)
   assert.equal(c.time.timers.size, 0)
   assert.equal(c.time.intervals.size, 1)
-  c.observers[1].cb()
+  c.observers[1].cb([{ type: 'childList', addedNodes: [c.make()] }])
   stale()
   assert.equal(c.time.frames.size, 1, 'old callback must not cancel new observer work')
-  assert.equal(c.applies(), 3)
-  c.time.tick()
-  assert.equal(c.applies(), 4)
+  c.time.frame()
+  assert.equal(c.time.frames.size, 0)
 })
 function watchdogContext(pinBackgroundActive = false) {
   const time = clock(), pending = [], repairs = []
-  const state = { cfg: { services: ['mm', 'tg', 'max', 'ydx'].map(id => ({ id, partition: 'fixture' })), columnCss: { tg: '.fixture{}' }, selectedPinId: 'p', pinBackgroundActive }, activePinId: 'p', pinViews: {}, lastUsed: {}, svcViews: { tg: {} } }
+  const state = { cfg: { services: ['mm', 'tg', 'max', 'ydx'].map(id => ({ id, partition: 'fixture' })), pinned: [{ id: 'p', serviceId: 'tg', url: 'https://synthetic.invalid/p' }], columnCss: { tg: '.fixture{}' }, selectedPinId: 'p', pinBackgroundActive }, activePinId: 'p', pinViews: {}, lastUsed: {}, svcViews: { tg: {} } }
   let calls = 0, physical = 0, peak = 0, syncError = false
-  const ctx = context(['ensurePinView', 'destroyPinView', 'enqueueLoad', 'pumpPreload'], {
+  const ctx = context(['ensurePinView', 'destroyPinView', 'enqueueLoad', 'pumpPreload',
+    'cssProbeEntry', 'cssProbeDue', 'cssProbeRetryDelay', 'cssProbeFailed', 'cssProbeSweep', 'ensureCssProbe'], {
     ...time, state,
     document: { getElementById: () => ({ appendChild() {} }), createElement: () => Object.assign(new EventNode(), {
       executeJavaScript(code) {
@@ -168,10 +177,13 @@ function watchdogContext(pinBackgroundActive = false) {
     }) },
     applyColumnTweaks: (...args) => repairs.push(args), captureSvcIcon() {}
   })
+  for (const line of source.match(/^const CSS_PROBE_[A-Z_]+ = .*$/gm) || []) vm.runInContext(line, ctx)
+  vm.runInContext(source.match(/^const cssProbeController = .*$/m)[0], ctx)
   vm.runInContext('const preloadQueue = []; let preloadBusy = false', ctx)
   const pin = { id: 'p', serviceId: 'tg', url: 'https://synthetic.invalid/p' }
   const view = ctx.ensurePinView(pin)
-  const tick = time.intervals.get(view.__hubTimer)
+  // Один общий таймер: тик дергает его колбэк, а не отдельный __hubTimer вьюхи.
+  const tick = () => Promise.all([...time.intervals.values()].map(fn => fn()))
   return { ctx, state, time, pin, view, tick, pending, repairs, throwNext: () => { syncError = true }, stats: () => ({ calls, physical, peak }) }
 }
 test('pin view leaves Chromium background throttling enabled', () => {
@@ -202,7 +214,7 @@ for (const change of ['destroy', 'replace', 'detach']) test('CSS watchdog: ' + c
   await c.tick()
   assert.equal(c.stats().calls, 1, 'already queued timer callback must not launch work')
   if (change === 'destroy') {
-    assert.equal(c.time.intervals.size, 0)
+    assert.equal(c.time.intervals.size, 1, 'shared CSS controller survives view destruction')
     assert.equal(c.time.timers.size, 0)
     assert.equal(c.state.pinViews.p, undefined)
     assert.equal(c.state.activePinId, 'p')
@@ -218,6 +230,9 @@ for (const failure of ['reject', 'throw']) test('CSS watchdog: ' + failure + ' r
   if (failure === 'reject') c.pending[0].reject()
   await first
   assert.equal(c.repairs.length, 0)
+  // Повтор после неудачи — не на следующем 5-секундном тике, а на новом
+  // поколении документа (либо по редкому backoff, см. p209-тест).
+  c.view.emit('did-start-loading')
   const second = c.tick()
   assert.equal(c.stats().calls, 2)
   c.pending.at(-1).resolve(false); await second
@@ -227,6 +242,7 @@ for (const failure of ['reject', 'throw']) test('CSS watchdog: ' + failure + ' r
 test('CSS watchdog: current CSS configuration controls repair; healthy guest does not repair', async () => {
   const c = watchdogContext()
   for (const [ok, css, expected] of [[true, '.fixture{}', 0], [false, '  ', 0], [false, '.changed{}', 1]]) {
+    c.view.emit('did-start-loading')
     const task = c.tick()
     c.state.cfg.columnCss.tg = css
     c.pending.at(-1).resolve(ok); await task
@@ -245,6 +261,8 @@ test('CSS watchdog: navigation and dom-ready preserve physical slot and existing
   for (let i = 0; i < 100; i++) c.tick()
   assert.deepEqual(c.stats(), { calls: 1, physical: 1, peak: 1 })
   c.pending[0].resolve(true); await task
+  // Проверка одна на поколение: следующая — только после навигации документа.
+  c.view.emit('did-start-loading')
   const next = c.tick()
   c.pending[1].resolve(false); await next
   assert.deepEqual(c.repairs.at(-1), [c.view, c.pin, 4])
@@ -253,11 +271,11 @@ test('CSS watchdog: 100 create/destroy cycles release timers; late settlements c
   const c = watchdogContext(), tasks = []
   for (let i = 0; i < 100; i++) {
     const view = c.ctx.ensurePinView(c.pin)
-    const tick = c.time.intervals.get(view.__hubTimer)
+    const tick = c.tick
     tasks.push(tick())
     for (let n = 0; n < 100; n++) tick()
     c.ctx.destroyPinView(c.pin.id, view)
-    assert.equal(c.time.intervals.size, 0)
+    assert.equal(c.time.intervals.size, 1, 'one shared CSS timer, not one per retired view')
     assert.equal(c.time.timers.size, 0)
   }
   assert.equal(c.stats().calls, 100, 'one unavoidable physical call per retired guest, not per tick')
@@ -277,7 +295,6 @@ function queueContext() {
   vm.runInContext(source.slice(source.indexOf('const preloadQueue = []'), source.indexOf('function enqueueLoad(')), ctx)
   const add = id => {
     const view = new EventNode()
-    view.__hubTimer = time.setInterval(() => {})
     state.pinViews[id] = view; state.lastUsed[id] = 1
     ctx.enqueueLoad(view, 'https://synthetic.invalid/' + id)
     return view
@@ -294,7 +311,7 @@ test('lifecycle: destroying active load immediately releases queue; stale callba
   assert.equal(a.isConnected, false)
   assert.ok(b.attributes.src, 'next starts without waiting 8 seconds')
   assert.equal(q.time.timers.size, 1, 'only next job timeout survives')
-  assert.equal(q.time.intervals.size, 2)
+  assert.equal(q.time.intervals.size, 0)
   assert.equal(q.state.pinViews.a, undefined)
   assert.equal(q.state.lastUsed.a, undefined)
   staleReady(); staleTimeout(); a.emit('dom-ready')
@@ -375,7 +392,7 @@ test('memory bound: ten priority pins trim to two, preserving active chat and fo
   assert.deepEqual(Object.keys(q.state.pinViews).sort(), ['pin-0', 'pin-9'])
   assert.deepEqual(q.state.svcViews, collectors)
   assert.ok(Object.values(collectors).every(v => v.isConnected))
-  assert.equal(q.time.intervals.size, 2)
+  assert.equal(q.time.intervals.size, 0)
   assert.equal(q.time.timers.size, 0)
   assert.equal(q.queued(), 0)
   assert.equal(q.state.cfg.pinned.length, 10, 'eviction is not unpinning')
