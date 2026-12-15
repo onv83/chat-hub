@@ -66,6 +66,9 @@ function fixture() {
     'renderSvcRows', 'renderPinRows', 'favoritesExportErrorText'
   ], {
     state,
+    // P2-15 добавляет inline-статус строки; в этом узком стенде он не нужен.
+    setPinRowWriteStatus: () => {},
+    configWriteErrorText: error => String((error && error.message) || error || 'ошибка'),
     toast: message => toasts.push(message),
     renderChatList() {}, renderCssRows() {}, renderZoomRows() {}, sortFavoritesByActivity() {}
   })

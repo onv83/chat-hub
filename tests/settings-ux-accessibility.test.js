@@ -394,7 +394,8 @@ function createSettingsEnv(options = {}) {
 
   for (const name of [
     'configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus',
-    'clearSettingStatus', 'saveSettingFrom', 'initSettingsTabs', 'buildSettings'
+    'clearSettingStatus', 'saveSettingFrom', 'initSettingsTabs', 'buildSettings',
+    'flushSettingsDrafts'
   ]) vm.runInContext(extractFunction(name), ctx)
 
   vm.runInContext('buildSettings', ctx)(sec)
