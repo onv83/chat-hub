@@ -2078,10 +2078,39 @@ async function getChatNameFor(svcId, wv, pinUrl) {
 
 /* ---------- сборная вкладка ---------- */
 
+// Клавиатурный фокус в списке избранного: перерисовка (в том числе после
+// пересортировки по активности) не должна выбрасывать пользователя из строки.
+// Запоминаем строку и её кнопку, а после перестройки возвращаем фокус на новый
+// элемент — иначе Tab начинался бы заново с начала окна.
+function favFocusSnapshot() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null
+  if (!active || typeof active.closest !== 'function') return null
+  const row = active.closest('.chat-row')
+  if (!row) return null
+  const pinId = row.dataset ? row.dataset.pin : ''
+  if (!pinId) return null
+  const isMore = !!(active.classList && active.classList.contains('row-more'))
+  return { pinId, isMore }
+}
+
+function restoreFavFocus(saved) {
+  if (!saved) return
+  const list = document.getElementById('chat-list')
+  if (!list) return
+  const row = [...list.querySelectorAll('.chat-row')]
+    .find(item => item.dataset && item.dataset.pin === saved.pinId)
+  if (!row) return
+  const target = saved.isMore ? row.querySelector('.row-more') : row.querySelector('.chat-row-main')
+  if (!target || typeof target.focus !== 'function') return
+  try { target.focus({ preventScroll: true }) } catch (error) { try { target.focus() } catch (error2) {} }
+}
+
 function renderChatList() {
   const list = document.getElementById('chat-list')
   if (!list) return
   const savedScrollTop = list.scrollTop
+  // Частичные стенды (и старые сборки) могут не знать про фокус-помощники.
+  const savedFocus = typeof favFocusSnapshot === 'function' ? favFocusSnapshot() : null
   list.innerHTML = ''
   const favs = state.cfg.pinned
   const has = favs.length > 0
@@ -2113,6 +2142,7 @@ function renderChatList() {
   // Индикация разлогина MAX и TG живёт поверх перерисовки списка.
   if (typeof applyMaxSessionUi === 'function') applyMaxSessionUi()
   if (typeof applyTgSessionUi === 'function') applyTgSessionUi()
+  if (typeof restoreFavFocus === 'function') restoreFavFocus(savedFocus)
 }
 
 // Refresh selection chrome without navigating, loading or marking a chat read.
@@ -2176,23 +2206,25 @@ function makeChatRow(p) {
   row.classList.toggle('selected', p.id === state.activePinId)
   row.dataset.pin = p.id
   row.innerHTML = `
-    ${svc && state.svcIcons[svc.id] ? '<img class="svc-badge svc-icon" alt="">' : '<span class="svc-badge"></span>'}
-    <span class="row-avatar" aria-hidden="true"></span>
-    <div class="chat-row-text">
-      <div class="row-line1">
-        <div class="chat-row-title"></div>
-        <span class="chat-row-comment"></span>
-        <span class="row-badge hidden"></span>
-        <span class="row-mentions hidden" data-mentions=""></span>
-        <span class="row-time"></span>
-        <span class="row-stale hidden" title="данные с последнего успешного опроса">?</span>
+    <button type="button" class="chat-row-main">
+      ${svc && state.svcIcons[svc.id] ? '<img class="svc-badge svc-icon" alt="">' : '<span class="svc-badge"></span>'}
+      <span class="row-avatar" aria-hidden="true"></span>
+      <div class="chat-row-text">
+        <div class="row-line1">
+          <div class="chat-row-title"></div>
+          <span class="chat-row-comment"></span>
+          <span class="row-badge hidden"></span>
+          <span class="row-mentions hidden" data-mentions=""></span>
+          <span class="row-time"></span>
+          <span class="row-stale hidden" title="данные с последнего успешного опроса">?</span>
+        </div>
+        <div class="row-line2">
+          <div class="chat-row-src"></div>
+        </div>
+        <div class="chat-row-preview"></div>
       </div>
-      <div class="row-line2">
-        <div class="chat-row-src"></div>
-      </div>
-      <div class="chat-row-preview"></div>
-    </div>
-    <button class="icon-btn row-more" title="Действия" aria-label="Действия с чатом">⋮</button>
+    </button>
+    <button type="button" class="icon-btn row-more" title="Действия" aria-label="Действия с чатом">⋮</button>
     <div class="row-menu hidden">
       <button data-act="pin">📌 <span>Закрепить</span></button>
       <button data-act="annotation">💬 <span>Добавить комментарий</span></button>
@@ -2363,6 +2395,13 @@ function makeChatRow(p) {
   const showComment = annotation && state.cfg.favCommentVisible !== false
   ttl.textContent = dispTitle
   ttl.title = p.url
+  // Основная область строки — нативная кнопка: Tab доводит до неё фокус,
+  // Enter и Space открывают чат без мыши, подпись для скринридера короткая.
+  const mainButton = row.querySelector('.chat-row-main')
+  if (mainButton) {
+    mainButton.setAttribute('aria-label', 'Открыть чат: ' + dispTitle)
+    mainButton.onclick = () => selectChat(p.id)
+  }
   const commentEl = row.querySelector('.chat-row-comment')
   commentEl.textContent = showComment ? '(' + annotation + ')' : ''
   commentEl.title = annotation
@@ -2372,7 +2411,14 @@ function makeChatRow(p) {
   const timeEl = row.querySelector('.row-time')
   timeEl.textContent = state.lastMsgAt[p.id] ? fmtRowTime(state.lastMsgAt[p.id], state.lastMsgDayOnly?.[p.id] === true) : ''
   timeEl.title = state.lastMsgAt[p.id] ? new Date(state.lastMsgAt[p.id]).toLocaleString('ru-RU') : ''
-  row.onclick = (e) => { if (!e.target.closest('.icon-btn') && !e.target.closest('.row-menu')) selectChat(p.id) }
+  // Клик по отступу строки тоже открывает чат; сама кнопка основной области
+  // обрабатывает свой клик сама, второй вызов не нужен.
+  row.onclick = (e) => {
+    const target = e && e.target
+    if (!target || typeof target.closest !== 'function') return
+    if (target.closest('.chat-row-main') || target.closest('.icon-btn') || target.closest('.row-menu')) return
+    selectChat(p.id)
+  }
   // меню действий ⋮ (как контекстное меню в MAX): закрепить/открепить, удалить
   const more = row.querySelector('.row-more')
   const menu = row.querySelector('.row-menu')
@@ -13234,65 +13280,172 @@ function initMcpSettings(sec) {
   }
 }
 
+/* ---------- запись настроек: ошибка остаётся рядом с полем ---------- */
+
+// Короткая причина отказа записи: без путей, стеков и содержимого файла.
+function configWriteErrorText(error) {
+  const code = String((error && error.code) || '').replace(/[^A-Z0-9_]/g, '').slice(0, 32)
+  if (code === 'EPERM' || code === 'EACCES') return 'нет доступа к файлу настроек'
+  if (code === 'ENOSPC') return 'на диске не осталось места'
+  if (code === 'EROFS') return 'файл настроек доступен только для чтения'
+  if (code === 'EBUSY') return 'файл настроек занят другим процессом'
+  return 'файл настроек не записан' + (code ? ' (' + code + ')' : '')
+}
+
+// Точка статуса рядом с конкретным полем: создаётся один раз на элемент и
+// переиспользуется, чтобы повторные ошибки не плодили сообщения.
+function settingStatusNode(control) {
+  if (!control) return null
+  if (control.__settingStatus && control.__settingStatus.isConnected !== false) return control.__settingStatus
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const label = typeof control.closest === 'function' ? control.closest('label') : null
+  let anchor = label
+  if (anchor && anchor.parentElement && anchor.parentElement.classList) {
+    // радиокнопка: сообщение встаёт под всей строкой выбора
+    if (anchor.parentElement.classList.contains('setting-radio-row')) anchor = anchor.parentElement
+    // галочка внутри .form-row: сообщение встаёт под строкой, а не в неё
+    else if (anchor.parentElement.classList.contains('form-row')) anchor = anchor.parentElement
+  } else if (!anchor) {
+    const holder = control.parentElement
+    anchor = holder && holder.classList && holder.classList.contains('form-row') ? holder : null
+  }
+  const parent = anchor ? anchor.parentElement : control.parentElement
+  if (!parent) return null
+  const node = document.createElement('span')
+  node.className = 'setting-status hidden'
+  node.setAttribute('role', 'alert')
+  node.hidden = true
+  if (anchor && typeof parent.insertBefore === 'function') parent.insertBefore(node, anchor.nextSibling)
+  else parent.appendChild(node)
+  control.__settingStatus = node
+  return node
+}
+
+// Единая запись текста в точку статуса: пустой текст её прячет.
+function setStatusText(node, text) {
+  if (!node) return null
+  node.textContent = text || ''
+  node.hidden = !text
+  if (node.classList) {
+    if (text) node.classList.remove('hidden')
+    else node.classList.add('hidden')
+  }
+  return node
+}
+
+function showSettingStatus(control, text) {
+  return setStatusText(settingStatusNode(control), text)
+}
+
+function clearSettingStatus(control) {
+  const node = control && control.__settingStatus
+  if (!node || node.isConnected === false) return
+  setStatusText(node, '')
+}
+
+// Одна запись настройки: успех снимает прежнюю ошибку у этого поля, отказ
+// оставляет причину рядом с полем, а не только во всплывающем сообщении.
+// saveConfig вызывается сразу (как и раньше), синхронный отказ тоже ловится.
+function saveSettingFrom(control) {
+  let pending
+  try {
+    pending = saveConfig(state.cfg)
+  } catch (error) {
+    showSettingStatus(control, 'Не сохранено: ' + configWriteErrorText(error))
+    if (typeof toast === 'function') toast('Не удалось сохранить настройку', { sticky: true })
+    return Promise.resolve(false)
+  }
+  return Promise.resolve(pending).then(
+    () => { clearSettingStatus(control); return true },
+    error => {
+      showSettingStatus(control, 'Не сохранено: ' + configWriteErrorText(error))
+      if (typeof toast === 'function') toast('Не удалось сохранить настройку', { sticky: true })
+      return false
+    }
+  )
+}
+
+// Вкладки настроек строятся по явным ключам разметки: каждая панель — это
+// <section data-settings-pane="…" data-settings-tab-label="…">. Русский заголовок
+// больше не задаёт границы панели, поэтому правка подписи или перенос строки
+// в разметке не уводят чужие поля в скрытую вкладку. Кнопка и панель связаны
+// через aria-controls/aria-labelledby, стрелки и Home/End переключают вкладки
+// и переносят фокус.
 function initSettingsTabs(sec) {
   const settings = sec.querySelector('.settings')
   if (!settings) return
-  const defs = [
-    ['Вид', 'view', 'Вид'],
-    ['Тема', 'theme', 'Тема'],
-    ['Мессенджеры', 'services', 'Мессенджеры'],
-    ['Сборная вкладка', 'chat-style', 'Оформление чатов'],
-    ['Масштаб', 'zoom', 'Масштаб'],
-    ['Память', 'memory', 'Память'],
-    ['Избранное', 'favorites', 'Избранное'],
-    ['Выгрузка чатов', 'mcp', 'Выгрузка чатов'],
-    ['Диагностика', 'diagnostics', 'Диагностика'],
-    ['О программе', 'about', 'О программе']
-  ]
-  const headings = Array.from(settings.children).filter(el => el.tagName === 'H3')
   const panes = []
-  for (let i = 0; i < headings.length; i++) {
-    const heading = headings[i]
-    const nextHeading = headings[i + 1]
-    const def = defs.find(([prefix]) => heading.textContent.trim().startsWith(prefix))
-    if (!def) continue
-    const pane = document.createElement('section')
+  for (const pane of settings.querySelectorAll('[data-settings-pane]')) {
+    const key = String(pane.dataset.settingsPane || '').trim()
+    if (!key) continue
+    const heading = pane.querySelector('h3')
+    const label = String(pane.dataset.settingsTabLabel || (heading ? heading.textContent : '') || key).trim()
     pane.className = 'settings-pane'
-    pane.dataset.settingsPane = def[1]
-    heading.before(pane)
-    for (let node = heading; node && node !== nextHeading;) {
-      const next = node.nextSibling
-      pane.appendChild(node)
-      node = next
-    }
-    panes.push({ key: def[1], label: def[2], pane })
+    pane.id = 'settings-pane-' + key
+    pane.setAttribute('role', 'tabpanel')
+    pane.setAttribute('aria-labelledby', 'settings-tab-' + key)
+    // Панель сама доступна с клавиатуры: Tab из полосы вкладок ведёт в содержимое.
+    pane.setAttribute('tabindex', '0')
+    panes.push({ key, label, pane })
   }
   if (!panes.length) return
   const tabs = document.createElement('div')
   tabs.className = 'settings-tabs'
   tabs.setAttribute('role', 'tablist')
+  tabs.setAttribute('aria-label', 'Разделы настроек')
   panes[0].pane.before(tabs)
-  const select = key => {
-    state.settingsTab = key
-    for (const item of panes) {
-      const active = item.key === key
-      item.pane.classList.toggle('hidden', !active)
-      const button = tabs.querySelector('[data-settings-tab="' + item.key + '"]')
-      if (button) {
-        button.classList.toggle('active', active)
-        button.setAttribute('aria-selected', String(active))
-      }
+  const tabOf = key => tabs.querySelector('[data-settings-tab="' + key + '"]')
+  const focusTab = item => {
+    const button = item ? tabOf(item.key) : null
+    if (button && typeof button.focus === 'function') {
+      try { button.focus() } catch (error) {}
     }
+  }
+  const select = (key, options) => {
+    const target = panes.find(item => item.key === key) || panes[0]
+    state.settingsTab = target.key
+    for (const item of panes) {
+      const active = item === target
+      item.pane.classList.toggle('hidden', !active)
+      const button = tabOf(item.key)
+      if (!button) continue
+      button.classList.toggle('active', active)
+      button.setAttribute('aria-selected', String(active))
+      // Одна вкладка в порядке обхода: Tab входит в полосу, стрелки двигают выбор.
+      button.setAttribute('tabindex', active ? '0' : '-1')
+    }
+    if (options && options.focus === true) focusTab(target)
   }
   for (const item of panes) {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'settings-tab'
+    button.id = 'settings-tab-' + item.key
     button.dataset.settingsTab = item.key
     button.textContent = item.label
+    button.setAttribute('role', 'tab')
+    button.setAttribute('aria-controls', 'settings-pane-' + item.key)
+    button.setAttribute('aria-selected', 'false')
+    button.setAttribute('tabindex', '-1')
     button.onclick = () => select(item.key)
     tabs.appendChild(button)
   }
+  // Один обработчик на всю полосу: стрелки двигают выбор по кругу, Home/End —
+  // к краям. Фокус переезжает на выбранную вкладку вместе с содержимым.
+  tabs.addEventListener('keydown', event => {
+    const key = event && event.key
+    if (!key) return
+    const current = panes.findIndex(item => item.key === state.settingsTab)
+    const index = current < 0 ? 0 : current
+    let next = -1
+    if (key === 'ArrowRight' || key === 'ArrowDown') next = (index + 1) % panes.length
+    else if (key === 'ArrowLeft' || key === 'ArrowUp') next = (index - 1 + panes.length) % panes.length
+    else if (key === 'Home') next = 0
+    else if (key === 'End') next = panes.length - 1
+    if (next < 0) return
+    if (typeof event.preventDefault === 'function') event.preventDefault()
+    select(panes[next].key, { focus: true })
+  })
   select(panes.some(item => item.key === state.settingsTab) ? state.settingsTab : panes[0].key)
 }
 
@@ -13305,6 +13458,7 @@ function buildSettings(sec) {
       <h2>⚙ Настройки</h2>
       <p class="hint">Файл конфигурации: <code id="cfg-path"></code></p>
 
+      <section class="settings-pane" data-settings-pane="view" data-settings-tab-label="Вид">
       <h3>Вид</h3>
       <fieldset class="setting-group" data-setting-group="layout">
         <legend>Навигация</legend>
@@ -13360,24 +13514,35 @@ function buildSettings(sec) {
           </div>
         </div>
       </fieldset>
+      </section>
 
+      <section class="settings-pane" data-settings-pane="theme" data-settings-tab-label="Тема">
       <h3>Тема</h3>
       <div class="form-row">
         <label style="flex:1"><input type="radio" name="theme" value="dark"> Тёмная</label>
         <label style="flex:1"><input type="radio" name="theme" value="light"> Светлая (мм не поддерживается)</label>
       </div>
 
+      </section>
+
+      <section class="settings-pane" data-settings-pane="services" data-settings-tab-label="Мессенджеры">
       <h3>Мессенджеры (вкладки)</h3>
       <div id="svc-rows"></div>
+      </section>
 
+      <section class="settings-pane" data-settings-pane="chat-style" data-settings-tab-label="Оформление чатов">
       <h3>Сборная вкладка: скрыть лишнее (CSS)</h3>
       <p class="hint">Применяется только к чату справа в сборной вкладке — прячем боковые панели,
       остаётся лента чата с полем ввода. На вкладки мессенджеров не влияет.</p>
       <div id="css-rows"></div>
+      </section>
 
+      <section class="settings-pane" data-settings-pane="zoom" data-settings-tab-label="Масштаб">
       <h3>Масштаб</h3>
       <div id="zoom-rows"></div>
+      </section>
 
+      <section class="settings-pane" data-settings-pane="memory" data-settings-tab-label="Память">
       <h3>Память</h3>
       <p class="hint">Быстрый возврат к чатам расходует больше памяти. Если экономить память, возврат к чату может занять несколько секунд.</p>
       <div class="form-row">
@@ -13401,6 +13566,9 @@ function buildSettings(sec) {
       </div>
       <p class="hint">Пороги: 1,5 ГиБ для одной вкладки мессенджера или 3 ГиБ для всего ChatHub. Видимый мессенджер не перезапускается. Фоновый может перезагружаться несколько секунд, а неотправленный черновик может быть потерян. Сборщик автоматически переподключится, и обновление избранного продолжится. Изменение вступит в силу после «Сохранить и перезапустить».</p>
 
+      </section>
+
+      <section class="settings-pane" data-settings-pane="favorites" data-settings-tab-label="Избранное">
       <h3>Избранное</h3>
       <fieldset class="setting-group" data-setting-group="priority-polling">
         <legend>Обновление избранного</legend>
@@ -13410,8 +13578,19 @@ function buildSettings(sec) {
       </fieldset>
       <div id="pin-rows"></div>
 
-      <div id="mcp-rows"></div>
+      <div class="form-row">
+        <button class="btn danger" id="reset-pins">Очистить избранное</button>
+        <span class="setting-status hidden" id="reset-pins-status" role="alert"></span>
+      </div>
+      <p class="hint">Убирает из «Сборной» все чаты сразу. Действие необратимо, поэтому ChatHub спросит подтверждение.</p>
+      </section>
 
+      <section class="settings-pane" data-settings-pane="mcp" data-settings-tab-label="Выгрузка чатов">
+      <h3>Выгрузка чатов</h3>
+      <div id="mcp-rows"></div>
+      </section>
+
+      <section class="settings-pane" data-settings-pane="diagnostics" data-settings-tab-label="Диагностика">
       <h3>Диагностика</h3>
       <div class="form-row">
         <span class="hint" id="max-session-status"></span>
@@ -13437,10 +13616,9 @@ function buildSettings(sec) {
       </div>
       <pre id="selfcheck-report" style="display:none;max-height:260px;overflow:auto;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px;font:11px/1.5 Consolas,monospace;color:var(--text);white-space:pre-wrap;"></pre>
 
-      <div class="settings-actions">
-        <button class="btn primary" id="save-settings">💾 Сохранить и перезапустить</button>
-        <button class="btn danger" id="reset-pins">Очистить избранное</button>
-      </div>
+      </section>
+
+      <section class="settings-pane" data-settings-pane="about" data-settings-tab-label="О программе">
       <h3>О программе</h3>
       <div class="about-box">
         <div class="about-title">ChatHub <span id="about-version"></span></div>
@@ -13463,6 +13641,12 @@ function buildSettings(sec) {
           </ul>
         </details>
       </div>
+      </section>
+
+      <div class="settings-actions" data-settings-actions>
+        <button class="btn primary" id="save-settings">💾 Сохранить и перезапустить</button>
+        <span class="setting-status hidden" id="save-settings-status" role="alert"></span>
+      </div>
     </div>`
 
   const priorityEnabled = sec.querySelector('#priority-polling-enabled')
@@ -13472,7 +13656,7 @@ function buildSettings(sec) {
     priorityCount.value = String(Number.isInteger(state.cfg.priorityPollingCount) ? state.cfg.priorityPollingCount : 50)
     priorityEnabled.onchange = () => {
       state.cfg.priorityPollingEnabled = priorityEnabled.checked
-      saveConfig(state.cfg).catch(() => {})
+      saveSettingFrom(priorityEnabled)
     }
     priorityCount.onchange = () => {
       const value = Number(priorityCount.value)
@@ -13481,7 +13665,7 @@ function buildSettings(sec) {
         return
       }
       state.cfg.priorityPollingCount = value
-      saveConfig(state.cfg).catch(() => {})
+      saveSettingFrom(priorityCount)
     }
   }
   // «Показывать @упоминания отдельно в избранном»: отдельный бейдж @N рядом
@@ -13492,7 +13676,7 @@ function buildSettings(sec) {
     favMentionCb.onchange = () => {
       state.cfg.favoritesMentionBadge = favMentionCb.checked
       applyFavoriteMentionBadges()
-      saveConfig(state.cfg).catch(() => {})
+      saveSettingFrom(favMentionCb)
     }
   }
   const maxStatus = sec.querySelector('#max-session-status')
@@ -13527,7 +13711,7 @@ function buildSettings(sec) {
         if (!r.checked) return
         state.cfg.layout = r.value
         applyLayout()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(r)
         toast(r.value === 'sidebar' ? 'Панель слева' : 'Вкладки сверху')
       }
     })
@@ -13538,7 +13722,7 @@ function buildSettings(sec) {
       badgeCb.onchange = () => {
         state.cfg.badgeVisible = badgeCb.checked
         applyBadgeVisibility()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(badgeCb)
       }
     }
     const favBadgeCb = sec.querySelector('#fav-badge-always')
@@ -13547,7 +13731,7 @@ function buildSettings(sec) {
       favBadgeCb.onchange = () => {
         state.cfg.favBadgeAlways = favBadgeCb.checked
         applyBadgeVisibility()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(favBadgeCb)
       }
     }
     const tabIconsCb = sec.querySelector('#tab-icons')
@@ -13556,7 +13740,7 @@ function buildSettings(sec) {
       tabIconsCb.onchange = () => {
         state.cfg.tabIcons = tabIconsCb.checked
         applyTabIcons()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(tabIconsCb)
       }
     }
     // значок мессенджера у чатов в избранном — видимость
@@ -13566,7 +13750,7 @@ function buildSettings(sec) {
       svcCb.onchange = () => {
         state.cfg.svcBadgeVisible = svcCb.checked
         applyBadgeVisibility()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(svcCb)
       }
     }
     const svcNameCb = sec.querySelector('#svcname-visible')
@@ -13575,7 +13759,7 @@ function buildSettings(sec) {
       svcNameCb.onchange = () => {
         state.cfg.svcNameVisible = svcNameCb.checked
         applyBadgeVisibility()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(svcNameCb)
       }
     }
     sec.querySelectorAll('input[name="fav-avatar-size"]').forEach(input => {
@@ -13584,7 +13768,7 @@ function buildSettings(sec) {
         if (!input.checked) return
         state.cfg.favAvatarSize = input.value
         applyFavouriteDensity()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(input)
       }
     })
     const previewCb = sec.querySelector('#fav-preview-visible')
@@ -13608,7 +13792,7 @@ function buildSettings(sec) {
         state.cfg.favPreviewVisible = previewCb.checked
         applyFavouriteDensity()
         updateFavoriteControlAvailability()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(previewCb)
       }
     }
     sec.querySelectorAll('input[name="fav-preview-lines"]').forEach(input => {
@@ -13617,7 +13801,7 @@ function buildSettings(sec) {
         if (!input.checked) return
         state.cfg.favPreviewLines = Number(input.value) === 1 ? 1 : 2
         applyFavouriteDensity()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(input)
       }
     })
     if (commentVisibleCb) {
@@ -13627,7 +13811,7 @@ function buildSettings(sec) {
         applyFavouriteDensity()
         renderChatList()
         updateFavoriteControlAvailability()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(commentVisibleCb)
       }
     }
     sec.querySelectorAll('input[name="fav-comment-style"]').forEach(input => {
@@ -13636,7 +13820,7 @@ function buildSettings(sec) {
         if (!input.checked) return
         state.cfg.favCommentStyle = input.value === 'title' ? 'title' : 'muted'
         applyFavouriteDensity()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(input)
       }
     })
     sec.querySelectorAll('input[name="fav-comment-placement"]').forEach(input => {
@@ -13646,7 +13830,7 @@ function buildSettings(sec) {
         state.cfg.favCommentPlacement = input.value === 'inline' ? 'inline' : 'right'
         applyFavouriteDensity()
         renderChatList()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(input)
       }
     })
     updateFavoriteControlAvailability()
@@ -13657,7 +13841,7 @@ function buildSettings(sec) {
         if (!r.checked) return
         state.cfg.theme = r.value
         applyTheme()
-        saveConfig(state.cfg).catch(() => {})
+        saveSettingFrom(r)
         toast(r.value === 'light' ? 'Светлая тема' : 'Тёмная тема')
       }
     })
@@ -13700,7 +13884,8 @@ function buildSettings(sec) {
       const n = Math.max(2, Math.min(20, parseInt(lvSlider.value, 10) || 8))
       show(n)
       state.cfg.maxLiveViews = n
-      await saveConfig(state.cfg)
+      // Отказ записи не должен применяться к живым вьюхам молча.
+      if (!(await saveSettingFrom(lvSlider))) return
       trimPinViews(state.cfg.selectedPinId)
       renderChatList()
     }
@@ -13710,7 +13895,7 @@ function buildSettings(sec) {
     pinBg.checked = state.cfg.pinBackgroundActive === true
     pinBg.onchange = async () => {
       state.cfg.pinBackgroundActive = pinBg.checked
-      await saveConfig(state.cfg)
+      if (!(await saveSettingFrom(pinBg))) return
       toast(pinBg.checked ? 'Чаты в фоне будут работать в полную силу после перезапуска' : 'Чаты в фоне будут экономить ресурсы после перезапуска')
     }
   }
@@ -13727,27 +13912,63 @@ function buildSettings(sec) {
     cb.checked = state.cfg[key] === true
     cb.onchange = async () => {
       state.cfg[key] = cb.checked === true
-      await saveConfig(state.cfg)
+      await saveSettingFrom(cb)
     }
   }
 
-  sec.querySelector('#save-settings').onclick = async () => {
+  // «Сохранить и перезапустить» живёт в постоянной области настроек: кнопка не
+  // прячется вместе с вкладками, а причина отказа записи остаётся рядом с ней.
+  const saveBtn = sec.querySelector('#save-settings')
+  const saveStatus = sec.querySelector('#save-settings-status')
+  if (saveBtn) saveBtn.onclick = async () => {
+    if (saveBtn.disabled) return
+    saveBtn.disabled = true
     try {
       // Черновики Оформления/Масштаба подтверждаются этой кнопкой.
       flushSettingsDrafts()
       await saveConfig(state.cfg)
-      toast('Сохранено, перезапускаю…')
-      setTimeout(() => window.location.reload(), 700)
     } catch (error) {
-      toast('Не удалось сохранить настройки')
+      // Без сохранённого конфига перезапуск вернул бы прежние значения, поэтому
+      // перезапуск отменяется, а текст ошибки остаётся на экране.
+      setStatusText(saveStatus, 'Не удалось сохранить: ' + configWriteErrorText(error) + '. Перезапуск отменён.')
+      toast('Не удалось сохранить настройки', { sticky: true })
+      saveBtn.disabled = false
+      return
     }
+    setStatusText(saveStatus, '')
+    toast('Сохранено, перезапускаю…')
+    setTimeout(() => window.location.reload(), 700)
   }
-  sec.querySelector('#reset-pins').onclick = async () => {
-    if (!confirm('Убрать все чаты из избранного?')) return
+  // «Очистить избранное» — только на вкладке «Избранное» и только после
+  // подтверждения: отказ записи возвращает список, чтобы память не расходилась
+  // с config.json.
+  const resetBtn = sec.querySelector('#reset-pins')
+  const resetStatus = sec.querySelector('#reset-pins-status')
+  if (resetBtn) resetBtn.onclick = async () => {
+    if (resetBtn.disabled) return
+    const count = Array.isArray(state.cfg.pinned) ? state.cfg.pinned.length : 0
+    if (!count) { toast('В избранном нет чатов'); return }
+    if (!confirm('Убрать все чаты из избранного (' + count + ')? Действие нельзя отменить.')) return
+    resetBtn.disabled = true
+    const previousPins = state.cfg.pinned
+    const previousSelected = state.cfg.selectedPinId
     state.cfg.pinned = []
     state.cfg.selectedPinId = ''
-    await saveConfig(state.cfg)
+    try {
+      await saveConfig(state.cfg)
+    } catch (error) {
+      state.cfg.pinned = previousPins
+      state.cfg.selectedPinId = previousSelected
+      setStatusText(resetStatus, 'Не удалось очистить: ' + configWriteErrorText(error))
+      toast('Не удалось очистить избранное', { sticky: true })
+      resetBtn.disabled = false
+      return
+    }
+    setStatusText(resetStatus, '')
     renderPinRows(sec.querySelector('#pin-rows'))
+    try { renderChatList() } catch (error) {}
+    toast('Избранное очищено')
+    resetBtn.disabled = false
   }
   initSettingsTabs(sec)
   if (typeof initMcpSettings === 'function') initMcpSettings(sec)
@@ -13885,6 +14106,33 @@ function renderZoomRows(host) {
   }
 }
 
+// Ошибка записи строки избранного остаётся под этой строкой до успешного
+// сохранения: тост исчезает через 2,6 с, а причина должна быть видна.
+function setPinRowWriteStatus(host, pinId, text) {
+  if (!host || !pinId) return
+  const existing = [...host.querySelectorAll('.pin-row-status')]
+    .find(item => item.dataset && item.dataset.pin === pinId)
+  if (!text) {
+    if (existing && typeof existing.remove === 'function') existing.remove()
+    return
+  }
+  let node = existing
+  if (!node) {
+    node = document.createElement('p')
+    node.className = 'pin-row-status'
+    node.setAttribute('role', 'alert')
+    if (node.dataset) node.dataset.pin = pinId
+    const row = [...host.querySelectorAll('.pin-row')]
+      .find(item => item.dataset && item.dataset.pin === pinId)
+    if (row && row.parentElement && typeof row.parentElement.insertBefore === 'function') {
+      row.parentElement.insertBefore(node, row.nextSibling)
+    } else {
+      host.appendChild(node)
+    }
+  }
+  node.textContent = text
+}
+
 function renderPinRows(host) {
   host = host || document.getElementById('pin-rows')
   if (!host) return
@@ -13945,6 +14193,7 @@ function renderPinRows(host) {
   state.cfg.pinned.forEach((p, i) => {
     const row = document.createElement('div')
     row.className = 'pin-row'
+    if (row.dataset) row.dataset.pin = p.id
     row.innerHTML = `
       <span class="pin-idx"></span>
       <input class="f-title" placeholder="Название чата">
@@ -14079,7 +14328,9 @@ function renderPinRows(host) {
         }
         redrawList()
         try { renderPinRows(host) } catch (e) {}
-        toast('Не удалось сохранить изменения')
+        // Причина остаётся под строкой: её не нужно ловить за 2,6 секунды.
+        setPinRowWriteStatus(host, p.id, 'Не сохранено: ' + configWriteErrorText(error))
+        toast('Не удалось сохранить изменения', { sticky: true })
         return
       }
       // Данные уже в config.json: применяем к живому п. Если пользователь успел
@@ -14090,6 +14341,7 @@ function renderPinRows(host) {
         else delete p.titleCustom
       }
       if (seq[field] === ownEdit) clearDraft(field)
+      setPinRowWriteStatus(host, p.id, '')
       // Данные уже в config.json: в baseline пишем зафиксированное значение коммита,
       // а не текущее p.title/p.annotation — там может быть более поздняя правка.
       const next = Object.assign({}, baseline[p.id] || prior)
@@ -14165,10 +14417,24 @@ const escapeHtml = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => (
 ))
 
 let toastTimer = null
-function toast(msg) {
+// Обычное сообщение исчезает через 2,6 с. Ошибка (sticky) остаётся на экране,
+// пока её не сменит следующее сообщение: текст, пропадающий раньше, чем его
+// прочли, бесполезен. Роль и вежливое объявление заданы в index.html и здесь
+// дублируются для сборок/стендов без этих атрибутов.
+function toast(msg, options) {
   const t = document.getElementById('toast')
+  if (!t) return
+  const sticky = !!(options && options.sticky === true)
+  if (typeof t.setAttribute === 'function' && typeof t.getAttribute === 'function') {
+    if (t.getAttribute('role') !== 'status') t.setAttribute('role', 'status')
+    if (t.getAttribute('aria-live') !== 'polite') t.setAttribute('aria-live', 'polite')
+    if (t.getAttribute('aria-atomic') !== 'true') t.setAttribute('aria-atomic', 'true')
+  }
   t.textContent = msg
+  if (t.classList && typeof t.classList.toggle === 'function') t.classList.toggle('toast-error', sticky)
   t.classList.add('show')
   clearTimeout(toastTimer)
+  toastTimer = null
+  if (sticky) return
   toastTimer = setTimeout(() => t.classList.remove('show'), 2600)
 }

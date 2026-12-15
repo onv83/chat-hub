@@ -2475,15 +2475,33 @@ function settingsTabsFixture() {
   const settings = doc.createElement('div')
   settings.className = 'settings'
   sec.appendChild(settings)
-  const labels = ['Вид', 'Тема', 'Мессенджеры', 'Сборная вкладка', 'Масштаб', 'Память', 'Избранное', 'Выгрузка чатов', 'Диагностика', 'О программе']
-  for (const label of labels) {
+  // Явные ключи панелей: вкладки строятся по data-settings-pane, а не по
+  // русскому заголовку. Подпись вкладки тоже берётся из разметки.
+  const panes = [
+    ['view', 'Вид', 'Вид'],
+    ['theme', 'Тема', 'Тема'],
+    ['services', 'Мессенджеры', 'Мессенджеры'],
+    ['chat-style', 'Сборная вкладка', 'Оформление чатов'],
+    ['zoom', 'Масштаб', 'Масштаб'],
+    ['memory', 'Память', 'Память'],
+    ['favorites', 'Избранное', 'Избранное'],
+    ['mcp', 'Выгрузка чатов', 'Выгрузка чатов'],
+    ['diagnostics', 'Диагностика', 'Диагностика'],
+    ['about', 'О программе', 'О программе']
+  ]
+  for (const [key, title, label] of panes) {
+    const pane = doc.createElement('section')
+    pane.className = 'settings-pane'
+    pane.dataset.settingsPane = key
+    pane.dataset.settingsTabLabel = label
     const heading = doc.createElement('h3')
-    heading.textContent = label
-    settings.appendChild(heading)
+    heading.textContent = title
+    pane.appendChild(heading)
     const body = doc.createElement('div')
     body.className = 'settings-body'
     body.textContent = label + ': настройки'
-    settings.appendChild(body)
+    pane.appendChild(body)
+    settings.appendChild(pane)
   }
   const state = { settingsTab: '', activePinId: '' }
   const calls = { selectChat: 0, ensurePinView: 0, readProbes: 0 }

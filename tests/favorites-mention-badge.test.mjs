@@ -274,6 +274,11 @@ function wiredFixture() {
   const ctx = badgeContext(state, document)
   ctx.sec = sec
   ctx.saveConfig = cfg => { saved.push(JSON.parse(JSON.stringify(cfg))); return Promise.resolve() }
+  // Обработчик пишет через общий помощник настроек: он держит причину отказа
+  // рядом с полем. В стенд кладём настоящие функции renderer, а не заглушку.
+  for (const name of ['configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus', 'clearSettingStatus', 'saveSettingFrom']) {
+    vm.runInContext(extractFunction(RENDERER_SRC, name), ctx)
+  }
   vm.runInContext(wiring, ctx)
   return { ctx, state, rows, checkbox, sec, saved }
 }

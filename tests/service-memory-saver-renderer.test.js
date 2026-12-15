@@ -867,7 +867,7 @@ function memoryPane(html) {
 test('Settings puts Favourites immediately after Memory with no Telegram date tab or controls', () => {
   const { sec } = settingsEnv({ tgBackgroundIndex: true })
   const tabs = sec.querySelectorAll('.settings-tab').map(tab => tab.dataset.settingsTab)
-  assert.deepEqual(tabs, ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'diagnostics', 'about'])
+  assert.deepEqual(tabs, ['view', 'theme', 'services', 'chat-style', 'zoom', 'memory', 'favorites', 'mcp', 'diagnostics', 'about'])
   assert.equal(sec.querySelector('#tg-bg-index'), null)
   assert.equal(sec.textContent.includes('Даты сообщений Telegram'), false)
 })
@@ -1086,7 +1086,9 @@ function pinEditEnv() {
     }],
     deferSaves: true
   })
-  loadExtra(env.ctx, ['renderPinRows'])
+  // Сообщение об отказе записи живёт рядом со строкой: функции статуса идут
+  // в стенд вместе с renderPinRows, а не подменяются заглушкой.
+  loadExtra(env.ctx, ['renderPinRows', 'setPinRowWriteStatus', 'configWriteErrorText'])
   const host = env.doc.createElement('div')
   host.id = 'pin-rows'
   env.doc.body.appendChild(host)

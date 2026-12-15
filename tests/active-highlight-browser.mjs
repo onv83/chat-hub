@@ -75,7 +75,7 @@ test('active highlight: real dark/light CSS preserves selection through hover an
     await call('Emulation.setDeviceMetricsOverride', { width: 900, height: 650, deviceScaleFactor: 1, mobile: false })
     await call('DOM.enable'); await call('CSS.enable')
     await evaluate(`document.head.innerHTML = '<style>' + ${JSON.stringify(css)} + '</style>'; document.body.innerHTML = '<div class="chat-list" id="chat-list" style="width:420px;height:180px !important;max-height:180px !important;overflow-y:scroll !important;display:block !important;scroll-behavior:auto !important;background:var(--panel)"></div>'`)
-    const functions = ['cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'showAnnotationDialog', 'closeAllRowMenus', 'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection', 'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePin', 'applyFavouriteDensity', 'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows'].map(extract).join('\n') + '\n' + source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
+    const functions = ['cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'showAnnotationDialog', 'closeAllRowMenus', 'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection', 'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePin', 'applyFavouriteDensity', 'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows', 'favFocusSnapshot', 'restoreFavFocus', 'configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus', 'clearSettingStatus', 'saveSettingFrom', 'setPinRowWriteStatus'].map(extract).join('\n') + '\n' + source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
     await evaluate(`
       var state = { activePinId: '', cfg: { selectedPinId: 'pin-mm', services: ['mm','tg','max','ydx'].map(id => ({ id, name: id.toUpperCase() })), pinned: ['mm','tg','max','ydx'].map(id => ({ id: 'pin-'+id, serviceId: id, title: 'Synthetic '+id.toUpperCase(), url: 'https://fixture.invalid/'+id })) }, svcIcons: {}, lastMsgPreview: {}, lastMsgAt: {}, liveAct: {}, rankAct: {}, pinViews: {}, lastUsed: {} };
       window.hub = { saveConfig: async () => {}, configPath: async () => '', getVersion: async () => '0.0.0' };
@@ -266,7 +266,7 @@ test('active highlight: real dark/light CSS preserves selection through hover an
       buildSettings(sec);
       return { tabs:[...sec.querySelectorAll('.settings-tab')].map(x=>x.dataset.settingsTab), visible:[...sec.querySelectorAll('.settings-pane:not(.hidden)')].map(x=>x.dataset.settingsPane) };
     })()`)
-    assert.deepEqual(settings.tabs, ['view','theme','services','chat-style','zoom','memory','favorites','diagnostics','about'])
+    assert.deepEqual(settings.tabs, ['view','theme','services','chat-style','zoom','memory','favorites','mcp','diagnostics','about'])
     assert.deepEqual(settings.visible, ['view'])
     const settingsAfterClick = await evaluate(`(() => { document.querySelector('.settings-tab[data-settings-tab="memory"]').click(); return { visible:[...document.querySelectorAll('.settings-pane:not(.hidden)')].map(x=>x.dataset.settingsPane), active:[...document.querySelectorAll('.settings-tab.active')].map(x=>x.dataset.settingsTab) } })()`)
     assert.deepEqual(settingsAfterClick.visible, ['memory'])

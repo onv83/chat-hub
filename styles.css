@@ -155,6 +155,16 @@ body.split-dragging webview { pointer-events: none !important; }
 .chat-list:not(:hover)::-webkit-scrollbar-thumb { background: transparent; }
 .chat-row { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 9px; cursor: pointer; position: relative; }
 .chat-row:hover { background: var(--bg); }
+/* Основная область строки — нативная кнопка: Tab доводит до неё фокус,
+   Enter и Space открывают чат. Кнопка действий ⋮ остаётся отдельной. */
+.chat-row-main {
+  flex: 1 1 auto; display: flex; align-items: center; gap: inherit;
+  min-width: 0; margin: 0; padding: 0;
+  background: none; border: none; border-radius: 7px;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.chat-row-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chat-row.selected .chat-row-main:focus-visible { outline-color: #fff; }
 /* The open chat keeps a strong accent even when another row is hovered. */
 .chat-row.selected, .chat-row.selected:hover { background: var(--accent); color: #fff; }
 .chat-row.selected .chat-row-src,
@@ -307,7 +317,7 @@ body.hide-badges #tabbar .tab[data-tab="svc:tg"] .badge.auth-required { display:
 
 /* ---------- настройки ---------- */
 /* настройки: на всю ширину окна + современная прокрутка (как у списка чатов, п.14) */
-.settings { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 22px 32px 60px; scroll-behavior: smooth; overscroll-behavior: contain; }
+.settings { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 22px 32px 0; scroll-behavior: smooth; overscroll-behavior: contain; scroll-padding-bottom: 76px; }
 .settings { scrollbar-width: thin; scrollbar-color: rgba(128,128,128,.35) transparent; }
 .settings::-webkit-scrollbar { width: 8px; }
 .settings::-webkit-scrollbar-track { background: transparent; }
@@ -328,7 +338,10 @@ body.hide-badges #tabbar .tab[data-tab="svc:tg"] .badge.auth-required { display:
 .settings-tab { flex: 0 0 auto; border: 1px solid var(--border); background: var(--panel); color: var(--muted); border-radius: 7px; padding: 7px 10px; cursor: pointer; font: inherit; }
 .settings-tab:hover { color: var(--text); border-color: var(--accent); }
 .settings-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+/* клавиатурный фокус на вкладке настроек: видно, какая вкладка выбрана стрелками */
+.settings-tab:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .settings-pane { min-height: 180px; }
+.settings-pane:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 10px; }
 .setting-group { min-width: 0; margin: 12px 0; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
 .setting-group legend { padding: 0 6px; color: var(--text); font-weight: 600; }
 .setting-group label { display: flex; align-items: center; gap: 7px; min-height: 24px; }
@@ -358,7 +371,18 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
 .pin-row input { min-width: 0; width: 100%; box-sizing: border-box; }
 .pin-row-head { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .pin-row-head span:first-child, .pin-row-head span:last-child { visibility: hidden; }
-.settings-actions { margin-top: 28px; display: flex; gap: 10px; }
+/* Постоянная область настроек: «Сохранить и перезапустить» остаётся на экране
+   на любой вкладке — она вне скрываемых панелей и прилипает к низу прокрутки. */
+.settings-actions {
+  position: sticky; bottom: 0; z-index: 6;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  margin-top: 18px; padding: 12px 0 18px;
+  background: var(--bg); border-top: 1px solid var(--border);
+}
+/* Ошибка записи остаётся рядом со своим полем до успешного сохранения. */
+.setting-status { display: block; margin: 4px 0 2px; color: #ff8c8c; font-size: 12px; }
+.pin-row-status { margin: 0 0 10px 30px; color: #ff8c8c; font-size: 12px; }
+.pin-row-status::before { content: '⚠ '; }
 
 #toast {
   position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
@@ -367,6 +391,8 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
   pointer-events: none; z-index: 99; max-width: 70vw;
 }
 #toast.show { opacity: 1; }
+/* ошибка записи не исчезает сама: показываем её рамкой и оставляем на экране */
+#toast.toast-error { border-color: #da373c; box-shadow: 0 0 0 1px rgba(218, 55, 60, .45); }
 
 /* ---------- ВИД: панель слева (как в Ferdium) ---------- */
 .tab-icon { display: none; }

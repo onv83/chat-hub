@@ -96,6 +96,8 @@ before(async () => {
     'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection',
     'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePin', 'applyFavouriteDensity',
     'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows',
+    'favFocusSnapshot', 'restoreFavFocus', 'configWriteErrorText', 'settingStatusNode', 'setStatusText',
+    'showSettingStatus', 'clearSettingStatus', 'saveSettingFrom', 'setPinRowWriteStatus',
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
     'mcpExportBlockedReason', 'mcpRunHintText', 'mcpReportLines', 'mcpProgressLine', 'mcpBaseName', 'mcpServiceName',
     'mcpChatStatusText', 'mcpCoverageText', 'setMcpReport', 'renderMcpReport', 'refreshMcpConnectorStatuses',
@@ -434,7 +436,7 @@ test('About hardening: target AX, IDs and hidden inactive content', async () => 
   const button = await query('[data-settings-tab="about"]')
   const summary = await query('[data-settings-pane="about"] summary')
   const btnAX = (await call('Accessibility.getPartialAXTree', { nodeId: button, fetchRelatives: false })).nodes[0]
-  assert.equal(btnAX.role.value, 'button')
+  assert.equal(btnAX.role.value, 'tab')
   assert.equal(btnAX.name.value, 'О программе')
   const hiddenAX = (await call('Accessibility.getPartialAXTree', { nodeId: summary, fetchRelatives: false })).nodes[0]
   assert.equal(hiddenAX.ignored, true)
@@ -539,7 +541,7 @@ test('About follow-up: full settings document has unique IDs and resolved ARIA r
   const button = (await call('DOM.querySelector', { nodeId: documentRoot.nodeId, selector: '[data-settings-tab="about"]' })).nodeId
   const summary = (await call('DOM.querySelector', { nodeId: documentRoot.nodeId, selector: '[data-settings-pane="about"] summary' })).nodeId
   const buttonAX = (await call('Accessibility.getPartialAXTree', { nodeId: button, fetchRelatives: false })).nodes[0]
-  assert.equal(buttonAX.role.value, 'button')
+  assert.equal(buttonAX.role.value, 'tab')
   assert.equal(buttonAX.name.value, 'О программе')
   assert.equal((await call('Accessibility.getPartialAXTree', { nodeId: summary, fetchRelatives: false })).nodes[0].ignored, true)
   await evaluate(`document.querySelector('[data-settings-tab="about"]').click()`)
