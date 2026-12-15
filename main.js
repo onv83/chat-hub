@@ -309,6 +309,11 @@ function validateConfig(value) {
   // Новые ключи не нормализуем: null и значения других типов отклоняем.
   if ('mcpExportDir' in value && (typeof value.mcpExportDir !== 'string' || value.mcpExportDir.length > 500 || /[\x00-\x1F]/.test(value.mcpExportDir))) invalid()
   // Legacy depth is retained verbatim but ignored by the v2 export.
+  // На деле глубина участвует в окне экспорта (windowStartMs у MAX/Телемоста),
+  // поэтому мусор отклоняем: иначе 1.5 молча превратится в дефолт 7 и окно
+  // выгрузки изменится без ведома пользователя.
+  if ('mcpExportDepthDays' in value && (!Number.isInteger(value.mcpExportDepthDays) ||
+      value.mcpExportDepthDays < 1 || value.mcpExportDepthDays > 30)) invalid()
   if ('mcpExportAll' in value && typeof value.mcpExportAll !== 'boolean') invalid()
   if ('windowState' in value && value.windowState !== null) {
     if (!configObject(value.windowState)) invalid()

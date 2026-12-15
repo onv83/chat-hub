@@ -4,12 +4,33 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { EventEmitter } from 'node:events';
 const main = fs.readFileSync(new URL('../main.js', import.meta.url), 'utf8');
+
+// Границы блока «окна Телемоста» в main.js. Раньше конец искали по полной строке
+// `if (!app.requestSingleInstanceLock())`; после появления проверки CHATHUB_DEV_DATA
+// indexOf вернул -1, slice(start, -1) молча захватил весь остаток файла и тест
+// падал на «process is not defined» — не проверяя ничего. Якоря проверяем явно,
+// чтобы будущий дрейф падал с понятной ошибкой, а не с шумом.
+function sliceBlock(begin, ...endMarkers) {
+  const from = main.indexOf(begin);
+  if (from < 0) throw new Error('main.js: не найден якорь начала блока: ' + begin);
+  let to = -1;
+  for (const marker of endMarkers) {
+    const at = main.indexOf(marker, from + begin.length);
+    if (at > from && (to < 0 || at < to)) to = at;
+  }
+  if (to < 0) throw new Error('main.js: не найден якорь конца блока: ' + endMarkers.join(' | '));
+  // Маркер может стоять в середине выражения (`!app.requestSingleInstanceLock()`)
+  // — режем по началу строки, иначе vm получает обрывок и «Unexpected end of input».
+  const lineStart = main.lastIndexOf('\n', to);
+  return main.slice(from, lineStart > from ? lineStart : to);
+}
+
 function windowFixture(initialUrl = '') {
   const app = new EventEmitter(); const wc = new EventEmitter(); let destroyed = 0, currentUrl = initialUrl;
   const queued = [], logs = [];
   wc.getURL = () => currentUrl;
   const win = { webContents: wc, destroy() { destroyed++; } };
-  const code = main.slice(main.indexOf("app.on('browser-window-created'"), main.indexOf('if (!app.requestSingleInstanceLock())'));
+  const code = sliceBlock("app.on('browser-window-created'", 'requestSingleInstanceLock()');
   vm.runInNewContext(code, {
     app, URL, safeOrigin: raw => { try { return new URL(raw).origin } catch { return '' } },
     logOpen(...entry) { logs.push(entry) }, AUTH_HOSTS:['passport.yandex.ru'],
@@ -96,7 +117,9 @@ test('window-open log records only origins, never URL query or fragment', () => 
   const end = main.indexOf("app.on('web-contents-created'", start);
   const ctx = vm.createContext({
     app: { getPath: () => 'C:/fixture' }, path: { join: () => 'C:/fixture/window-open.log' },
-    fs: { appendFileSync(_path, value) { line = value } }, URL, Date
+    fs: { appendFileSync(_path, value) { line = value } }, URL, Date,
+    // logOpen молчит в QA-профиле: без process блок падал на ReferenceError.
+    process: { env: {} }
   });
   vm.runInContext(main.slice(start, end), ctx);
   vm.runInContext(`logOpen('browser', 'https://outside.example/path?token=private#fragment', 'https://web.max.ru/chat?code=private')`, ctx)
@@ -110,8 +133,8 @@ function routingFixture(from = 'https://mattermost.example.com/astralinux/channe
   let handler, loaded = [], external = [];
   const contents = new EventEmitter();
   Object.assign(contents, { getURL: () => from, setWindowOpenHandler(fn) { handler = fn }, loadURL(url) { loaded.push(url) } });
-  const code = main.slice(main.indexOf('const SERVICE_HOSTS'), main.indexOf('// Запасной барьер'));
-  vm.runInNewContext(code, { app, URL, path: { join: () => '' }, fs: { appendFileSync() {} },
+  const code = main.slice(main.indexOf('function configuredServicesForPartition'), main.indexOf('// Запасной барьер'));
+  vm.runInNewContext(code, { app, URL, path: { join: () => '' }, fs: { appendFileSync() {} }, process: { env: {} },
     config: { services: [{ id: 'mm', url: 'https://mattermost.example.com' }] },
     shell: { openExternal(url) { external.push(url) } }, setImmediate: fn => fn() });
   app.emit('web-contents-created', {}, contents);
@@ -134,10 +157,16 @@ function webviewHardeningFixture() {
   host.setWindowOpenHandler = () => {}
   const external = [];
   const shellContents = new WeakSet(); shellContents.add(host)
-  const code = main.slice(main.indexOf('const SERVICE_HOSTS'), main.indexOf('// Запасной барьер'));
+  // Сессия гостя: привязка guest↔сервис идёт ТОЛЬКО по точному совпадению
+  // session.fromPartition(service.partition) на did-attach-webview. Без этой
+  // пары привязки нет, и любая проверка «свой ли это сервис» даёт отказ.
+  const guestSession = {}
+  host.session = guestSession
+  const code = main.slice(main.indexOf('function configuredServicesForPartition'), main.indexOf('// Запасной барьер'));
   const context = {
-    app, URL, path: { join: () => '' }, fs: { appendFileSync() {} },
+    app, URL, path: { join: () => '' }, fs: { appendFileSync() {} }, process: { env: {} },
     config: { services: [{ id: 'mm', url: 'https://mattermost.example.com', partition: 'persist:mm' }] },
+    session: { fromPartition: name => name === 'persist:mm' ? guestSession : null },
     shellContents,
     isShellDocumentUrl: raw => raw === 'file:///app/index.html',
     isConfiguredGuestAttachment: params => {
@@ -148,6 +177,8 @@ function webviewHardeningFixture() {
   };
   vm.runInNewContext(code, context);
   app.emit('web-contents-created', {}, host);
+  // Привязка гостя к сервису — как в приложении: shell получает did-attach-webview.
+  host.emit('did-attach-webview', {}, host);
   return { host, external, context };
 }
 test('guest webviews reject unsafe URLs and receive locked-down preferences', () => {
