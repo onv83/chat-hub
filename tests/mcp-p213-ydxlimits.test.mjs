@@ -1,0 +1,312 @@
+// P2-13: бюджет чтения Телемоста и честное окно лучших кандидатов.
+// Проверяем не «красивый» отчёт, а границы: малый лимит не читает историю
+// целиком, частичный результат не выдаётся за пользовательский лимит,
+// несортированные страницы не подменяют окно первыми сообщениями.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+
+const require = createRequire(import.meta.url)
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const scratchRoot = process.env.TMPDIR || os.tmpdir()
+const ydx = require(path.join(root, 'mcp-export', 'adapters', 'ydx.js'))
+const bridgeMain = require(path.join(root, 'mcp-export', 'bridge', 'main.js'))
+const resourceBudget = require(path.join(root, 'mcp-export', 'core', 'resource-budget.js'))
+
+const CHAT_ID = '0/11/aaaaaaaa-1111-4111-8111-111111111111'
+const TITLE = 'P2-13 Телемост'
+const CUTOFF_MS = Date.parse('2026-11-23T12:00:00+07:00')
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(scratchRoot, 'p213-ydx-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function ydxItem(id, ms, text = 'сообщение ' + id) {
+  return {
+    id,
+    chat: { id: CHAT_ID, type: 'group' },
+    author: { id: 'u-1', chat_id: CHAT_ID, display_name: 'Тест', is_bot: false },
+    type: 'text',
+    text,
+    attachments: [],
+    forwarded_messages: [],
+    created_at: new Date(ms).toISOString(),
+    edited_at: null
+  }
+}
+
+function page(items, next) {
+  return { items, next_cursor: next === undefined ? null : next }
+}
+
+function ydxCtx(pages, overrides = {}) {
+  const calls = []
+  const ctx = {
+    scope: 'all_history',
+    cutoffMs: CUTOFF_MS,
+    runId: 'p213-test',
+    chatMessageLimit: 200,
+    resourceLimits: {
+      maxMessages: 400,
+      maxPages: 202,
+      maxBytes: 8 * 1024 * 1024,
+      timeoutMs: 2000,
+      deadlineMs: 5000
+    },
+    async request(toolName, args) {
+      calls.push({ toolName, args: structuredClone(args) })
+      if (toolName === 'favorite_chats_list') return { chats: [{ chat_id: CHAT_ID, title: TITLE }] }
+      if (toolName !== 'favorite_chat_messages_list') throw Object.assign(new Error('unexpected tool'), { code: 'TOOL_ERROR' })
+      if (!args.cursor) return pages[0]
+      const selected = pages[Number(String(args.cursor).replace('p213-', ''))]
+      return typeof selected === 'function' ? selected(args) : selected
+    },
+    ...overrides
+  }
+  return { ctx, calls }
+}
+
+function ids(messages) {
+  return messages.map(message => Number(message.messageId)).sort((left, right) => left - right)
+}
+
+test('P2-13 budget: сообщения и страницы растут от лимита, но остаются ограниченными', () => {
+  assert.deepEqual(resourceBudget.buildResourceLimits(200), {
+    maxMessages: 400,
+    maxPages: 202,
+    maxBytes: 8 * 1024 * 1024,
+    timeoutMs: 30000,
+    deadlineMs: 80000
+  })
+  assert.equal(resourceBudget.buildResourceLimits(10).maxMessages, 20)
+  assert.equal(resourceBudget.buildResourceLimits(10).maxPages, 12)
+  assert.equal(resourceBudget.buildResourceLimits(10000).maxMessages, 10000)
+})
+
+test('P2-13 ydx: малый лимит ограничивает страницы и сообщения, окно не названо полным', async () => {
+  const pages = []
+  for (let index = 0; index < 10; index += 1) {
+    pages.push(page([
+      ydxItem(1000 + index * 2, CUTOFF_MS - (index * 2 + 1) * 1000),
+      ydxItem(1001 + index * 2, CUTOFF_MS - (index * 2 + 2) * 1000)
+    ], index < 9 ? 'p213-' + (index + 1) : null))
+  }
+  const { ctx, calls } = ydxCtx(pages, {
+    chatMessageLimit: 3,
+    resourceLimits: { maxMessages: 6, maxPages: 4, maxBytes: 1024 * 1024, timeoutMs: 1000, deadlineMs: 5000 }
+  })
+  const result = await ydx({ title: TITLE }, ctx)
+  assert.equal(calls.filter(call => call.toolName === 'favorite_chat_messages_list').length, 3, 'бюджет 6 сообщений = 3 страницы по 2')
+  assert.equal(result.counts.pages, 3)
+  assert.equal(result.messages.length, 3, 'в окне не больше лимита')
+  assert.deepEqual(ids(result.messages), [1000, 1001, 1002], 'оставлены лучшие по времени из прочитанного')
+  assert.equal(result.acquisition, 'partial')
+  assert.equal(result.coverage, 'truncated')
+  assert.equal(result.limited, undefined, 'бюджет чтения не выдаётся за пользовательский лимит')
+  assert.ok(result.reasons.includes('RESOURCE_MESSAGE_LIMIT'))
+  assert.ok(result.reasons.includes('RESOURCE_LIMIT'))
+})
+
+test('P2-13 ydx: несортированные страницы дают окно лучших кандидатов, а не первые N', async () => {
+  const pages = [
+    page([ydxItem(1, CUTOFF_MS - 50000), ydxItem(2, CUTOFF_MS - 60000)], 'p213-1'),
+    page([ydxItem(3, CUTOFF_MS - 1000), ydxItem(4, CUTOFF_MS - 2000)], 'p213-2'),
+    page([ydxItem(5, CUTOFF_MS - 70000), ydxItem(6, CUTOFF_MS - 80000)], null)
+  ]
+  const { ctx } = ydxCtx(pages, {
+    chatMessageLimit: 2,
+    resourceLimits: { maxMessages: 6, maxPages: 3, maxBytes: 1024 * 1024, timeoutMs: 1000, deadlineMs: 5000 }
+  })
+  const result = await ydx({ title: TITLE }, ctx)
+  assert.equal(result.messages.length, 2)
+  assert.deepEqual(ids(result.messages), [3, 4], 'более новые сообщения со второй страницы не потеряны')
+  assert.equal(result.acquisition, 'partial')
+  assert.equal(result.limited, undefined)
+  assert.ok(result.reasons.includes('RESOURCE_MESSAGE_LIMIT'))
+})
+
+test('P2-13 ydx: малое время на страницу останавливает чтение и сохраняет префикс', async () => {
+  const pages = [
+    page([ydxItem(1, CUTOFF_MS - 1000), ydxItem(2, CUTOFF_MS - 2000)], 'p213-1'),
+    () => new Promise(() => {})
+  ]
+  const { ctx } = ydxCtx(pages, {
+    chatMessageLimit: 10,
+    resourceLimits: { maxMessages: 20, maxPages: 12, maxBytes: 1024 * 1024, timeoutMs: 20, deadlineMs: 1000 }
+  })
+  const startedAt = Date.now()
+  const result = await ydx({ title: TITLE }, ctx)
+  assert.ok(Date.now() - startedAt < 2000, 'ожидание ограничено бюджетом времени')
+  assert.equal(result.counts.pages, 1)
+  assert.equal(result.messages.length, 2, 'прочитанный префикс сохранён')
+  assert.equal(result.acquisition, 'partial')
+  assert.equal(result.limited, undefined)
+  assert.ok(result.reasons.includes('TIMEOUT'))
+  assert.ok(result.reasons.includes('RESOURCE_TIME_LIMIT'))
+})
+
+test('P2-13 ydx: предел байтов прекращает чтение после полученной страницы', async () => {
+  const pages = [
+    page([ydxItem(1, CUTOFF_MS - 1000), ydxItem(2, CUTOFF_MS - 2000)], 'p213-1'),
+    page([ydxItem(3, CUTOFF_MS - 3000), ydxItem(4, CUTOFF_MS - 4000)], null)
+  ]
+  const { ctx, calls } = ydxCtx(pages, {
+    chatMessageLimit: 10,
+    resourceLimits: { maxMessages: 20, maxPages: 12, maxBytes: 10, timeoutMs: 1000, deadlineMs: 5000 }
+  })
+  const result = await ydx({ title: TITLE }, ctx)
+  assert.equal(calls.filter(call => call.toolName === 'favorite_chat_messages_list').length, 1)
+  assert.equal(result.messages.length, 2)
+  assert.equal(result.acquisition, 'partial')
+  assert.ok(result.reasons.includes('RESOURCE_BYTE_LIMIT'))
+})
+
+test('P2-13 ydx: полный путь без исчерпания бюджета сохраняет все сообщения и формат', async () => {
+  const pages = [
+    page([ydxItem(1, CUTOFF_MS - 1000), ydxItem(2, CUTOFF_MS - 2000)], 'p213-1'),
+    page([ydxItem(3, CUTOFF_MS - 3000), ydxItem(4, CUTOFF_MS - 4000)], null)
+  ]
+  const { ctx } = ydxCtx(pages)
+  const result = await ydx({ title: TITLE }, ctx)
+  assert.deepEqual(ids(result.messages), [1, 2, 3, 4])
+  assert.equal(result.acquisition, 'unknown')
+  assert.equal(result.coverage, 'truncated')
+  assert.equal(result.limited, undefined)
+  assert.equal(result.counts.pages, 2)
+  assert.equal(result.counts.messages, 4)
+  assert.equal(result.eof.proven, false)
+  assert.equal(result.snapshot.proven, false)
+  assert.deepEqual(Object.keys(result).sort(), [
+    'acquisition', 'counts', 'coverage', 'dimensions', 'eof', 'messages',
+    'reason', 'reasons', 'snapshot', 'warnings'
+  ])
+  assert.ok(result.reasons.includes('EOF_UNPROVEN'))
+})
+
+function ydxBridgeChat() {
+  return {
+    pinId: 'y1',
+    service: 'ydx',
+    chatId: null,
+    title: TITLE,
+    url: 'https://telemost.yandex.ru/chats/0%2F11%2Faaaaaaaa-1111-4111-8111-111111111111',
+    projects: ['14544']
+  }
+}
+
+function ydxManifest(dir, chatMessageLimit) {
+  return {
+    schemaVersion: 2,
+    scope: 'all_history',
+    cutoffMs: CUTOFF_MS,
+    runId: 'p213-bridge-test',
+    exportedAt: '2026-11-23T12:00:00+07:00',
+    exportDir: dir,
+    chatMessageLimit,
+    chats: [ydxBridgeChat()]
+  }
+}
+
+test('P2-13 bridge: частичный Телемост не помечается пользовательским лимитом', async t => {
+  const dir = tempDir(t)
+  const manifest = ydxManifest(dir, 3)
+  const pages = []
+  for (let index = 0; index < 10; index += 1) {
+    pages.push(page([
+      ydxItem(1000 + index * 2, CUTOFF_MS - (index * 2 + 1) * 1000),
+      ydxItem(1001 + index * 2, CUTOFF_MS - (index * 2 + 2) * 1000)
+    ], index < 9 ? 'p213-' + (index + 1) : null))
+  }
+  let pageCalls = 0
+  const client = {
+    async request(method, params) {
+      assert.equal(method, 'tools/call')
+      if (params.name === 'favorite_chats_list') {
+        return { structuredContent: { chats: [{ chat_id: CHAT_ID, title: TITLE }] } }
+      }
+      if (params.name === 'favorite_chat_messages_list') {
+        pageCalls += 1
+        const selected = params.arguments.cursor
+          ? pages[Number(String(params.arguments.cursor).replace('p213-', ''))]
+          : pages[0]
+        return { structuredContent: selected }
+      }
+      throw new Error('unexpected tool')
+    },
+    async close() {}
+  }
+  const report = await bridgeMain.runExport(manifest, {
+    adapters: { ydx },
+    chatMessageLimit: 3,
+    now: new Date(CUTOFF_MS),
+    registry: {
+      version: 1,
+      connectors: {
+        ydx: {
+          mode: 'existing', command: process.execPath, args: [], env: {},
+          tools: ['favorite_chats_list', 'favorite_chat_messages_list']
+        }
+      }
+    },
+    createClient: () => client,
+    ydxToken: 'p213-test-token'
+  })
+  const chat = report.chats.find(item => item.service === 'ydx')
+  assert.equal(pageCalls, 3, 'малый лимит читает только бюджет, а не всю историю')
+  assert.equal(chat.count, 3)
+  assert.equal(chat.acquisition, 'partial')
+  assert.equal(chat.limited, undefined, 'нет доказанной полноты — нет метки пользовательского лимита')
+  assert.ok(chat.reasons.includes('RESOURCE_LIMIT'))
+  assert.equal(report.complete, false)
+  assert.equal(report.truncated, true)
+})
+
+test('P2-13 bridge: бюджет уходит в адаптер до чтения', async t => {
+  const dir = tempDir(t)
+  const manifest = ydxManifest(dir, 40)
+  let captured = null
+  const partial = {
+    messages: [{
+      service: 'ydx', chatId: CHAT_ID, messageId: '1',
+      timestamp: '2026-11-22T10:00:00Z', author: 'Тест', text: 'частичное', links: []
+    }],
+    acquisition: 'partial',
+    coverage: 'truncated',
+    reasons: ['RESOURCE_LIMIT'],
+    eof: { proven: false, method: 'unproven', contractVersion: null },
+    snapshot: { proven: false, method: 'unproven' },
+    dimensions: { messages: 'partial', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' }
+  }
+  const report = await bridgeMain.runExport(manifest, {
+    adapters: {
+      ydx: async (target, ctx) => {
+        captured = ctx.resourceLimits
+        assert.equal(ctx.chatMessageLimit, 40)
+        return partial
+      }
+    },
+    chatMessageLimit: 40,
+    now: new Date(CUTOFF_MS)
+  })
+  assert.deepEqual(captured, {
+    maxMessages: 80,
+    maxPages: 42,
+    maxBytes: 8 * 1024 * 1024,
+    timeoutMs: 30000,
+    deadlineMs: 90000
+  })
+  const chat = report.chats.find(item => item.service === 'ydx')
+  assert.equal(chat.status, 'ok')
+  assert.equal(chat.acquisition, 'partial')
+  assert.ok(chat.reasons.includes('RESOURCE_LIMIT'))
+  assert.equal(chat.limited, undefined, 'отсутствие доказанной полноты не подменено лимитом UI')
+  assert.equal(report.complete, false)
+  assert.equal(report.truncated, true)
+  assert.equal(report.files.length, 1)
+})

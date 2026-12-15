@@ -9,6 +9,8 @@ const { fileNameFromTitle } = require('../core/naming')
 const { classifyCoverage, classifyAcquisition } = require('../core/coverage')
 const { dedupeMessages } = require('../core/dedupe')
 const { resolveChatMessageLimit, isValidChatMessageLimit, parseChatMessageLimit } = require('../core/chat-limit')
+// P2-13: единый бюджет чтения чата вычисляется до вызова адаптера.
+const { buildResourceLimits } = require('../core/resource-budget')
 // Порядок окна — единственная точка: дедуп по id, хронологическая сортировка,
 // «самые новые N». Применяется до записи MD и до проверки целостности.
 const { buildChatWindow } = require('../core/message-order')
@@ -489,11 +491,24 @@ async function runExportBatch(manifest, options = {}) {
     // never reconnect keep using the original reference.
     let activeClient = clientOverride || null
     let reconnectPromise = null
+    // P2-13: бюджет Телемоста считается до первого чтения. Это не
+    // пользовательский лимит и не доказательство полноты: окно лучших
+    // кандидатов не может вырасти вместе с историей.
+    const chatBudgetMs = Number.isFinite(options.chatTimeoutMs) && options.chatTimeoutMs > 0
+      ? options.chatTimeoutMs
+      : Math.max(timeoutMs * 4, 120000)
+    const resourceLimits = service === 'ydx'
+      ? buildResourceLimits(chatLimit, {
+          timeoutMs,
+          deadlineMs: Math.max(1000, chatBudgetMs - 30000)
+        })
+      : null
     return {
       limit,
       chatMessageLimit: chatLimit,
       windowStartMs,
       now,
+      ...(resourceLimits ? { resourceLimits } : {}),
       ...(isV2 ? { schemaVersion: 2, scope: 'all_history', cutoffMs: manifest.cutoffMs, runId: manifest.runId, signal: options.signal } : {}),
       tools: entry && Array.isArray(entry.tools) ? entry.tools.slice() : [],
       hasTool(toolName) {

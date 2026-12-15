@@ -5,6 +5,15 @@
 // сообщения не выгружаются — только текст, автор и время.
 
 // Адресация — точным названием из пина: chat_id в конфиге ChatHub не хранится.
+const { buildChatWindow } = require('../core/message-order')
+const {
+  MAX_RESOURCE_MESSAGES,
+  MAX_RESOURCE_PAGES,
+  MAX_RESOURCE_BYTES,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_DEADLINE_MS
+} = require('../core/resource-budget')
+
 const URL_RE = /https?:\/\/[^\s<>"'`]+/gi
 // Хвостовая пунктуация и закрывающая скобка не входят в ссылку.
 const TRAILING_RE = /[.,;:)!?\]]+$/
@@ -13,6 +22,11 @@ const PAGE_LIMIT = 50
 // Потолок выгрузки одного чата: 10 страниц × 50 сообщений.
 const MAX_PAGES = 10
 const MAX_MESSAGES = PAGE_LIMIT * MAX_PAGES
+const DEFAULT_CHAT_MESSAGE_LIMIT = 200
+
+function positiveLimit(value, max) {
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, max) : null
+}
 
 function fail(code, message) {
   const error = new Error(message)
@@ -147,31 +161,69 @@ function versionDigest(signature) {
 
 // v2 is opt-in. Legacy calls keep their original behaviour until the bridge is migrated.
 async function allHistory(target, ctx) {
-  const messages = []
   const reasons = new Set()
   const seen = new Map()
   const cursors = new Set()
-  const sourceIds = new Set()
   let stalledPages = 0
   let pages = 0
+  let scanned = 0
+  let bytes = 0
   let excludedAfterCutoff = 0
   let duplicates = 0
   let status = 'unknown'
   let chatId = null
+  // Окно лучших кандидатов: храним не больше пользовательского лимита, даже
+  // если источник отдаёт страницы быстрее, чем мы успеваем их разобрать.
+  let windowMessages = []
+  let budgetStopped = false
   // No verified source-specific proof provider exists in this adapter yet.
   // Plain context assertions and remote cursor/EOF fields never prove EOF.
+  // Контракт пагинации Телемоста не подтверждает ни порядок выдачи, ни EOF,
+  // поэтому «достаточно старая страница» не дает права остановиться раньше
+  // бюджета и выдать окно за самые новые сообщения.
   const limits = ctx.resourceLimits || {}
-  const maxMessages = Number.isSafeInteger(limits.maxMessages) && limits.maxMessages > 0 ? limits.maxMessages : 100000
-  const maxPages = Number.isSafeInteger(limits.maxPages) && limits.maxPages > 0 ? limits.maxPages : 50000
-  const timeoutMs = Number.isSafeInteger(limits.timeoutMs) && limits.timeoutMs > 0 ? limits.timeoutMs : 30000
+  const userLimit = positiveLimit(ctx.chatMessageLimit, MAX_RESOURCE_MESSAGES) ||
+    positiveLimit(ctx.limit, MAX_RESOURCE_MESSAGES) ||
+    DEFAULT_CHAT_MESSAGE_LIMIT
+  const maxMessages = Math.min(
+    positiveLimit(limits.maxMessages, MAX_RESOURCE_MESSAGES) || MAX_RESOURCE_MESSAGES,
+    Math.max(1, userLimit * 2)
+  )
+  const retainLimit = Math.min(userLimit, maxMessages)
+  const maxPages = Math.min(
+    positiveLimit(limits.maxPages, MAX_RESOURCE_PAGES) || MAX_RESOURCE_PAGES,
+    Math.max(1, retainLimit + 2)
+  )
+  const maxBytes = positiveLimit(limits.maxBytes, MAX_RESOURCE_BYTES) || MAX_RESOURCE_BYTES
+  const timeoutMs = positiveLimit(limits.timeoutMs, 120000) || DEFAULT_REQUEST_TIMEOUT_MS
+  const deadlineMs = positiveLimit(limits.deadlineMs, 120000) || DEFAULT_DEADLINE_MS
+  const deadlineAt = Date.now() + deadlineMs
   const cancelled = () => !!(ctx.signal && ctx.signal.aborted)
+  function budgetStop(reason) {
+    if (!budgetStopped) {
+      status = 'partial'
+      reasons.add(reason)
+      reasons.add('RESOURCE_LIMIT')
+    }
+    budgetStopped = true
+  }
+  function windowEntries(messages) {
+    return messages.map(message => ({ message, time: timestampMs(message.timestamp) }))
+  }
+  function mergeWindow(entries) {
+    const merged = windowEntries(windowMessages).concat(entries)
+    windowMessages = buildChatWindow(merged, retainLimit).messages
+  }
   async function boundedRequest(tool, args) {
+    const remaining = deadlineAt - Date.now()
+    if (!(remaining > 0)) throw fail('TIMEOUT', 'TIMEOUT')
+    const waitMs = Math.max(1, Math.min(timeoutMs, remaining))
     let timer
     let onAbort
     try {
       const pending = [
         Promise.resolve().then(() => ctx.request(tool, args)),
-        new Promise((resolve, reject) => { timer = setTimeout(() => reject(fail('TIMEOUT', 'TIMEOUT')), timeoutMs) })
+        new Promise((resolve, reject) => { timer = setTimeout(() => reject(fail('TIMEOUT', 'TIMEOUT')), waitMs) })
       ]
       if (ctx.signal) pending.push(new Promise((resolve, reject) => {
         onAbort = () => reject(fail('CANCELLED', 'CANCELLED'))
@@ -190,11 +242,11 @@ async function allHistory(target, ctx) {
     reasons.add('IDENTITY_UNPROVEN')
     const list = [...reasons]
     return {
-      messages, acquisition: status, coverage: status === 'complete' ? 'full' : 'truncated',
+      messages: windowMessages, acquisition: status, coverage: status === 'complete' ? 'full' : 'truncated',
       reason: list.join(', ') || undefined, reasons: list,
       eof: { proven: false, method: 'unproven', contractVersion: null },
       snapshot: { proven: false, method: 'unproven' },
-      counts: { pages, messages: messages.length, excludedAfterCutoff, duplicates },
+      counts: { pages, messages: windowMessages.length, excludedAfterCutoff, duplicates },
       dimensions: { messages: status, threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' },
       warnings: ['THREADS_UNVERIFIED', 'ATTACHMENTS_UNVERIFIED', 'UNSUPPORTED_TYPES_UNVERIFIED']
     }
@@ -211,17 +263,26 @@ async function allHistory(target, ctx) {
     let cursor = null
     for (;;) {
       if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED'); break }
-      if (pages >= maxPages) { status = 'partial'; reasons.add('RESOURCE_PAGE_LIMIT'); break }
+      if (Date.now() >= deadlineAt) { budgetStop('RESOURCE_TIME_LIMIT'); break }
+      if (scanned >= maxMessages) { budgetStop('RESOURCE_MESSAGE_LIMIT'); break }
+      if (pages >= maxPages) { budgetStop('RESOURCE_PAGE_LIMIT'); break }
+      if (bytes >= maxBytes) { budgetStop('RESOURCE_BYTE_LIMIT'); break }
       const page = await boundedRequest('favorite_chat_messages_list', cursor === null ? { chat_id: chatId, limit: PAGE_LIMIT } : { cursor })
       if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED'); break }
       if (!page || !Array.isArray(page.items)) throw fail('MALFORMED_RESPONSE', 'MALFORMED_RESPONSE')
       pages += 1
-      let stopped = false
+      bytes += Buffer.byteLength(JSON.stringify(page), 'utf8')
+      // Сообщения сверх бюджета не разбираем: страница уже получена, но
+      // окно лучших кандидатов не должно расти вместе с историей.
+      const remainingMessages = Math.max(0, maxMessages - scanned)
+      const messageBudgetHit = page.items.length > remainingMessages
+      const items = page.items.slice(0, remainingMessages)
+      scanned += items.length
       let progress = false
-      for (const item of page.items) {
+      const pageEntries = []
+      for (const item of items) {
         const hasId = !!(item && ((typeof item.id === 'string' && item.id.trim() !== '') || (typeof item.id === 'number' && Number.isFinite(item.id))))
-        if (!hasId || !sourceIds.has(String(item.id))) progress = true
-        if (hasId) sourceIds.add(String(item.id))
+        if (!hasId || !seen.has(String(item.id))) progress = true
         const missingText = item && (item.text === null || item.text === undefined)
         if (missingText) reasons.add('YDX_TEXT_MISSING')
         const normalizedItem = missingText ? { ...item, text: '[Source did not return text]' } : item
@@ -233,30 +294,35 @@ async function allHistory(target, ctx) {
         if (Number.isFinite(ms) && ms > ctx.cutoffMs) { excludedAfterCutoff++; continue }
         if (!Number.isFinite(ms)) reasons.add('UNDATED_MESSAGE')
         const signature = canonicalVersion(item)
+        if (hasId) {
+          const key = String(item.id)
+          const previous = seen.get(key)
+          if (previous !== undefined) {
+            if (previous === signature) { duplicates++; continue }
+            reasons.add('MESSAGE_VERSION_CONFLICT')
+            continue
+          }
+          seen.set(key, signature)
+        }
         message.sourceId = hasId ? message.messageId : null
         message.versionDigest = versionDigest(signature)
         if (!message.versionDigest) reasons.add('VERSION_DIGEST_UNAVAILABLE')
-        const variants = hasId ? seen.get(message.messageId) : null
-        if (variants && variants.has(signature)) { duplicates++; continue }
-        if (variants) reasons.add('MESSAGE_VERSION_CONFLICT')
-        if (messages.length >= maxMessages) { status = 'partial'; reasons.add('RESOURCE_MESSAGE_LIMIT'); stopped = true; break }
-        if (hasId) {
-          if (!variants) seen.set(message.messageId, new Set([signature]))
-          else variants.add(signature)
-        }
-        messages.push(message)
-        // A newly retained version is progress even for an already-seen ID.
+        // A newly retained message is progress even for an already-seen ID.
         progress = true
+        pageEntries.push({ message, time: ms })
       }
+      mergeWindow(pageEntries)
       // These unverified negative hints only downgrade; no live wire contract is assumed.
       if (page.snapshot === false) reasons.add('UNVERIFIED_SNAPSHOT_LOSS_SIGNAL')
       if (page.identity === false) reasons.add('UNVERIFIED_IDENTITY_LOSS_SIGNAL')
       if (page.error != null && page.error !== false) {
         reasons.add('UNVERIFIED_PAGE_ERROR_SIGNAL')
-        status = messages.length ? 'partial' : 'error'
+        status = windowMessages.length ? 'partial' : 'error'
         break
       }
-      if (stopped) break
+      if (messageBudgetHit || scanned >= maxMessages) { budgetStop('RESOURCE_MESSAGE_LIMIT'); break }
+      if (bytes >= maxBytes) { budgetStop('RESOURCE_BYTE_LIMIT'); break }
+      if (Date.now() >= deadlineAt) { budgetStop('RESOURCE_TIME_LIMIT'); break }
       const next = page.next_cursor
       if (next === undefined || next === null || next === '') break
       stalledPages = progress ? 0 : stalledPages + 1
@@ -268,7 +334,11 @@ async function allHistory(target, ctx) {
     }
   } catch (error) {
     if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED') }
-    else { status = messages.length ? 'partial' : 'error'; reasons.add(errorCode(error)) }
+    else {
+      if (error && error.code === 'TIMEOUT') reasons.add('RESOURCE_TIME_LIMIT')
+      status = windowMessages.length ? 'partial' : 'error'
+      reasons.add(errorCode(error))
+    }
   }
   return result()
 }
