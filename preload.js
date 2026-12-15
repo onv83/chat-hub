@@ -24,6 +24,10 @@ contextBridge.exposeInMainWorld('hub', {
   mcpSaveExportSettings: (patch) => ipcRenderer.invoke('mcp:export-settings', patch),
   mcpQaTgPlan: (scope) => ipcRenderer.invoke('mcp:qa-tg-plan', scope),
   mcpCancel: (runId) => runId === undefined ? ipcRenderer.invoke('mcp:cancel') : ipcRenderer.invoke('mcp:cancel', runId),
+  // P2-04: статус активного запуска принадлежит окну-владельцу. Нужен после
+  // перезагрузки оболочки, чтобы восстановить «Выгрузка идёт…» и не запустить
+  // второй экспорт поверх работающего.
+  mcpExportStatus: () => ipcRenderer.invoke('mcp:export-status'),
   // Встроенный TG/MAX-префетч сообщает только служебные счётчики; main
   // дополнительно проверяет shell sender и активный экспорт.
   mcpPrefetchProgress: (payload) => ipcRenderer.invoke('mcp:prefetch-progress', payload),

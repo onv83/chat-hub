@@ -2559,6 +2559,7 @@ function mcpPanel(cfg = {}, hub = {}) {
     'mcpRetryFailedPins', 'mcpChatExportRequest', 'mcpChatExportLimit', 'normalizeMcpPinIds',
     'normalizeMcpChatMessageLimit', 'mcpChatLimitControl',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpRenderRunResult', 'mcpSyncRunControls',
+    'mcpProgressEventIsCurrent', 'mcpExportFinishReattached', 'mcpExportStatusSnapshot', 'mcpExportRestoreStatus',
     'mcpPlanBlockedReason', 'mcpPlanSummaryText', 'mcpPlanHintText',
     'mcpSettingsRefusalText', 'mcpSetFieldStatus', 'mcpAcceptConfirmedPlan', 'mcpApplyConfirmedPlan', 'mcpRefreshPlan',
     'mcpCommitExportSettings', 'mcpConfirmBeforeRun',
@@ -2573,7 +2574,7 @@ function mcpPanel(cfg = {}, hub = {}) {
   vm.runInContext(mcpChatLimitSource(), ctx)
   ctx.mcpProgressOff = null
   ctx.mcpRunTicker = null
-  ctx.mcpExportRun = { running: false, startedAt: 0, progress: [], progressRepeat: null, report: null }
+  ctx.mcpExportRun = { running: false, startedAt: 0, progress: [], progressRepeat: null, report: null, runId: null, reattached: false, busyElsewhere: false }
   ctx.mcpSettingsSaving = false
   ctx.mcpConfirmedPlan = null
   ctx.mcpPlanEpoch = 0
@@ -2965,6 +2966,102 @@ test('MCP: две пересборки панели во время выгруз
   releaseExport({ ok: true, files: [], chats: [], truncated: false, errors: [] })
   await pending
   assert.equal(panel.offCalls(), 1)
+})
+
+// --- P2-04: события и отмена принадлежат запуску (runId) ---
+
+test('MCP P2-04: события другого запуска не меняют статус и не пишутся в журнал', async () => {
+  let release = null
+  const panel = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }] }, {
+    mcpExport: () => new Promise(resolve => { release = resolve })
+  })
+  const pending = panel.byId('mcp-export-run').onclick()
+  const emit = panel.api.onProgress
+  emit({ event: 'export_started', runId: 'run-A' })
+  emit({ event: 'chat_done', service: 'mm', count: 1, runId: 'run-A' })
+  assert.equal(panel.byId('mcp-progress').children.length, 1, 'своё событие записано')
+  // Запоздалое событие прошлого запуска не откатывает статус и не добавляет строк.
+  emit({ event: 'chat_done', service: 'mm', count: 99, runId: 'run-B' })
+  assert.equal(panel.byId('mcp-progress').children.length, 1, 'чужой runId отброшен')
+  assert.match(panel.byId('mcp-progress').textContent, /сообщений 1/)
+  panel.ctx.mcpExportRun.report = null
+  release({ ok: true, files: [], chats: [], truncated: false, errors: [] })
+  await pending
+  // Позднее «своё» событие после завершения тоже не оживляет запуск.
+  emit({ event: 'chat_done', service: 'mm', count: 5, runId: 'run-A' })
+  assert.equal(panel.ctx.mcpExportRun.progress.length, 1)
+  assert.equal(panel.ctx.mcpExportRun.running, false)
+})
+
+test('MCP P2-04: отказ отмены показывается честно, а не как «Отмена запрошена»', async () => {
+  const startPanel = status => {
+    let release = null
+    const panel = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }] }, {
+      mcpExport: () => new Promise(resolve => { release = resolve }),
+      mcpCancel: async () => false,
+      mcpExportStatus: async () => status
+    })
+    return { panel, release: () => release({ ok: true, files: [], chats: [], truncated: false, errors: [] }) }
+  }
+  // Запуск уже завершился: отменять нечего.
+  const finished = startPanel({ ok: true, active: false })
+  const firstPending = finished.panel.byId('mcp-export-run').onclick()
+  finished.panel.api.onProgress({ event: 'export_started', runId: 'run-A' })
+  await finished.panel.byId('mcp-cancel').onclick()
+  assert.equal(finished.panel.ctx.mcpExportRun.runId, 'run-A')
+  assert.match(finished.panel.byId('mcp-report').textContent, /выгрузка уже завершена/i)
+  assert.doesNotMatch(finished.panel.byId('mcp-report').textContent, /Отмена запрошена/)
+  finished.release()
+  await firstPending
+
+  // Запуск ещё активен, но отмена не принята — он уже завершается.
+  const finishing = startPanel({ ok: true, active: true, owner: true, runId: 'run-B' })
+  const secondPending = finishing.panel.byId('mcp-export-run').onclick()
+  finishing.panel.api.onProgress({ event: 'export_started', runId: 'run-B' })
+  await finishing.panel.byId('mcp-cancel').onclick()
+  assert.match(finishing.panel.byId('mcp-report').textContent, /уже завершается/i)
+  finishing.release()
+  await secondPending
+
+  // Принятая отмена — единственный случай, когда пишем «Отмена запрошена…».
+  const accepted = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }] }, {
+    mcpExport: () => new Promise(() => {}),
+    mcpCancel: async () => true,
+    mcpExportStatus: async () => ({ ok: true, active: true, owner: true })
+  })
+  void accepted.byId('mcp-export-run').onclick()
+  accepted.api.onProgress({ event: 'export_started', runId: 'run-C' })
+  await accepted.byId('mcp-cancel').onclick()
+  assert.match(accepted.byId('mcp-report').textContent, /Отмена запрошена/)
+})
+
+test('MCP P2-04: после перезагрузки окна активный запуск восстанавливается', async () => {
+  const panel = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }] }, {
+    mcpExportStatus: async () => ({ ok: true, active: true, owner: true, runId: 'run-restored', startedAt: Date.now(), phase: 'bridge', service: 'mm', chats: 2 })
+  })
+  await settle()
+  assert.equal(panel.ctx.mcpExportRun.running, true, 'запуск восстановлен из main')
+  assert.equal(panel.ctx.mcpExportRun.runId, 'run-restored')
+  assert.equal(panel.byId('mcp-export-run').disabled, true, 'второй запуск запрещён')
+  assert.equal(panel.byId('mcp-cancel').hidden, false, 'отмена доступна владельцу')
+  assert.match(panel.byId('mcp-report').textContent, /Выгрузка идёт/)
+  assert.match(panel.ctx.mcpExportRun.progress.join('\n'), /восстановлено после перезагрузки/)
+  // main присылает явное завершение — статус не остаётся «идёт» навсегда.
+  panel.api.onProgress({ event: 'export_finished', runId: 'run-restored', ok: true })
+  assert.equal(panel.ctx.mcpExportRun.running, false)
+  assert.equal(panel.byId('mcp-export-run').disabled, false)
+  assert.match(panel.byId('mcp-report').textContent, /Отчёт остался в прежнем запуске/)
+})
+
+test('MCP P2-04: запуск в другом окне блокирует второй запуск без кнопки отмены', async () => {
+  const panel = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }] }, {
+    mcpExportStatus: async () => ({ ok: true, active: true, owner: false, phase: 'prefetch', service: 'max', chats: 3 })
+  })
+  await settle()
+  assert.equal(panel.ctx.mcpExportRun.busyElsewhere, true)
+  assert.equal(panel.byId('mcp-export-run').disabled, true)
+  assert.match(panel.byId('mcp-export-run').title, /другом окне/)
+  assert.equal(panel.byId('mcp-cancel').hidden, true, 'отмена принадлежит владельцу')
 })
 
 test('MCP: после завершения подписка снята, повторный запуск создаёт новую и работает', async () => {

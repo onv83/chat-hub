@@ -26,11 +26,21 @@ const MAX_URL = 'https://web.max.ru/777'
 // объекты из vm-контекста имеют чужие прототипы; для strict deepEqual
 // сравниваем их приведёнными к обычному JSON
 const plain = value => JSON.parse(JSON.stringify(value))
+// P2-04: main штампует исходящие события прогресса runId запуска. Форму
+// остальных полей сравниваем отдельно, идентификатор проверяется на месте.
+const progressShape = value => { const { runId, ...rest } = value; return rest }
 
-function fakeChild(pid = 4321, order = []) {
+function fakeChild(pid = 4321, order = [], withStdin = false) {
   const child = new EventEmitter()
   child.stdout = new EventEmitter()
   child.stderr = new EventEmitter()
+  // Мост получает manifest через stdin. По умолчанию поток не эмулируется
+  // (исторические тесты живут с этим), но тесту полного цикла он нужен, чтобы
+  // main зарегистрировал обработчик close и запуск действительно завершался.
+  if (withStdin) {
+    child.stdin = new EventEmitter()
+    child.stdin.end = () => {}
+  }
   child.pid = pid
   child.exitCode = null
   child.killed = false
@@ -59,20 +69,32 @@ function fixture(t, options = {}) {
   class FakeWindow {
     static getAllWindows() { return windows }
     constructor() {
+      this.listeners = new Map()
+      this.closeCalls = 0
+      this.destroyed = false
+      const frame = { url: '' }
       this.webContents = {
+        id: 900 + windows.length,
         send: (channel, payload) => progress.push({ channel, payload, window: this }),
+        getType: () => 'window',
+        getURL: () => frame.url,
+        mainFrame: frame,
+        executeJavaScript: async () => '',
+        isDestroyed: () => this.destroyed,
         setWindowOpenHandler() {}
       }
       windows.push(this)
     }
-    on() {}
+    on(name, fn) { this.listeners.set(name, [...(this.listeners.get(name) || []), fn]) }
+    emit(name, event) { for (const fn of this.listeners.get(name) || []) fn(event) }
+    close() { this.closeCalls += 1; this.destroyed = true }
     loadFile() {}
     setBounds() {}
     maximize() {}
     setOverlayIcon() {}
     isMaximized() { return false }
     getBounds() { return { x: 0, y: 0, width: 1000, height: 800 } }
-    isDestroyed() { return false }
+    isDestroyed() { return this.destroyed }
     isFocused() { return true }
   }
 
@@ -92,7 +114,7 @@ function fixture(t, options = {}) {
   const childProcess = {
     spawn: (command, args, spawnOptions) => {
       order.push({ type: 'spawn', command, args: Array.from(args || []) })
-      const child = fakeChild(4300 + children.length, order)
+      const child = fakeChild(4300 + children.length, order, options.bridgeStdin === true)
       children.push(child)
       spawns.push({ command, args, options: spawnOptions })
       return child
@@ -182,8 +204,11 @@ function fixture(t, options = {}) {
   ready()
 
   const shellUrl = pathToFileURL(path.join(appDir, 'index.html')).href
-  const shellFrame = { url: shellUrl }
-  const shellSender = { getType: () => 'window', getURL: () => shellUrl, mainFrame: shellFrame }
+  // sender — настоящий webContents окна: main адресует прогресс владельцу
+  // запуска, и харнесс должен проверять именно этот путь.
+  const shellFrame = windows[0].webContents.mainFrame
+  shellFrame.url = shellUrl
+  const shellSender = windows[0].webContents
   const shellEvent = { sender: shellSender, senderFrame: shellFrame }
   const foreignFrame = { url: 'https://evil.example/' }
   const foreignEvent = {
@@ -193,7 +218,7 @@ function fixture(t, options = {}) {
 
   return {
     dir, appDir, profileDir, tmpDir, handlers, appHandlers, order, windows, progress, spawns, children, timers, nativeTheme,
-    dialogState, registryState, execState, shellEvent, foreignEvent, shellUrl, saveState, shellState,
+    dialogState, registryState, execState, shellEvent, foreignEvent, shellUrl, saveState, shellState, shellSender,
     get config() { return handlers.get('config:get')(shellEvent) },
     invoke: (channel, ...args) => {
       const handler = handlers.get(channel)
@@ -210,7 +235,7 @@ function fixture(t, options = {}) {
       assert.ok(handler, 'канал config:save не зарегистрирован')
       return handler(shellEvent, cfg)
     },
-    openWindow: () => new FakeWindow(),
+    openWindow: () => { const win = new FakeWindow(); win.webContents.mainFrame.url = shellUrl; return win },
     manifestDir: () => path.join(tmpDir, 'chathub-mcp-export'),
     bridgePath: () => path.join(appDir, 'mcp-export', 'bridge', 'main.js'),
     closeChild(child, stdout, stderr) {
@@ -258,13 +283,11 @@ test('mcp prefetch progress: только активный shell экспорт 
       pinned: [{ id: 'pmax', serviceId: 'max', url: MAX_URL, title: 'Безопасное имя', mcpProject: '14544' }]
     })
   })
-  const sender = {
-    getType: () => 'window',
-    getURL: () => f.shellUrl,
-    mainFrame: f.shellEvent.senderFrame,
-    executeJavaScript: () => new Promise(() => {})
-  }
-  const event = { sender, senderFrame: f.shellEvent.senderFrame }
+  // Замороженная вкладка MAX: executeJavaScript никогда не отвечает. Sender —
+  // webContents окна-владельца, поэтому прогресс и отмена адресованы ему.
+  const sender = f.shellSender
+  sender.executeJavaScript = () => new Promise(() => {})
+  const event = { sender, senderFrame: f.windows[0].webContents.mainFrame }
   const pending = f.callAs('mcp:export', event)
   await new Promise(resolve => setTimeout(resolve, 30))
   const accepted = await f.callAs('mcp:prefetch-progress', f.shellEvent, {
@@ -273,7 +296,12 @@ test('mcp prefetch progress: только активный shell экспорт 
   assert.equal(accepted.error, undefined)
   assert.equal(accepted.value, true)
   assert.equal(f.progress.length, 1)
-  assert.deepEqual(plain(f.progress[0].payload), {
+  // P2-04: исходящее событие несёт runId запуска — по нему UI отбрасывает
+  // запоздалые события и события другого окна.
+  const progressPayload = plain(f.progress[0].payload)
+  assert.match(String(progressPayload.runId), /^[0-9a-f]{32}$/, 'у события прогресса есть runId')
+  const { runId: progressRunId, ...progressRest } = progressPayload
+  assert.deepEqual(progressRest, {
     event: 'prefetch_progress', service: 'max', done: 1, total: 1,
     ok: 1, skipped: 0, errors: 0, current: 'Безопасное имя'
   })
@@ -508,13 +536,9 @@ test('mcpCancel: отмена во время сбора MAX завершает 
   })
   // Живой случай: замороженная вкладка не отвечает на executeJavaScript, и
   // ребёнка моста ещё нет — отмена обязана снять именно фазу сбора.
-  const sender = {
-    getType: () => 'window',
-    getURL: () => f.shellUrl,
-    mainFrame: f.shellEvent.senderFrame,
-    executeJavaScript: () => new Promise(() => {})
-  }
-  const event = { sender, senderFrame: f.shellEvent.senderFrame }
+  const sender = f.shellSender
+  sender.executeJavaScript = () => new Promise(() => {})
+  const event = { sender, senderFrame: f.windows[0].webContents.mainFrame }
   const pending = f.callAs('mcp:export', event)
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal(f.invoke('mcp:cancel'), true)
@@ -540,6 +564,122 @@ test('mcpCancel: убивает дерево процесса и возвращ�
   assert.equal(result.ok, false)
   assert.equal(result.code, 'EXPORT_CANCELLED')
   assert.equal(await f.invoke('mcp:cancel'), false)
+})
+
+// --- P2-04: прогресс и отмена принадлежат окну-владельцу запуска ---
+
+test('P2-04: второе окно не получает прогресс и не может отменить чужой запуск', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-owner')
+  fs.mkdirSync(exportDir, { recursive: true })
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, {
+    config: exportConfig(exportDir, {
+      pinned: [{ id: 'pmax', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: '14544' }]
+    })
+  })
+  const other = f.openWindow()
+  const otherEvent = { sender: other.webContents, senderFrame: other.webContents.mainFrame }
+  // Замороженная вкладка MAX: запуск висит в фазе сбора, пока его не отменят.
+  f.shellSender.executeJavaScript = () => new Promise(() => {})
+  const pending = f.callAs('mcp:export', f.shellEvent)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const started = f.progress.find(item => item.payload.event === 'export_started')
+  assert.ok(started, 'стартовое событие отправлено')
+  assert.equal(started.window, f.windows[0], 'старт ушёл окну-владельцу')
+  assert.notEqual(other, f.windows[0], 'второе окно — не владелец')
+  const runId = started.payload.runId
+  assert.match(String(runId), /^[0-9a-f]{32}$/)
+
+  const counter = { runId, service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }
+  // Владелец принимает счётчик, второе окно — нет, даже зная runId.
+  const ownerProgress = await f.callAs('mcp:prefetch-progress', f.shellEvent, counter)
+  assert.equal(ownerProgress.value, true)
+  const foreignProgress = await f.callAs('mcp:prefetch-progress', otherEvent, counter)
+  assert.equal(foreignProgress.value, false)
+
+  // Статус: чужому окну видно только «занято», без идентификатора запуска.
+  const foreignStatus = await f.callAs('mcp:export-status', otherEvent)
+  assert.equal(foreignStatus.value.active, true)
+  assert.equal(foreignStatus.value.owner, false)
+  assert.equal(Object.prototype.hasOwnProperty.call(foreignStatus.value, 'runId'), false,
+    'runId — capability владельца, второму окну не выдаётся')
+  const ownerStatus = await f.callAs('mcp:export-status', f.shellEvent)
+  assert.equal(ownerStatus.value.owner, true)
+  assert.equal(ownerStatus.value.runId, runId)
+
+  const foreignCancel = await f.callAs('mcp:cancel', otherEvent, runId)
+  assert.equal(foreignCancel.value, false, 'второе окно не отменяет чужой запуск')
+  assert.equal(await f.invoke('mcp:cancel'), true, 'владелец отменяет свой запуск')
+
+  const { value } = await pending
+  assert.equal(value.code, 'EXPORT_CANCELLED')
+  assert.equal(f.progress.some(item => item.window === other), false,
+    'второе окно не получило ни одного события прогресса')
+})
+
+test('P2-04: запоздалое событие прошлого запуска не принимается и не смешивает runId', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-late')
+  fs.mkdirSync(exportDir, { recursive: true })
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, {
+    bridgeStdin: true,
+    config: exportConfig(exportDir, {
+      pinned: [{ id: 'pmax', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: '14544' }]
+    })
+  })
+  f.shellSender.executeJavaScript = () => new Promise(() => {})
+  // Первый запуск: событие прогресса несёт его runId.
+  const first = f.callAs('mcp:export', f.shellEvent)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const firstStarted = f.progress.find(item => item.payload.event === 'export_started')
+  const firstRunId = firstStarted.payload.runId
+  const firstCounter = { runId: firstRunId, service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }
+  assert.equal((await f.callAs('mcp:prefetch-progress', f.shellEvent, firstCounter)).value, true)
+  assert.equal(await f.invoke('mcp:cancel'), true)
+  // Отмена снимает сбор; мост получает явную отмену и завершается по close.
+  for (let i = 0; i < 20 && !f.children.length; i += 1) await tick()
+  assert.equal(f.children.length, 1, 'после отмены запускается мост с явной отменой')
+  f.closeChild(f.children[0], '')
+  await first
+  // Второй запуск получает свой runId.
+  const second = f.callAs('mcp:export', f.shellEvent)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const starts = f.progress.filter(item => item.payload.event === 'export_started')
+  assert.equal(starts.length, 2)
+  assert.notEqual(starts[1].payload.runId, firstRunId, 'у нового запуска новый runId')
+  // Запоздалый счётчик прошлого запуска main больше не принимает: runId не
+  // совпадает с активным. UI дополнительно фильтрует события по runId.
+  const late = await f.callAs('mcp:prefetch-progress', f.shellEvent, firstCounter)
+  assert.equal(late.value, false, 'событие прошлого запуска не проходит проверку runId')
+  const counters = f.progress.filter(item => item.payload.event === 'prefetch_progress')
+  assert.equal(counters.length, 1, 'принят ровно один счётчик — от первого запуска')
+  assert.equal(counters[0].payload.runId, firstRunId, 'исходящее событие несёт runId своего запуска')
+  assert.equal(await f.invoke('mcp:cancel'), true)
+  for (let i = 0; i < 20 && f.children.length < 2; i += 1) await tick()
+  assert.equal(f.children.length, 2, 'второй запуск тоже дошёл до моста')
+  f.closeChild(f.children[1], '')
+  await second
+})
+
+test('P2-04: закрытие окна отменяет свою выгрузку и ждёт её завершения', async t => {
+  const f = fixture(t, { bridgeStdin: true, config: exportConfig(path.join(scratch, 'mcp-ipc-close')) })
+  const win = f.windows[0]
+  const pending = f.invoke('mcp:export')
+  const child = f.children[0]
+  let prevented = 0
+  win.emit('close', { preventDefault() { prevented += 1 } })
+  assert.equal(prevented, 1, 'окно не закрывается до завершения отмены')
+  assert.equal(child.killed, true, 'мост остановлен до закрытия окна')
+  assert.equal(win.closeCalls, 0, 'окно ещё открыто')
+  f.closeChild(child, '')
+  const result = await pending
+  assert.equal(result.code, 'EXPORT_CANCELLED')
+  // Ожидание завершения разрешается в finally запуска, закрытие — следующим шагом.
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(win.closeCalls, 1, 'окно закрылось после фактического завершения')
+  let preventedAgain = 0
+  win.emit('close', { preventDefault() { preventedAgain += 1 } })
+  assert.equal(preventedAgain, 0, 'подтверждённое закрытие не блокируется')
 })
 
 test('mcpExport: временный manifest удаляется после успеха и после ошибки', async t => {
@@ -699,7 +839,7 @@ test('preload: мост отдаёт четыре метода и прогрес
   })
   assert.equal(exposed.key, 'hub')
   const hub = exposed.api
-  for (const name of ['mcpChooseDir', 'mcpConnectorStatus', 'mcpConnectorInstall', 'mcpConnectorConnect', 'mcpProbe', 'mcpExport', 'mcpExportPlan', 'mcpSaveExportSettings', 'mcpCancel', 'mcpPrefetchProgress', 'onMcpProgress']) {
+  for (const name of ['mcpChooseDir', 'mcpConnectorStatus', 'mcpConnectorInstall', 'mcpConnectorConnect', 'mcpProbe', 'mcpExport', 'mcpExportPlan', 'mcpSaveExportSettings', 'mcpCancel', 'mcpExportStatus', 'mcpPrefetchProgress', 'onMcpProgress']) {
     assert.equal(typeof hub[name], 'function', 'preload не отдаёт ' + name)
   }
   hub.mcpExport()
@@ -756,6 +896,7 @@ test('preload: каждый метод моста вызывает ровно с
     mcpSaveExportSettings: ['mcp:export-settings', { mcpExportAll: true }],
     mcpQaTgPlan: ['mcp:qa-tg-plan', { mode: 'one-tg', pinId: 'p1' }],
     mcpCancel: ['mcp:cancel', undefined],
+    mcpExportStatus: ['mcp:export-status', undefined],
     mcpPrefetchProgress: ['mcp:prefetch-progress', { service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }],
     favoritesExport: ['favorites:export', undefined]
   }
@@ -1135,7 +1276,7 @@ test('mcpExport: host-level MAX watchdog releases a hung pin, advances progress,
   await new Promise(resolve => setTimeout(resolve, 100))
   assert.equal(calls.length, 2, 'the second pin must run after the first host call times out')
   assert.equal(f.progress.length, 2)
-  assert.deepEqual(f.progress.map(item => plain(item.payload)), [
+  assert.deepEqual(f.progress.map(item => progressShape(plain(item.payload))), [
     { event: 'prefetch_progress', service: 'max', pinId: 'pmax1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший MAX' },
     { event: 'prefetch_progress', service: 'max', pinId: 'pmax2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: 'Следующий MAX' }
   ])
@@ -1180,7 +1321,7 @@ test('mcpExport: host-level Telegram watchdog isolates pins, aggregates progress
   await new Promise(resolve => setTimeout(resolve, 100))
   assert.equal(calls.length, 2, 'the second Telegram pin must start after the first host call times out')
   assert.equal(f.spawns.length, 1, 'the bridge starts only after all Telegram pins have outcomes')
-  assert.deepEqual(f.progress.map(item => plain(item.payload)), [
+  assert.deepEqual(f.progress.map(item => progressShape(plain(item.payload))), [
     { event: 'prefetch_progress', service: 'tg', pinId: 'ptg1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший Telegram' },
     { event: 'prefetch_progress', service: 'tg', pinId: 'ptg2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: 'Следующий Telegram' }
   ])

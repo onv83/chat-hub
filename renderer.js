@@ -11792,7 +11792,7 @@ async function applyColumnTweaks(wv, p, attempt) {
 // панель настроек пересоздаётся при каждом входе на вкладку, и выгрузка не
 // должна из-за этого «исчезать». Подписка на прогресс — одна на весь запуск,
 // её жизнь не привязана к жизни панели.
-let mcpExportRun = { running: false, startedAt: 0, progress: [], progressRepeat: null, report: null }
+let mcpExportRun = { running: false, startedAt: 0, progress: [], progressRepeat: null, report: null, runId: null, reattached: false, busyElsewhere: false }
 let mcpProgressOff = null
 // Интервал живого счётчика времени выгрузки: один на запуск, снимается по
 // завершении/отмене/пересборке панели.
@@ -13254,24 +13254,119 @@ function mcpProgressPush(event) {
 
 // Подписка создаётся один раз на запуск: пересборка панели её не снимает и не
 // дублирует. Снимается только по завершении (успех, ошибка, отмена).
+// P2-04: событие принадлежит запуску по runId. Событие с чужим идентификатором
+// (запоздалое из прошлого запуска или из другого окна) не меняет статус.
+function mcpProgressEventIsCurrent(event) {
+  const run = mcpExportRun && typeof mcpExportRun === 'object' ? mcpExportRun : null
+  if (!run || run.running !== true) return false
+  const eventRunId = typeof event.runId === 'string' ? event.runId : ''
+  const runId = typeof run.runId === 'string' ? run.runId : ''
+  // Пустой runId — синтетический журнал без идентификатора: сравнивать нечего.
+  return eventRunId === '' || runId === '' || eventRunId === runId
+}
+
 function mcpExportSubscribe() {
   if (mcpProgressOff) return
   if (!window.hub || typeof window.hub.onMcpProgress !== 'function') return
   mcpProgressOff = window.hub.onMcpProgress(event => {
-    if (event && event.event === 'export_started' && mcpExportRun.running && !mcpExportRun.runId && typeof event.runId === 'string') {
-      mcpExportRun.runId = event.runId
+    if (!event || typeof event !== 'object') return
+    const run = mcpExportRun && typeof mcpExportRun === 'object' ? mcpExportRun : null
+    if (!run) return
+    if (event.event === 'export_started') {
+      // Идентификатор берём только у своего запуска и только один раз: чужой
+      // старт не должен переписать состояние текущего окна.
+      if (run.running && !run.runId && typeof event.runId === 'string' && event.runId) run.runId = event.runId
       return
     }
+    if (event.event === 'export_finished') {
+      // Явное завершение получает только окно, восстановившее статус после
+      // перезагрузки: у инициатора финал приходит ответом IPC.
+      mcpExportFinishReattached(event)
+      return
+    }
+    if (!mcpProgressEventIsCurrent(event)) return
     // Строка считается с учётом схлопывания серии stderr; повтор серии ничего
     // не добавляет в журнал, только обновляет счётчик уже записанной строки.
     mcpProgressPush(event)
   })
 }
 
+// Восстановленное окно не получало ответа IPC: закрываем запуск по событию
+// main. Отчёт прошлого документа недоступен — говорим это прямо, а не
+// показываем пустой успех.
+function mcpExportFinishReattached(event) {
+  const run = mcpExportRun && typeof mcpExportRun === 'object' ? mcpExportRun : null
+  if (!run || run.running !== true || run.reattached !== true) return
+  if (!mcpProgressEventIsCurrent(event)) return
+  run.running = false
+  run.reattached = false
+  run.busyElsewhere = false
+  // Отчёт этого запуска ушёл в прежний документ: старый отчёт не выдаём за него.
+  run.report = null
+  const code = typeof event.code === 'string' ? event.code : ''
+  const cancelled = code === 'EXPORT_CANCELLED'
+  mcpExportUnsubscribe()
+  const reportNode = mcpPanelNode('mcp-report')
+  setMcpReport(reportNode, [
+    cancelled
+      ? 'Выгрузка отменена; отчёт остался в прежнем запуске.'
+      : (event.ok === true
+        ? 'Выгрузка завершена, пока окно было перезагружено. Отчёт остался в прежнем запуске — повторите выгрузку, чтобы получить новый.'
+        : 'Выгрузка завершилась с ошибкой' + (code ? ' (' + code + ')' : '') + '; отчёт остался в прежнем запуске.')
+  ])
+  mcpSyncRunControls()
+  mcpRenderRunResult()
+}
+
 function mcpExportUnsubscribe() {
   if (!mcpProgressOff) return
   try { mcpProgressOff() } catch {}
   mcpProgressOff = null
+}
+
+// P2-04: оболочку можно перезагрузить во время выгрузки («Сохранить и
+// перезапустить», обновление страницы). Состояние запуска живёт в main, поэтому
+// панель спрашивает его при сборке: активный запуск восстанавливается вместе с
+// запретом на второй, а не теряется вместе с документом.
+async function mcpExportStatusSnapshot() {
+  if (!window.hub || typeof window.hub.mcpExportStatus !== 'function') return null
+  try { return await window.hub.mcpExportStatus() } catch (error) { return null }
+}
+
+async function mcpExportRestoreStatus() {
+  const run = mcpExportRun && typeof mcpExportRun === 'object' ? mcpExportRun : null
+  if (!run || run.running === true) return null
+  const status = await mcpExportStatusSnapshot()
+  // Пока шёл запрос, окно могло начать свой запуск: ответ уже неактуален и не
+  // должен ни перезаписать состояние, ни заблокировать кнопку.
+  if (run.running === true) return null
+  if (!status || status.active !== true) {
+    if (run.busyElsewhere === true) {
+      run.busyElsewhere = false
+      mcpSyncRunControls()
+    }
+    return status
+  }
+  if (status.owner === true && typeof status.runId === 'string' && status.runId) {
+    run.running = true
+    run.reattached = true
+    run.busyElsewhere = false
+    run.runId = status.runId
+    run.startedAt = Number.isFinite(status.startedAt) && status.startedAt > 0 ? status.startedAt : Date.now()
+    if (!Array.isArray(run.progress)) run.progress = []
+    run.progressRepeat = null
+    const line = 'Выгрузка уже идёт — состояние запуска восстановлено после перезагрузки окна.'
+    mcpProgressRemember(line)
+    mcpProgressAppend(line)
+    mcpExportSubscribe()
+  } else {
+    // Запуск живёт в другом окне: прогресс и отмена нам не принадлежат, но и
+    // второй запуск поверх него не начинаем.
+    run.busyElsewhere = true
+  }
+  mcpSyncRunControls()
+  mcpRenderRunResult()
+  return status
 }
 
 // Повторная выгрузка (mode='pins') продолжает предыдущий отчёт: база остаётся
@@ -13439,6 +13534,8 @@ function mcpPrepareExportRun(run, request) {
   target.retryBase = base
   target.retry = retry
   target.runId = null
+  target.reattached = false
+  target.busyElsewhere = false
   let line = ''
   if (retry && base) {
     const baseChats = Array.isArray(base.chats) ? base.chats : []
@@ -13458,6 +13555,8 @@ function mcpPrepareExportRun(run, request) {
 // смена ревизии останавливает запуск.
 async function mcpRunExportRequest(exportRequest) {
   if (!exportRequest || mcpExportRun.running === true) return null
+  // Выгрузка в другом окне: второй запуск не начинаем до её завершения.
+  if (mcpExportRun.busyElsewhere === true) return null
   if (typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving === true) return null
   // План запрашиваем только когда канал есть: старые сборки и харнессы без
   // mcpExportPlan сохраняют прежний синхронный старт.
@@ -13554,22 +13653,27 @@ async function mcpRetryFailedPins(pinIds) {
 function mcpApplyRunControls(runBtn, cancelBtn, runHint) {
   if (!runBtn) return
   const running = mcpExportRun && mcpExportRun.running === true
+  // Запуск в другом окне: кнопка выгрузки заблокирована, но кнопка отмены
+  // здесь не показывается — отмена принадлежит владельцу.
+  const busyElsewhere = !running && mcpExportRun && mcpExportRun.busyElsewhere === true
   const saving = typeof mcpSettingsSaving !== 'undefined' && mcpSettingsSaving === true
   const plan = typeof mcpConfirmedPlan !== 'undefined' ? mcpConfirmedPlan : null
   const planReason = typeof mcpPlanBlockedReason === 'function' ? mcpPlanBlockedReason(plan) : ''
   const reason = plan && plan.ok === true ? planReason : mcpExportBlockedReason(state.cfg)
-  runBtn.disabled = running || saving || reason !== ''
+  runBtn.disabled = running || busyElsewhere || saving || reason !== ''
   runBtn.title = running
     ? 'Выгрузка идёт…'
-    : (saving ? 'Сохраняем параметры выгрузки…'
-      : (reason ? 'Выгрузка недоступна: ' + reason : 'Собрать Markdown-файлы по проектам из избранного'))
+    : (busyElsewhere ? 'Выгрузка идёт в другом окне — дождитесь её завершения'
+      : (saving ? 'Сохраняем параметры выгрузки…'
+        : (reason ? 'Выгрузка недоступна: ' + reason : 'Собрать Markdown-файлы по проектам из избранного')))
   // Повтор ошибок доступен только когда в отчёте есть привязанные к чатам ошибки
   // и никакая выгрузка не идёт.
   const retryBtn = mcpPanelNode('mcp-retry-errors')
-  if (retryBtn) retryBtn.disabled = running || saving || retryBtn.dataset.hasPins !== '1'
+  if (retryBtn) retryBtn.disabled = running || busyElsewhere || saving || retryBtn.dataset.hasPins !== '1'
   // Подсказка обновляется вместе с кнопкой: причина всегда на виду.
   if (runHint) {
-    if (saving) runHint.textContent = 'Сохраняем параметры выгрузки…'
+    if (busyElsewhere) runHint.textContent = 'Выгрузка идёт в другом окне — прогресс и отмена принадлежат ему.'
+    else if (saving) runHint.textContent = 'Сохраняем параметры выгрузки…'
     else if (plan && plan.ok === true && typeof mcpPlanHintText === 'function') runHint.textContent = mcpPlanHintText(plan)
     else if (typeof mcpRunHintText === 'function') runHint.textContent = mcpRunHintText(state.cfg)
   }
@@ -13821,6 +13925,10 @@ function renderMcpSettings(host) {
   if (run.running) renderMcpRunning(report, run)
   else if (run.report) renderMcpReport(report, run.report)
   mcpApplyRunControls(runBtn, cancelBtn, runHint)
+  // P2-04: активный запуск принадлежит main. После перезагрузки оболочки панель
+  // восстанавливает «Выгрузка идёт…» и запрет на второй запуск, а не считает,
+  // что выгрузки нет.
+  if (typeof mcpExportRestoreStatus === 'function') mcpExportRestoreStatus()
 
   host.appendChild(mcpEl('fieldset', { class: 'setting-group mcp-settings', dataset: { settingGroup: 'mcp' } }, [
     mcpEl('legend', { text: 'Выгрузка в Markdown' }),
@@ -14196,13 +14304,30 @@ function initMcpSettings(sec) {
       if (cancelBtn.disabled) return
       cancelBtn.disabled = true
       try {
-        if (!mcpExportRun.runId) { setMcpReport(report, ['Ожидаем идентификатор запуска для отмены.']); return }
-        await window.hub.mcpCancel(mcpExportRun.runId)
-        setMcpReport(report, ['Отмена запрошена…'])
+        const runId = typeof mcpExportRun.runId === 'string' ? mcpExportRun.runId : ''
+        if (!runId) { setMcpReport(report, ['Ожидаем идентификатор запуска для отмены.']); return }
+        // P2-04: main отвечает true только если отмена принята. false означает
+        // «отменять уже нечего» — это не повод писать «Отмена запрошена».
+        const accepted = await window.hub.mcpCancel(runId)
+        if (accepted === true) {
+          setMcpReport(report, ['Отмена запрошена…'])
+          return
+        }
+        const status = await mcpExportStatusSnapshot()
+        if (status && status.active === true && status.owner === true) {
+          // Запуск ещё активен, но отмена не принята: он уже завершается.
+          setMcpReport(report, ['Отмена не подтверждена: выгрузка уже завершается. Дождитесь итога.'])
+        } else if (status && status.active === true) {
+          setMcpReport(report, ['Выгрузка выполняется в другом окне — отменить её здесь нельзя.'])
+        } else {
+          // Подтверждение отмены — итоговый отчёт EXPORT_CANCELLED, а не клик.
+          setMcpReport(report, ['Отмена не требуется: выгрузка уже завершена.'])
+        }
       } catch (error) {
         setMcpReport(report, ['Не удалось отменить выгрузку: ' + mcpShortText(error)])
       } finally {
         cancelBtn.disabled = false
+        if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
       }
     }
   }

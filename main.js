@@ -643,6 +643,9 @@ ipcMain.handle('service-memory:metrics', event => {
 // requireShellSender; прогресс уходит только в shell-окно.
 const MCP_SERVICES = ['mm', 'max', 'ydx']
 const MCP_EXPORT_TIMEOUT_MS = 10 * 60 * 1000
+// Закрытие окна-владельца: отмена запрашивается сразу, но окно закрывается
+// только после фактического завершения запуска или по этому таймауту.
+const MCP_CLOSE_CANCEL_TIMEOUT_MS = 5000
 // MAX читается из того же webview, где пользователь залогинен: окно 9333 больше
 // не нужно. Сбор идёт в окне-оболочке, сбой сбора не мешает остальным каналам.
 const MAX_COLLECT_TIMEOUT_MS = 10000
@@ -775,10 +778,65 @@ function mcpShellWindow() {
   try { return BrowserWindow.getAllWindows()[0] || null } catch { return null }
 }
 
+// P2-04: у запуска выгрузки ровно один владелец — проверенный event.sender,
+// который его начал. Все события прогресса адресуются этому webContents, а не
+// «первому окну»: отдельные окна входа (OAuth) не должны получать чужой
+// прогресс, а второй экземпляр оболочки — тем более.
+let mcpExportOwner = null
+// Ожидающие закрытия окна: разрешаются, когда активный запуск действительно
+// завершился (или истёк таймаут ожидания).
+let mcpExportIdleWaiters = []
+
+// Владелец сравнивается по идентичности webContents, а при наличии id — по id:
+// у одного окна Electron может отдать разные обёртки, но id стабилен.
+function mcpOwnerMatchesSender(sender) {
+  const owner = mcpExportOwner
+  if (!owner || !sender) return false
+  if (sender === owner) return true
+  const ownerId = Number.isInteger(owner.id) ? owner.id : null
+  const senderId = Number.isInteger(sender.id) ? sender.id : null
+  if (ownerId !== null && senderId !== null) return ownerId === senderId
+  // Двойники без id (тестовые харнессы одного окна): владелец — единственная
+  // оболочка, второго такого отправителя в живом приложении не бывает.
+  return ownerId === null && senderId === null
+}
+
+function mcpOwnerIsSender(event) {
+  return mcpOwnerMatchesSender(event && event.sender)
+}
+
+// Событие уходит только владельцу запуска. Событие другого запуска (запоздалое
+// после отмены/нового старта) отбрасывается, а не переписывает прогресс.
 function sendMcpProgress(event) {
-  const win = mcpShellWindow()
-  if (!win || win.isDestroyed?.()) return
-  try { win.webContents.send('mcp:progress', event) } catch {}
+  const owner = mcpExportOwner
+  const active = mcpExportActive
+  if (!owner || !active || !event || typeof event !== 'object') return false
+  if (typeof owner.send !== 'function') return false
+  try { if (typeof owner.isDestroyed === 'function' && owner.isDestroyed()) return false } catch { return false }
+  if (event.runId !== undefined && event.runId !== active.runId) return false
+  const payload = event.runId === undefined ? { ...event, runId: active.runId } : event
+  try { owner.send('mcp:progress', payload); return true } catch { return false }
+}
+
+function mcpExportWaitIdle(active, timeoutMs) {
+  return new Promise(resolve => {
+    if (!mcpExportActive || (active && mcpExportActive !== active)) { resolve(); return }
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      try { clearTimeout(timer) } catch {}
+      resolve()
+    }
+    mcpExportIdleWaiters.push(finish)
+    const timer = setTimeout(finish, Math.max(0, Number(timeoutMs) || 0))
+  })
+}
+
+function notifyMcpExportIdle() {
+  const waiters = mcpExportIdleWaiters
+  mcpExportIdleWaiters = []
+  for (const finish of waiters) { try { finish() } catch {} }
 }
 
 // Встроенный префетч сообщает только счётчики. Main сверяет pinId с текущим
@@ -806,6 +864,9 @@ function sanitizeMcpPrefetchProgress(active, payload) {
 ipcMain.handle('mcp:prefetch-progress', (event, payload) => {
   requireShellSender(event)
   if (!mcpExportActive || mcpExportActive.phase !== 'prefetch' || mcpExportActive.cancelled || !payload || typeof payload !== 'object' || payload.runId !== mcpExportActive.runId) return false
+  // Прогресс принимается только от окна-владельца запуска: второе окно и
+  // отдельное окно входа не могут переписать счётчики чужой выгрузки.
+  if (!mcpOwnerIsSender(event)) return false
   const service = payload.service
   const pinId = typeof payload.pinId === 'string' ? payload.pinId.trim() : ''
   if (!['tg', 'max'].includes(service) || !pinId) return false
@@ -2062,7 +2123,10 @@ function emitMcpProgressLine(line) {
     return
   }
   flushMcpProgressPending()
-  mcpProgressPending = { signature: signature, event: event, repeat: 1 }
+  // Идентификатор запуска фиксируется вместе со строкой: серия, накопленная
+  // прошлым запуском, не должна приклеиться к следующему.
+  const runId = mcpExportActive && typeof mcpExportActive.runId === 'string' ? mcpExportActive.runId : ''
+  mcpProgressPending = { signature: signature, event: runId ? { ...event, runId } : event, repeat: 1 }
 }
 
 function killMcpTree(child) {
@@ -2560,11 +2624,16 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
   // MAX/TG-префетч идёт в том же shell renderer, который вызвал экспорт.
   // Активность фиксируем до первого executeJavaScript, чтобы IPC-событие нельзя
   // было принять вне запуска и чтобы второй экспорт не пересёкся с первым.
-  const active = { phase: 'prefetch', service: '', chats: manifest.chats, runId, cutoffMs, scope: 'all_history', chatMessageLimit }
+  // Владелец запуска — проверенный event.sender: ему адресуются все события и
+  // только его отмена/статус относятся к этому запуску.
+  const active = { phase: 'prefetch', service: '', chats: manifest.chats, runId, cutoffMs, scope: 'all_history', chatMessageLimit, startedAt: Date.now(), reattached: false }
   mcpExportActive = active
+  mcpExportOwner = event.sender
   exportAudioStates = muteAllGuestsForExport()
   mcpPrefetchRetryRecords.clear()
-  try { event.sender.send('mcp:progress', { event: 'export_started', runId, cutoffMs }) } catch {}
+  // Итог запуска нужен и после return: по нему закрывается ожидающее окно.
+  let outcome = { ok: false, code: 'EXPORT_FAILED' }
+  sendMcpProgress({ event: 'export_started', runId, cutoffMs })
   const selectedChats = manifest.chats.slice()
   const plannerSkipped = Array.isArray(manifest.skipped) ? manifest.skipped.slice() : []
   const aggregate = { files: [], chats: [], errors: [], notes: [], fileOutcomes: [], warnings: [] }
@@ -2764,18 +2833,27 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     Object.assign(report, { schemaVersion: 2, scope: 'all_history', runId, cutoffMs, fileOutcomes: aggregate.fileOutcomes, complete, truncated: !complete })
     if (aggregate.warnings.length) report.warnings = aggregate.warnings
     if (active.cancelled) Object.assign(report, { ok: false, code: 'EXPORT_CANCELLED', cancelled: true })
+    outcome = { ok: report.ok === true, code: typeof report.code === 'string' ? report.code : '' }
     return report
   } finally {
     restoreGuestsAudio()
+    // Окно, восстановившее статус после перезагрузки, не получит ответ IPC:
+    // ему уходит явное завершение, чтобы «Выгрузка идёт…» не осталось навсегда.
+    if (active.reattached === true) sendMcpProgress({ event: 'export_finished', runId, ok: outcome.ok, code: outcome.code })
     if (mcpExportActive === active) mcpExportActive = null
+    if (mcpOwnerMatchesSender(event.sender)) mcpExportOwner = null
+    // Закрытие окна ждёт именно фактического завершения, а не отправки отмены.
+    notifyMcpExportIdle()
   }
 })
 
-ipcMain.handle('mcp:cancel', (event, runId) => {
-  requireShellSender(event)
-  if (runId !== undefined && (!mcpExportActive || runId !== mcpExportActive.runId)) return false
-  if (!mcpExportActive) return false
-  mcpExportActive.cancelled = true
+// Отмена активного запуска. Возвращает true, только если запрос принят и
+// отмена действительно запрошена: false означает «отменять нечего/уже поздно»,
+// и UI обязан показать это честно, а не «Отмена запрошена».
+function requestMcpExportCancel(active) {
+  const target = active || mcpExportActive
+  if (!target) return false
+  target.cancelled = true
   // Фаза сбора MAX/TG идёт до запуска моста: ребёнка ещё нет, но отмена должна
   // срабатывать и здесь, иначе «Выгрузка идёт…» нельзя остановить.
   if (mcpPrefetchCancel) {
@@ -2788,6 +2866,39 @@ ipcMain.handle('mcp:cancel', (event, runId) => {
   if (!killMcpTree(state.child)) return false
   state.cancelled = true
   return true
+}
+
+ipcMain.handle('mcp:export-status', event => {
+  requireShellSender(event)
+  const active = mcpExportActive
+  if (!active) return { ok: true, active: false }
+  const owner = mcpOwnerIsSender(event)
+  // Владелец спрашивает статус только после перезагрузки документа: иначе
+  // рендерер не теряет состояние запуска. По этому признаку ему отправится
+  // export_finished, когда запуск закончится.
+  if (owner) active.reattached = true
+  const status = {
+    ok: true, active: true, owner,
+    phase: typeof active.phase === 'string' ? active.phase : '',
+    service: typeof active.service === 'string' ? active.service : '',
+    startedAt: Number.isFinite(active.startedAt) ? active.startedAt : 0,
+    chats: Array.isArray(active.chats) ? active.chats.length : 0
+  }
+  // runId — capability: второму окну он не выдаётся, поэтому отменить или
+  // подписаться на чужой запуск нельзя.
+  if (owner) status.runId = active.runId
+  return status
+})
+
+ipcMain.handle('mcp:cancel', (event, runId) => {
+  requireShellSender(event)
+  const active = mcpExportActive
+  if (!active) return false
+  // Явный runId сверяется с активным: отменить «какой-нибудь» запуск нельзя.
+  if (runId !== undefined && (typeof runId !== 'string' || runId !== active.runId)) return false
+  // Отмена принадлежит владельцу запуска, как и прогресс.
+  if (!mcpOwnerIsSender(event)) return false
+  return requestMcpExportCancel(active)
 })
 
 // Коды записи файла избранного: ошибки writeFileAtomic и единой проверки
@@ -2992,6 +3103,30 @@ function createWindow() {
   win.on('maximize', saveState)
   win.on('unmaximize', saveState)
   win.on('close', saveState)
+  // P2-04: если окно закрывается во время СВОЕЙ выгрузки, она сначала
+  // отменяется, и окно ждёт фактического завершения (или таймаута). Иначе
+  // мост продолжает писать файлы без UI, а отчёт теряется вместе с окном.
+  win.on('close', event => {
+    if (!mcpExportActive) return
+    if (!mcpOwnerMatchesSender(win.webContents)) return
+    if (win.__chathubCloseCommitted === true) return
+    try { if (event && typeof event.preventDefault === 'function') event.preventDefault() } catch {}
+    if (win.__chathubClosePending === true) return
+    win.__chathubClosePending = true
+    const active = mcpExportActive
+    requestMcpExportCancel(active)
+    mcpExportWaitIdle(active, MCP_CLOSE_CANCEL_TIMEOUT_MS).then(() => {
+      win.__chathubCloseCommitted = true
+      try { win.close() } catch {}
+    })
+  })
+  // Окно могло быть уничтожено без штатного close (сбой рендерера): запуск
+  // без получателя событий прекращается, чтобы не плодить отчёты без UI.
+  win.on('closed', () => {
+    if (!mcpExportActive) return
+    if (!mcpOwnerMatchesSender(win.webContents)) return
+    requestMcpExportCancel(mcpExportActive)
+  })
   win.loadFile('index.html')
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) shell.openExternal(url)
