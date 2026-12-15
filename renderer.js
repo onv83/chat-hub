@@ -12991,9 +12991,19 @@ function renderPinRows(host) {
     titleInput.onblur = () => commitEdit('title', titleInput, normalizeTitle)
     commentInput.onblur = () => commitEdit('annotation', commentInput, normalizeComment)
     projectInput.onblur = () => commitEdit('mcpProject', projectInput, normalizeProject)
-    row.querySelector('.del').onclick = () => {
-      state.cfg.pinned.splice(i, 1)
+    // Индекс строки замирает на момент отрисовки, а фоновая сортировка
+    // (sortFavoritesByActivity) заменяет массив перестановкой и перерисовывает
+    // только основной список. Удаляем по стабильному id записи, как removePin,
+    // иначе кнопка старой строки убрала бы чужую запись.
+    const pinId = p.id
+    row.querySelector('.del').onclick = async () => {
+      // Записи уже нет в актуальном конфиге — кнопка устарела, ничего не делаем.
+      if (!state.cfg.pinned.some(item => item.id === pinId)) return
+      state.cfg.pinned = state.cfg.pinned.filter(item => item.id !== pinId)
+      // Оба списка сразу в одном состоянии: таблица настроек и основной список.
       renderPinRows(host)
+      renderChatList()
+      await saveConfig(state.cfg)
     }
     host.appendChild(row)
   })
