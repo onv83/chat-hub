@@ -4617,6 +4617,10 @@ async function pollUnreadService(svc, job, optionalIds, options) {
     const partialTopService = typeof eventFastpathPartialService === 'function' &&
       eventFastpathPartialService(svc.id) && (svc.id === 'tg' || svc.id === 'max')
     const scrollSweepAt = state.scrollSweepAt || (state.scrollSweepAt = {})
+    // scrollSweepAt — только ПОДТВЕРЖДЁННЫЕ полные обходы: срок следующего
+    // обхода двигает факт реально выполненной прокрутки (sweep.didSweep), а не
+    // запрос на неё. Стартовый базис partial-сервиса — не «проход», а точка
+    // отсчёта, чтобы первый глубокий обход не совпал с первым опросом.
     if (partialTopService && !scrollSweepAt[svc.id]) scrollSweepAt[svc.id] = Date.now()
     const deepSweepCycle = !eventMode && partialTopService &&
       (Date.now() - scrollSweepAt[svc.id]) >= SLOW_SWEEP_INTERVAL_MS
@@ -4713,13 +4717,15 @@ async function pollUnreadService(svc, job, optionalIds, options) {
             ? (!scrollSweepAt[svc.id] || (Date.now() - scrollSweepAt[svc.id]) >= 60000)
             : true
           const scanMode = partialTopService ? (deepSweepCycle ? 'full' : 'top') : 'full'
+          // allowScroll — это ЗАПРОС (попытка) прокрутки, а не свершившийся факт.
           let allowScroll = ['tg', 'max', 'ydx'].includes(svc.id)
             && cand === state.svcViews[svc.id]
             && !(pane && pane.classList.contains('visible'))
             && scrollDue
-          if (allowScroll && scanMode === 'full') scrollSweepAt[svc.id] = Date.now()
-          // Событийный проход никогда не прокручивает список и не тянет аватарки:
-          // он видит ровно те строки, что уже в DOM.
+          // Запрет прокрутки (событийный проход) применяется ДО любых отметок
+          // срока: событие видит только текущий DOM и не может сдвигать плановый
+          // полный обход — иначе далёкие строки виртуального списка обновятся
+          // позже. Событийный проход ещё и не тянет аватарки.
           if (options && options.noScroll === true) allowScroll = false
           if (typeof eventFastpathCountExtract === 'function') {
             eventFastpathCountExtract(options && options.source === 'event' ? 'event' : 'poll', allowScroll)
@@ -4758,6 +4764,15 @@ async function pollUnreadService(svc, job, optionalIds, options) {
           ) }))
           const r = JSON.parse(out)
           if (!r || !Array.isArray(r.favs)) throw new Error('Invalid unread response')
+          // Срок следующего полного обхода двигает только ПОДТВЕРЖДЁННОЕ
+          // сканирование: экстрактор возвращает sweep.didSweep по факту
+          // выполненной прокрутки (шаги и причина остановки — рядом). Отказ по
+          // фокусу/занятости/троттлингу, режим top и событие без прокрутки
+          // (noScroll уже снял allowScroll выше) срок НЕ двигают: плановый
+          // обход остаётся должным и выполнится в свой срок.
+          if (allowScroll && scanMode === 'full' && r.sweep && r.sweep.didSweep === true) {
+            scrollSweepAt[svc.id] = Date.now()
+          }
           // mm/ydx: состояние сеанса читает сам экстрактор — страница входа
           // отдаёт { favs: [], auth: true }, живой список — массив favs.
           if (svc.id !== 'max' && svc.id !== 'tg' && cand === state.svcViews[svc.id]) {
@@ -6488,7 +6503,9 @@ async function __chatHubTgUnread(favs, allowScroll, options) {
     svcTotal += r.badgeCount
     svcMentions += r.mentions || 0
   }
-  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, auth: false, coverage: { complete: false } })
+  // sweep — исход прохода (didSweep/steps/reason): хост двигает срок полного
+  // обхода только по подтверждённому сканированию, а не по запросу.
+  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, auth: false, coverage: { complete: false }, sweep: rows.sweep })
 }
 
 // MAX: строка чата по названию (span.name — НЕ span.text, это текст последнего
@@ -6522,6 +6539,13 @@ async function __chatHubScanRows(collect, selector, key, allowScroll, mode, step
   const rows = new Map()
   const take = () => { for (const r of collect()) rows.set(r.key, r) }
   take()
+  // Исход прохода — отдельно от строк, чтобы хост отличал ПОПЫТКУ от
+  // ПОДТВЕРЖДЁННОГО сканирования: didSweep — полное чтение списка реально
+  // состоялось, steps — сколько шагов прокрутки сделано, reason — почему
+  // остановились. Возвращается навесным полем массива: форма ответа
+  // экстракторов (массив строк) не меняется.
+  const sweep = { didSweep: false, steps: 0, reason: 'not-started' }
+  const done = () => { const list = [...rows.values()]; list.sweep = sweep; return list }
   const focused = () => typeof document.hasFocus === 'function' && document.hasFocus()
   const scans = window.__hubVirtualScans || (window.__hubVirtualScans = {})
   const scan = scans[key] || (scans[key] = { cursor: 0, at: 0, busy: false })
@@ -6533,11 +6557,14 @@ async function __chatHubScanRows(collect, selector, key, allowScroll, mode, step
   const sweepMs = Math.max(1200, Math.min(4200, Number(timeBudget) || 2400))
   const stepWait = Math.max(30, Math.min(1000, Math.floor(Number(stepDelay) || 150)))
   // busy: по этому списку уже идёт другой проход — не двигаем чужую прокрутку.
-  if (!allowScroll || focused() || scan.busy) return [...rows.values()]
+  // Каждый отказ отдаётся в sweep.reason: хост по нему видит, что прокрутки не было.
+  if (!allowScroll) { sweep.reason = 'scroll-disabled'; return done() }
+  if (focused()) { sweep.reason = 'focus'; return done() }
+  if (scan.busy) { sweep.reason = 'busy'; return done() }
   const c = Array.from(document.querySelectorAll(selector)).find(c => {
     const r = c.getBoundingClientRect(); return r.width > 50 && r.height > 50
   })
-  if (!c) return [...rows.values()]
+  if (!c) { sweep.reason = 'no-list'; return done() }
   scan.busy = true
   const original = c.scrollTop
   let expected = original
@@ -6558,22 +6585,35 @@ async function __chatHubScanRows(collect, selector, key, allowScroll, mode, step
     // Top-режим остаётся наверху: прогрессивный sweep не выполняется, cursor/at
     // не двигаются, исходная позиция не восстанавливается. Новые сообщения
     // поднимают чат в это окно и читаются каждым опросом.
-    if (!topOnly) {
+    if (topOnly) {
+      sweep.reason = 'top-only'
+    } else if (Date.now() - scan.at < 10000) {
       // Прогрессивный обход — по-прежнему не чаще раза в 10 с на список.
-      if (Date.now() - scan.at >= 10000 && safe()) {
-        scan.at = Date.now()
-        const started = Date.now()
-        move(Math.min(scan.cursor, Math.max(0, c.scrollHeight - c.clientHeight)))
-        for (let step = 0; step < stepLimit; step++) {
-          await new Promise(resolve => setTimeout(resolve, stepWait))
-          if (!safe()) break
-          take()
-          const next = Math.min(c.scrollTop + Math.max(1, c.clientHeight * 0.8), Math.max(0, c.scrollHeight - c.clientHeight))
-          scan.cursor = next <= c.scrollTop ? 0 : next
-          if (next <= c.scrollTop || step === stepLimit - 1 || Date.now() - started >= sweepMs) break
-          move(next)
-        }
+      sweep.reason = 'throttled'
+    } else if (!safe()) {
+      // Список уже не под нашим контролем (фокус/пользователь/активация вкладки):
+      // прокрутку не начинаем и полным обходом это не считаем.
+      sweep.reason = 'blocked'
+    } else {
+      scan.at = Date.now()
+      const started = Date.now()
+      move(Math.min(scan.cursor, Math.max(0, c.scrollHeight - c.clientHeight)))
+      for (let step = 0; step < stepLimit; step++) {
+        await new Promise(resolve => setTimeout(resolve, stepWait))
+        if (!safe()) { sweep.reason = 'interrupted'; break }
+        take()
+        sweep.steps++
+        const next = Math.min(c.scrollTop + Math.max(1, c.clientHeight * 0.8), Math.max(0, c.scrollHeight - c.clientHeight))
+        scan.cursor = next <= c.scrollTop ? 0 : next
+        if (next <= c.scrollTop) { sweep.reason = 'bottom'; break }
+        if (step === stepLimit - 1) { sweep.reason = 'step-limit'; break }
+        if (Date.now() - started >= sweepMs) { sweep.reason = 'budget'; break }
+        move(next)
       }
+      // Проход состоялся, даже если прокручивать было нечего (весь список уже в
+      // окне): это подтверждённое чтение. Прерывание по фокусу/пользователю —
+      // покрытие неполное, поэтому didSweep остаётся false.
+      sweep.didSweep = sweep.reason !== 'interrupted'
     }
   } finally {
     // Возврат позиции — только в full-режиме и если реально двигали:
@@ -6581,7 +6621,7 @@ async function __chatHubScanRows(collect, selector, key, allowScroll, mode, step
     // слать лишний scroll. Top-режим оставляет список на 0 намеренно.
     try { if (!topOnly && touched && safe()) move(original) } finally { scan.busy = false }
   }
-  return [...rows.values()]
+  return done()
 }
 
 // Optional images cannot consume the unread scheduler's entire 4.5s budget.
@@ -9913,12 +9953,15 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
   // The tab badge is a lower bound from one simultaneous DOM snapshot. MAX
   // has no immutable row ID, so virtual recycled rows cannot be aggregated.
   const observedCandidates = collect().map(r => r.el)
-  const items = (await __chatHubScanRows(collect, '.scrollable.scrollListScrollable', 'max',
+  // Строки и исход прохода держим раздельно: .map() теряет навесное поле sweep,
+  // а хосту нужен именно он (didSweep/steps/reason).
+  const scanned = await __chatHubScanRows(collect, '.scrollable.scrollListScrollable', 'max',
     allowScroll && favs.some(f => f.needAvatar || f.needUnread),
     (options && options.scanMode) || 'full',
     Number(options && options.sweepSteps) || 0,
     Number(options && options.sweepBudgetMs) || 0,
-    Number(options && options.sweepStepMs) || 0)).map(r => r.el)
+    Number(options && options.sweepStepMs) || 0)
+  const items = scanned.map(r => r.el)
   const out = []
   const nameOf = item => {
     const el = item.querySelector('span.name') || item.querySelector('h3.title')
@@ -10040,6 +10083,8 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
   return JSON.stringify({
     favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: 0 },
     coverage: { complete: false },
+    // исход прохода (didSweep/steps/reason) — хост не считает запрос обходом
+    sweep: scanned.sweep,
     // состояние сессии отдаём хосту: пустой список при разлогине — не «нет сообщений»
     session: typeof __chatHubMaxSession === 'function' ? __chatHubMaxSession() : null
   })
@@ -10244,7 +10289,8 @@ async function __chatHubYdxUnread(favs, allowScroll) {
     const observation = badgeObservation(row.el)
     if (observation.known) svcTotal += observation.count
   }
-  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, coverage: { complete: false } })
+  // sweep — исход прохода (didSweep/steps/reason), см. __chatHubScanRows.
+  return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, coverage: { complete: false }, sweep: rows.sweep })
 }
 
 /* ---------- настройка вида чата справа (CSS + зум) ---------- */
