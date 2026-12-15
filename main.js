@@ -1057,6 +1057,14 @@ function mcpExportPlan(request) {
     if (chat && Object.prototype.hasOwnProperty.call(counts, chat.service)) counts[chat.service] += 1
   }
   const total = chats.length
+  // P2-03: точный состав плана по пинам. Renderer готовит DOM-источники только
+  // для этих записей (и только для tg/max — MM и YDX читаются коннектором) и
+  // больше не трогает представления вне подтверждённого плана.
+  const pinIds = []
+  for (const chat of chats) {
+    const pinId = chat && typeof chat.pinId === 'string' ? chat.pinId.trim() : ''
+    if (pinId && !pinIds.includes(pinId)) pinIds.push(pinId)
+  }
   let blocked = null
   if (!confirmed.dir) blocked = 'EXPORT_DIR_MISSING'
   else if (mcpExportDirIsForbidden(confirmed.dir)) blocked = 'EXPORT_DIR_FORBIDDEN'
@@ -1070,6 +1078,7 @@ function mcpExportPlan(request) {
     revision: confirmed.revision,
     counts,
     total,
+    pinIds,
     skipped,
     blocked
   }

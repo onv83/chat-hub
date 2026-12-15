@@ -11,6 +11,7 @@ const state = {
   activePinId: '',     // session-only: restored config must never open a chat
   svcViews: {},        // serviceId -> <webview> вкладки мессенджера
   pinViews: {},        // pinId -> <webview> этого чата: гружен заранее, открытие мгновенное
+  mcpExportViews: {},  // pinId -> короткоживущая копия-источник выгрузки (P2-03), не показывается
   combinedBuilt: false,
   liveAct: {},         // pinId -> Date.now() всплеска активности (пришли сообщения)
   lastMsgPreview: {},  // pinId -> текст последнего сообщения (превью в строке)
@@ -3507,6 +3508,10 @@ async function removePinsTransaction(pinIds, opts = {}) {
   // 6. webview: уничтожаем сразу, не надеясь на перерисовку списка (она может
   // не выполниться, если «Сборная» ещё не построена или её DOM уже снят).
   for (const id of removedIds) {
+    // P2-03: удалённая запись не должна оставлять после себя копию-источник.
+    if (typeof mcpExportSourceRelease === 'function') {
+      try { mcpExportSourceRelease(id) } catch (e) {}
+    }
     const view = state.pinViews && state.pinViews[id]
     if (!view) continue
     if (typeof destroyPinView === 'function') destroyPinView(id, view)
@@ -9064,8 +9069,8 @@ async function __chatHubCollectMaxHistory(requestJson) {
   }
   // Ровно одна строка о рабочем окне: откуда взят DOM и сколько корней ленты.
   const setView = (source, pinId, roots) => {
-    const kind = source === 'pin' || source === 'service' ? source : null
-    const line = 'MAX: рабочий webview — ' + (kind === 'pin' ? 'pin' : kind === 'service' ? 'service' : 'нет') +
+    const kind = source === 'pin' || source === 'service' || source === 'export' ? source : null
+    const line = 'MAX: рабочий webview — ' + (kind === 'pin' ? 'pin' : kind === 'service' ? 'service' : kind === 'export' ? 'export' : 'нет') +
       ', лента: ' + (Number(roots) || 0)
     report.view = { source: kind, pinId: pinId || null, historyRoots: Number(roots) || 0, line: line }
     report.notes = report.notes.filter(item => !/^MAX: рабочий webview — /.test(item))
@@ -9084,11 +9089,22 @@ async function __chatHubCollectMaxHistory(requestJson) {
     seenViews.add(view)
     candidates.push({ view: guardView(view), source: source, pinId: pinId || null })
   }
+  // P2-03: источник этого пина готовится непосредственно перед чтением —
+  // отдельная короткоживущая копия. Она приоритетнее живого представления
+  // пользователя: выгрузка не перезагружает открытый чат и не зависит от того,
+  // докуда человек прокрутил свою вьюху. Если копию подготовить нельзя (старый
+  // канал плана, чужой сервис), работает прежний выбор окон.
+  const readPinId = list.length === 1 && list[0] && list[0].pinId !== undefined ? String(list[0].pinId) : ''
+  const prepared = readPinId && typeof mcpExportSourceAcquire === 'function'
+    ? mcpExportSourceAcquire(readPinId) : null
   const activePin = appState && appState.activePinId ? pins.find(pin => pin && pin.id === appState.activePinId) : null
-  if (activePin && activePin.serviceId === 'max') addCandidate(pinViews[activePin.id], 'pin', activePin.id)
-  for (const pin of pins) {
-    if (!pin || pin.serviceId !== 'max') continue
-    addCandidate(pinViews[pin.id], 'pin', pin.id)
+  if (prepared) addCandidate(prepared, 'export', readPinId)
+  else if (activePin && activePin.serviceId === 'max') addCandidate(pinViews[activePin.id], 'pin', activePin.id)
+  if (!prepared) {
+    for (const pin of pins) {
+      if (!pin || pin.serviceId !== 'max') continue
+      addCandidate(pinViews[pin.id], 'pin', pin.id)
+    }
   }
   addCandidate(appState && appState.svcViews ? appState.svcViews.max : null, 'service', null)
 
@@ -10636,7 +10652,12 @@ async function __chatHubTgAllHistoryWire(request) {
     if (!old || old.runId !== request.runId) {
       const hash = (String(chat.url || '').match(/#([-@A-Za-z0-9_]+)$/) || [])[1] || ''
       const pin = (state.cfg.pinned || []).find(item => String(item.id) === pinId)
-      const view = pin && typeof ensurePinView === 'function' ? ensurePinView(pin) : null
+      // P2-03: копия-источник приоритетнее живого представления: активный чат
+      // пользователя не перезагружается и не прокручивается выгрузкой.
+      const sourceView = state.mcpExportViews && state.mcpExportViews[pinId]
+      const view = sourceView && sourceView.isConnected !== false
+        ? sourceView
+        : (pin && typeof ensurePinView === 'function' ? ensurePinView(pin) : null)
       if (!hash || !view || view.isConnected === false || typeof view.executeJavaScript !== 'function') {
         return JSON.stringify({ runId: request.runId, error: 'TG_VIEW_NOT_READY' })
       }
@@ -11003,7 +11024,17 @@ async function __chatHubCollectTelegramHistory(requestJson) {
     const value = typeof requestJson === 'string' ? JSON.parse(requestJson) : requestJson
     request = value && typeof value === 'object' ? value : null
   } catch (e) { request = null }
-  if (request && request.scope === 'all_history') return __chatHubTgAllHistoryWire(request)
+  if (request && request.scope === 'all_history') {
+    // P2-03: DOM-источник этого пина готовится прямо перед чтением. Копия
+    // создаётся только для пина из подтверждённого плана; MM/YDX сюда не
+    // попадают вовсе — они читаются коннектором.
+    const single = Array.isArray(request.chats) && request.chats.length === 1 ? request.chats[0] : null
+    if (single && single.pinId !== undefined && (!request.action || request.action === 'start') &&
+        typeof mcpExportSourceAcquire === 'function') {
+      try { mcpExportSourceAcquire(String(single.pinId)) } catch (e) {}
+    }
+    return __chatHubTgAllHistoryWire(request)
+  }
   const list = request && Array.isArray(request.chats) ? request.chats : []
   const chatTimeoutMs = Math.min(60000, Math.max(2000, Number(request && request.chatTimeoutMs) || 30000))
   const progressStats = { done: 0, ok: 0, skipped: 0, errors: 0 }
@@ -13250,67 +13281,154 @@ function isMcpRetryRequest(request) {
   return !!(request && request.mode === 'pins' && Array.isArray(request.pinIds))
 }
 
-// Пины, входящие в scope ближайшего прогона выгрузки. Повтор трогает только
-// перечисленные pinIds; один чат — только его пин; обычный запуск — все пины
-// избранного (выгрузка ALL идёт по всем сервисам).
-function mcpExportScopePinIds(request) {
+/* P2-03: подготовка выгрузки не трогает представления вне плана */
+// Состав плана по пинам: запрос (повтор/один чат) может сузить план, но не
+// расширить его. Без подтверждённого плана список пуст — готовить нечего.
+function mcpExportPlanPinIds(request, plan) {
+  const confirmed = plan && typeof plan === 'object' && plan.ok === true ? plan : null
+  // Поле pinIds есть — состав плана известен точно (пустой массив тоже ответ).
+  // Поля нет (старый main) — ограничения по составу нет, решает только сервис.
+  const hasPlanned = !!(confirmed && Array.isArray(confirmed.pinIds))
+  const planned = hasPlanned ? normalizeMcpPinIds(confirmed.pinIds) : []
   const req = request && typeof request === 'object' ? request : {}
-  if (req.mode === 'pins') return normalizeMcpPinIds(req.pinIds)
+  if (req.mode === 'pins') {
+    const wanted = normalizeMcpPinIds(req.pinIds)
+    return hasPlanned ? wanted.filter(id => planned.includes(id)) : wanted
+  }
   if (req.mode === 'one-tg') {
     const id = typeof req.pinId === 'string' ? req.pinId.trim() : ''
-    return id ? [id] : []
+    if (!id) return []
+    return hasPlanned && !planned.includes(id) ? [] : [id]
   }
-  const pins = typeof state !== 'undefined' && state && state.cfg && Array.isArray(state.cfg.pinned)
-    ? state.cfg.pinned : []
-  const ids = []
-  const seen = new Set()
-  for (const pin of pins) {
-    const id = pin && typeof pin.id === 'string' ? pin.id.trim() : ''
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    ids.push(id)
-  }
-  return ids
+  return planned
 }
 
-// webk держит scrollable.loadedAll.top внутри вьюхи: после первого прохода
-// история «догружена до верха», и второй прогон на той же вьюхе читает меньше
-// сообщений (живой замер 43→26). Поэтому перед каждым прогоном пересоздаём
-// pin-вьюхи в scope: активную достаточно reload(), остальные уничтожаем —
-// следующее открытие поднимет их заново. Сервисные вьюхи (svcViews) не трогаем:
-// они обслуживают коллекторы непрочитанных и не участвуют в выгрузке истории.
-function mcpFreshExportViews(request) {
-  if (typeof state === 'undefined' || !state) return 0
-  const views = state.pinViews && typeof state.pinViews === 'object' ? state.pinViews : null
-  const ids = mcpExportScopePinIds(request)
-  if (!views || !ids.length) return 0
-  let reset = 0
-  for (const pid of ids) {
-    const wv = views[pid]
-    if (!wv) continue
-    try {
-      if (pid === state.activePinId) {
-        if (typeof wv.reload === 'function') wv.reload()
-      } else if (typeof destroyPinView === 'function') {
-        destroyPinView(pid, wv)
-      } else {
-        delete views[pid]
-      }
-      reset++
-    } catch (e) {}
-  }
-  return reset
+// DOM-источник нужен только Telegram и MAX. Mattermost и Телемост читаются
+// коннектором в main: их представления не перезагружаются и не уничтожаются.
+function mcpExportDomService(serviceId) {
+  return serviceId === 'tg' || serviceId === 'max'
 }
+
+// Пины плана, которым действительно нужен DOM-источник в окне-оболочке.
+function mcpExportDomPinIds(request, plan) {
+  const ids = mcpExportPlanPinIds(request, plan)
+  if (!ids.length) return []
+  const pins = typeof state !== 'undefined' && state && state.cfg && Array.isArray(state.cfg.pinned)
+    ? state.cfg.pinned : []
+  const byId = new Map()
+  for (const pin of pins) {
+    const id = pin && typeof pin.id === 'string' ? pin.id : ''
+    if (id) byId.set(id, pin)
+  }
+  return ids.filter(id => {
+    const pin = byId.get(id)
+    return !!pin && mcpExportDomService(String(pin.serviceId || ''))
+  })
+}
+
+// Разрешён ли короткоживущий источник: запись жива, её сервис читается из DOM
+// и — когда main отдал состав плана — пин входит в подтверждённый план.
+function mcpExportSourceAllowed(pinId) {
+  const id = typeof pinId === 'string' ? pinId.trim() : ''
+  if (!id || typeof state === 'undefined' || !state) return false
+  const pins = state.cfg && Array.isArray(state.cfg.pinned) ? state.cfg.pinned : []
+  const pin = pins.find(item => item && String(item.id) === id)
+  if (!pin || !mcpExportDomService(String(pin.serviceId || ''))) return false
+  const plan = typeof mcpConfirmedPlan !== 'undefined' ? mcpConfirmedPlan : null
+  if (plan && typeof plan === 'object' && plan.ok === true && Array.isArray(plan.pinIds)) {
+    return plan.pinIds.some(value => String(value) === id)
+  }
+  return true
+}
+
+function mcpExportSourceView(pinId) {
+  const id = typeof pinId === 'string' ? pinId.trim() : ''
+  if (!id || typeof state === 'undefined' || !state) return null
+  const views = state.mcpExportViews
+  const view = views && typeof views === 'object' ? views[id] : null
+  return view && view.isConnected !== false ? view : null
+}
+
+function mcpExportSourceRelease(pinId) {
+  const id = typeof pinId === 'string' ? pinId.trim() : ''
+  if (!id || typeof state === 'undefined' || !state) return false
+  const views = state.mcpExportViews
+  const view = views && typeof views === 'object' ? views[id] : null
+  if (!view) return false
+  delete views[id]
+  try { view.remove() } catch (e) {}
+  // Очередь предзагрузки держит ссылку на вьюху: без этого она загрузится уже
+  // после remove() и займёт слот серийного загрузчика.
+  try { if (typeof view.__hubPreloadDone === 'function') view.__hubPreloadDone() } catch (e) {}
+  return true
+}
+
+function mcpExportSourceReleaseAll(keepId = '') {
+  if (typeof state === 'undefined' || !state) return 0
+  const views = state.mcpExportViews
+  if (!views || typeof views !== 'object') return 0
+  let released = 0
+  for (const id of Object.keys(views)) {
+    if (keepId && id === keepId) continue
+    if (mcpExportSourceRelease(id)) released++
+  }
+  return released
+}
+
+// Источник готовится непосредственно перед чтением пина и живёт только на
+// время прогона. Это отдельная невидимая вьюха (копия), поэтому живое
+// представление пользователя — включая активный чат — не перезагружается и не
+// теряет позицию прокрутки. webk держит scrollable.loadedAll.top внутри вьюхи,
+// поэтому свежая копия даёт полный проход истории, как прежняя перезагрузка.
+function mcpExportSourceAcquire(pinId) {
+  const id = typeof pinId === 'string' ? pinId.trim() : ''
+  if (!id || typeof state === 'undefined' || !state) return null
+  const ready = mcpExportSourceView(id)
+  if (ready) return ready
+  if (!mcpExportSourceAllowed(id)) return null
+  // Копия одна на прогон: предыдущий источник снимается до создания нового.
+  mcpExportSourceReleaseAll(id)
+  const pin = (state.cfg && Array.isArray(state.cfg.pinned) ? state.cfg.pinned : [])
+    .find(item => item && String(item.id) === id)
+  const services = state.cfg && Array.isArray(state.cfg.services) ? state.cfg.services : []
+  const svc = pin ? services.find(item => item && item.id === pin.serviceId) : null
+  if (!pin || !svc || typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return null
+  const view = document.createElement('webview')
+  if (!view) return null
+  if (typeof view.setAttribute === 'function') {
+    if (svc.partition) view.setAttribute('partition', svc.partition)
+    view.setAttribute('allowpopups', '')
+    // Копию читают в фоне, как сервисные вьюхи коллекторов: политика памяти
+    // пользователя (если он сам включил троттлинг) остаётся в силе.
+    if (!(state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling)) {
+      view.setAttribute('webpreferences', 'backgroundThrottling=no')
+    }
+    // Навигация сразу: копия одна на прогон, очередь предзагрузки ей не нужна,
+    // а двойной src (атрибут + очередь) дал бы лишнюю перезагрузку.
+    view.setAttribute('src', String(pin.url || ''))
+  }
+  // Класс без active: копия прозрачна и не принимает клики, но остаётся
+  // разложенной — виртуализованной ленте нужен реальный layout.
+  view.className = 'chat-webview'
+  if (view.dataset) view.dataset.mcpExportSource = id
+  const stack = typeof document.getElementById === 'function' ? document.getElementById('chat-view-stack') : null
+  if (stack && typeof stack.appendChild === 'function') stack.appendChild(view)
+  const views = state.mcpExportViews && typeof state.mcpExportViews === 'object'
+    ? state.mcpExportViews : (state.mcpExportViews = {})
+  views[id] = view
+  // Гость копии — тот же профиль сервиса: сессия уже открыта, вход не нужен.
+  if (typeof trackGuestDocumentGeneration === 'function') trackGuestDocumentGeneration(view)
+  return view
+}
+/* P2-03 end */
 
 function mcpPrepareExportRun(run, request) {
   const target = run && typeof run === 'object' ? run : {}
   const retry = isMcpRetryRequest(request)
-  // Повторный prepare во время уже идущего прогона не должен ни запускать
-  // второй экспорт, ни гробить вьюхи, которые этот прогон ещё читает.
-  const wasRunning = target.running === true
-  if (!wasRunning && typeof mcpFreshExportViews === 'function') {
-    try { mcpFreshExportViews(request) } catch (e) {}
-  }
+  // P2-03: подготовка прогона не трогает вьюхи. DOM-источники готовятся
+  // лениво — в момент чтения конкретного пина, — поэтому отказ main на любой
+  // стадии (план, ревизия, пустой повтор) не перезагружает и не уничтожает
+  // ни одного представления.
   const base = retry && target.report && typeof target.report === 'object' ? target.report : null
   const keptProgress = retry && Array.isArray(target.progress) ? target.progress.slice() : []
   target.running = true
@@ -13408,6 +13526,11 @@ async function mcpRunExportRequest(exportRequest) {
     mcpExportRun.report = report
     mcpExportRun.running = false
     mcpExportRun.retryBase = null
+    // P2-03: короткоживущие источники снимаются вместе с прогоном. Чтение
+    // завершено (main ответил), поэтому копии больше не нужны.
+    if (typeof mcpExportSourceReleaseAll === 'function') {
+      try { mcpExportSourceReleaseAll() } catch (e) {}
+    }
     if (typeof mcpRunTickerStop === 'function') mcpRunTickerStop()
     mcpExportUnsubscribe()
     mcpSyncRunControls()

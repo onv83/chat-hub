@@ -417,6 +417,9 @@ test('mcpExportPlan: отдаёт подтверждённые каталог, �
   assert.equal(plan.limit, 300)
   assert.deepEqual(plain(plan.counts), { mm: 1, max: 0, tg: 0, ydx: 0 })
   assert.equal(plan.total, 1)
+  // P2-03: план несёт точный состав по пинам — renderer готовит DOM-источники
+  // только для этих записей.
+  assert.deepEqual(plain(plan.pinIds), ['p1'])
   assert.equal(plan.blocked, null)
   assert.match(plan.revision, /^[0-9a-f]{12}$/)
   // Путь в запросе не принимается: план строится по каталогу main.

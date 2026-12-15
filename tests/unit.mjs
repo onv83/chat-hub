@@ -2550,7 +2550,9 @@ function mcpPanel(cfg = {}, hub = {}) {
     'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend', 'mcpProgressReplaceLast', 'mcpProgressPush',
     'mcpProgressBlock', 'mcpProgressReset', 'mcpProgressSync', 'mcpProgressLine', 'mcpRunningStatusLine', 'mcpFormatDuration',
     'mcpRunTickerStart', 'mcpRunTickerStop', 'renderMcpRunning',
-    'mcpExportScopePinIds', 'mcpFreshExportViews', 'isMcpRetryRequest', 'mcpPrepareExportRun', 'mcpRunExportRequest',
+    'mcpExportPlanPinIds', 'mcpExportDomService', 'mcpExportDomPinIds', 'mcpExportSourceAllowed',
+    'mcpExportSourceView', 'mcpExportSourceAcquire', 'mcpExportSourceRelease', 'mcpExportSourceReleaseAll',
+    'isMcpRetryRequest', 'mcpPrepareExportRun', 'mcpRunExportRequest',
     'mcpReportProblemChats', 'mcpProblemSeverity', 'mcpReportSummaryLine', 'mcpReportVerdict', 'mcpVerdictStyle',
     'mcpReportLimitInfo', 'mcpRetryMergeNote', 'mcpAppendRetryErrors', 'mcpChatIsOk', 'mcpReportExtraErrors',
     'mcpCodeTally', 'mcpReportMessages', 'mcpReportProofNote', 'mcpReportLimitValue', 'mcpIsProofCode',
@@ -4067,6 +4069,203 @@ test('P1-02: смена ревизии плана останавливает з�
   assert.equal(requests[0].revision, 'rev-2')
   assert.equal(requests[0].chatMessageLimit, 200, 'лимит берётся из плана main, а не из UI')
   assert.equal('exportDir' in requests[0], false, 'путь напрямую не передаётся')
+})
+
+// --- P2-03: подготовка выгрузки не трогает представления вне плана ---
+
+// Вьюха-объект, которая считает перезагрузки и уничтожения: подготовка не
+// должна ни перезагружать, ни удалять живые представления пользователя.
+function exportViewSpy(tag, calls) {
+  return {
+    tag,
+    isConnected: true,
+    reload() { calls.reloads.push(tag) },
+    remove() { calls.removes.push(tag) }
+  }
+}
+
+test('P2-03: узкая выгрузка не уничтожает и не перезагружает чужие вьюхи', async () => {
+  const calls = { reloads: [], removes: [] }
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    pinned: [
+      { id: 'p1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@one', mcpProject: '14544' },
+      { id: 'p2', serviceId: 'tg', url: 'https://web.telegram.org/k/#@two', mcpProject: '14544' },
+      { id: 'p3', serviceId: 'mm', url: 'https://mm.example.test/team/channels/general', mcpProject: '14544' }
+    ]
+  }, {
+    // План main сузил выгрузку до одного чата: остальные записи вне плана.
+    mcpExportPlan: async () => p102Plan({ pinIds: ['p1'], counts: { mm: 0, max: 0, tg: 1, ydx: 0 }, total: 1 }),
+    mcpExport: async () => ({ ok: true, files: [], chats: [], truncated: false, errors: [] })
+  })
+  panel.state.activePinId = 'p1'
+  panel.state.pinViews = {
+    p1: exportViewSpy('p1', calls),
+    p2: exportViewSpy('p2', calls),
+    p3: exportViewSpy('p3', calls)
+  }
+  await panel.byId('mcp-export-run').onclick()
+  assert.deepEqual(calls.reloads, [], 'активное представление не перезагружается ради выгрузки')
+  assert.deepEqual(calls.removes, [], 'вьюхи вне плана остаются живыми')
+  assert.deepEqual(Object.keys(panel.state.pinViews).sort(), ['p1', 'p2', 'p3'])
+  assert.deepEqual(panel.state.mcpExportViews || {}, {}, 'подготовка не создаёт копий заранее')
+})
+
+test('P2-03: отказ main до старта не меняет DOM и вьюхи', async () => {
+  const calls = { reloads: [], removes: [] }
+  let exportCalls = 0
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    pinned: [{ id: 'p1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@one', mcpProject: '14544' }]
+  }, {
+    // План не подтверждён: main не отдаёт состав — запуск не начинается.
+    mcpExportPlan: async () => ({ ok: false, code: 'EXPORT_PLAN_FAILED' }),
+    mcpExport: async () => { exportCalls++; return { ok: true, files: [], chats: [], truncated: false, errors: [] } }
+  })
+  panel.state.activePinId = 'p1'
+  panel.state.pinViews = { p1: exportViewSpy('p1', calls) }
+  await panel.byId('mcp-export-run').onclick()
+  assert.equal(exportCalls, 0, 'до моста запуск не дошёл')
+  assert.deepEqual(calls.reloads, [])
+  assert.deepEqual(calls.removes, [])
+  assert.deepEqual(Object.keys(panel.state.pinViews), ['p1'], 'представление на месте')
+  assert.match(panel.byId('mcp-report').textContent, /Выгрузка недоступна/)
+})
+
+test('P2-03: отказ main на старте (устаревшая ревизия) не трогает вьюхи', async () => {
+  const calls = { reloads: [], removes: [] }
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    pinned: [{ id: 'p1', serviceId: 'max', url: 'https://web.max.ru/-1', mcpProject: '14544' }]
+  }, {
+    mcpExportPlan: async () => p102Plan({ pinIds: ['p1'], counts: { mm: 0, max: 1, tg: 0, ydx: 0 }, total: 1 }),
+    // main отклонил запуск после подтверждения плана.
+    mcpExport: async () => ({ ok: false, code: 'EXPORT_PLAN_STALE', plan: p102Plan({ revision: 'rev-2' }) })
+  })
+  panel.state.activePinId = 'p1'
+  panel.state.pinViews = { p1: exportViewSpy('p1', calls) }
+  await panel.byId('mcp-export-run').onclick()
+  assert.deepEqual(calls.reloads, [], 'активная вьюха не перезагружена отказом')
+  assert.deepEqual(calls.removes, [])
+  assert.deepEqual(panel.state.mcpExportViews || {}, {}, 'копии источников не создавались')
+  assert.match(panel.byId('mcp-report').textContent, /план обновлён/)
+})
+
+test('P2-03: в план DOM-источников входят только tg/max из подтверждённого плана', () => {
+  const state = {
+    cfg: {
+      pinned: [
+        { id: 'p1', serviceId: 'tg' },
+        { id: 'p2', serviceId: 'mm' },
+        { id: 'p3', serviceId: 'ydx' },
+        { id: 'p4', serviceId: 'max' }
+      ],
+      services: []
+    }
+  }
+  const ctx = sandbox(['mcpExportPlanPinIds', 'mcpExportDomService', 'mcpExportDomPinIds'], {
+    state, normalizeMcpPinIds: ids => Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id) : []
+  })
+  const plan = { ok: true, pinIds: ['p1', 'p2', 'p3', 'p4'] }
+  assert.deepEqual(Array.from(ctx.mcpExportPlanPinIds({}, plan)), ['p1', 'p2', 'p3', 'p4'])
+  assert.deepEqual(Array.from(ctx.mcpExportDomPinIds({}, plan)), ['p1', 'p4'], 'MM и YDX читаются коннектором — им DOM не нужен')
+  // Повтор не расширяет план: лишний pinId отбрасывается.
+  assert.deepEqual(Array.from(ctx.mcpExportPlanPinIds({ mode: 'pins', pinIds: ['p1', 'p9'] }, plan)), ['p1'])
+  assert.deepEqual(Array.from(ctx.mcpExportPlanPinIds({ mode: 'pins', pinIds: ['p9'] }, plan)), [])
+  // Пустой состав плана — тоже ответ: запрос его не расширяет.
+  assert.deepEqual(Array.from(ctx.mcpExportPlanPinIds({ mode: 'pins', pinIds: ['p1'] }, { ok: true, pinIds: [] })), [])
+  // Без подтверждённого плана готовить нечего.
+  assert.deepEqual(Array.from(ctx.mcpExportDomPinIds({}, null)), [])
+})
+
+test('P2-03: активный источник читается из отдельной короткоживущей вьюхи', () => {
+  const calls = { reloads: [], removes: [] }
+  const appended = []
+  const activeView = exportViewSpy('p1', calls)
+  const state = {
+    cfg: {
+      pinned: [{ id: 'p1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@one' }],
+      services: [{ id: 'tg', partition: 'persist:tg' }]
+    },
+    activePinId: 'p1',
+    pinViews: { p1: activeView },
+    mcpExportViews: {}
+  }
+  const created = []
+  const ctx = sandbox(
+    ['mcpExportPlanPinIds', 'mcpExportDomService', 'mcpExportSourceAllowed', 'mcpExportSourceView',
+      'mcpExportSourceAcquire', 'mcpExportSourceRelease', 'mcpExportSourceReleaseAll'],
+    {
+      state,
+      mcpConfirmedPlan: { ok: true, pinIds: ['p1'] },
+      normalizeMcpPinIds: ids => Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id) : [],
+      document: {
+        createElement(tag) {
+          const node = { tag, dataset: {}, attrs: {}, className: '', isConnected: true }
+          node.setAttribute = (key, value) => { node.attrs[key] = String(value) }
+          node.remove = () => { calls.removes.push('copy'); node.isConnected = false }
+          created.push(node)
+          return node
+        },
+        getElementById: id => id === 'chat-view-stack' ? { appendChild: node => appended.push(node) } : null
+      }
+    }
+  )
+  const copy = ctx.mcpExportSourceAcquire('p1')
+  assert.ok(copy, 'копия-источник создана')
+  assert.notEqual(copy, activeView, 'это отдельная вьюха, а не представление пользователя')
+  assert.equal(state.pinViews.p1, activeView, 'живое представление не подменено')
+  assert.deepEqual(calls.reloads, [], 'активный чат не перезагружается')
+  assert.equal(copy.attrs.src, 'https://web.telegram.org/k/#@one')
+  assert.equal(copy.attrs.partition, 'persist:tg')
+  assert.equal(copy.className, 'chat-webview')
+  assert.equal(/active/.test(copy.className), false, 'копия не показывается пользователю')
+  assert.deepEqual(appended, [copy])
+  // Повторный acquire возвращает ту же копию: вьюхи не плодятся.
+  assert.equal(ctx.mcpExportSourceAcquire('p1'), copy)
+  assert.equal(created.length, 1)
+  // MM в DOM не читается — источник не создаётся вовсе.
+  state.cfg.pinned.push({ id: 'p3', serviceId: 'mm', url: 'https://mm.example.test/team/channels/general' })
+  assert.equal(ctx.mcpExportSourceAcquire('p3'), null)
+  // Освобождение снимает только копию; живая вьюха остаётся.
+  assert.equal(ctx.mcpExportSourceRelease('p1'), true)
+  assert.deepEqual(calls.removes, ['copy'])
+  assert.equal(state.pinViews.p1, activeView)
+  assert.deepEqual(state.mcpExportViews, {})
+})
+
+test('P2-03: источник вне подтверждённого плана не готовится', () => {
+  const state = {
+    cfg: {
+      pinned: [
+        { id: 'p1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@one' },
+        { id: 'p2', serviceId: 'max', url: 'https://web.max.ru/-2' }
+      ],
+      services: [{ id: 'tg', partition: 'persist:tg' }, { id: 'max', partition: 'persist:max' }]
+    },
+    pinViews: {},
+    mcpExportViews: {}
+  }
+  const created = []
+  const ctx = sandbox(
+    ['mcpExportPlanPinIds', 'mcpExportDomService', 'mcpExportSourceAllowed', 'mcpExportSourceView',
+      'mcpExportSourceAcquire', 'mcpExportSourceRelease', 'mcpExportSourceReleaseAll'],
+    {
+      state,
+      mcpConfirmedPlan: { ok: true, pinIds: ['p1'] },
+      normalizeMcpPinIds: ids => Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id) : [],
+      document: {
+        createElement(tag) { created.push(tag); return { dataset: {}, className: '', isConnected: true, setAttribute() {}, remove() {} } },
+        getElementById: () => null
+      }
+    }
+  )
+  assert.ok(ctx.mcpExportSourceAcquire('p1'))
+  assert.equal(ctx.mcpExportSourceAcquire('p2'), null, 'пин вне плана не готовится')
+  assert.equal(created.length, 1)
+  assert.deepEqual(Object.keys(state.mcpExportViews), ['p1'])
+  assert.equal(ctx.mcpExportSourceReleaseAll(), 1)
+  assert.deepEqual(state.mcpExportViews, {})
 })
 
 test('MCP: отчёт по MAX без окна даёт ровно одну человеческую строку', async () => {
