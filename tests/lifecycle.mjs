@@ -163,9 +163,11 @@ function watchdogContext(pinBackgroundActive = false) {
   const time = clock(), pending = [], repairs = []
   const state = { cfg: { services: ['mm', 'tg', 'max', 'ydx'].map(id => ({ id, partition: 'fixture' })), pinned: [{ id: 'p', serviceId: 'tg', url: 'https://synthetic.invalid/p' }], columnCss: { tg: '.fixture{}' }, selectedPinId: 'p', pinBackgroundActive }, activePinId: 'p', pinViews: {}, lastUsed: {}, svcViews: { tg: {} } }
   let calls = 0, physical = 0, peak = 0, syncError = false
-  const ctx = context(['ensurePinView', 'destroyPinView', 'enqueueLoad', 'pumpPreload',
+  const ctx = context(['ensurePinView', 'destroyPinView', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob',
+    'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview', 'muteMessengerAudio',
     'cssProbeEntry', 'cssProbeDue', 'cssProbeRetryDelay', 'cssProbeFailed', 'cssProbeSweep', 'ensureCssProbe'], {
     ...time, state,
+    eventFastpathAttach() {}, eventFastpathDisarm() {},
     document: { getElementById: () => ({ appendChild() {} }), createElement: () => Object.assign(new EventNode(), {
       executeJavaScript(code) {
         assert.equal(code, '!!window.__chatHubCssTimer')
@@ -179,7 +181,7 @@ function watchdogContext(pinBackgroundActive = false) {
   })
   for (const line of source.match(/^const CSS_PROBE_[A-Z_]+ = .*$/gm) || []) vm.runInContext(line, ctx)
   vm.runInContext(source.match(/^const cssProbeController = .*$/m)[0], ctx)
-  vm.runInContext('const preloadQueue = []; let preloadBusy = false', ctx)
+  vm.runInContext(source.slice(source.indexOf('const preloadQueue = []'), source.indexOf('function enqueueLoad(')), ctx)
   const pin = { id: 'p', serviceId: 'tg', url: 'https://synthetic.invalid/p' }
   const view = ctx.ensurePinView(pin)
   // Один общий таймер: тик дергает его колбэк, а не отдельный __hubTimer вьюхи.
@@ -290,7 +292,7 @@ test('CSS watchdog: 100 create/destroy cycles release timers; late settlements c
 function queueContext() {
   const time = clock()
   const state = { pinViews: {}, lastUsed: {} }
-  const ctx = context(['enqueueLoad', 'pumpPreload', 'destroyPinView', 'trimPinViews'], { ...time, state })
+  const ctx = context(['enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'destroyPinView', 'trimPinViews', 'destroyHubWebview'], { ...time, state, eventFastpathDisarm() {} })
   vm.runInContext(source.match(/^function maxLiveViews\(\).*$/m)[0], ctx)
   vm.runInContext(source.slice(source.indexOf('const preloadQueue = []'), source.indexOf('function enqueueLoad(')), ctx)
   const add = id => {

@@ -582,8 +582,10 @@ ipcMain.handle('win:focused', event => {
 // Привязка guest↔сервис возникает ТОЛЬКО на did-attach-webview по точному
 // совпадению guest.session === session.fromPartition(service.partition)
 // (см. блок SERVICE_HOSTS): отказанные, неприкреплённые и неизвестные guests
-// в снимок не попадают. Рендерер не передаёт ни ID, ни PID, ни URL — канал
-// вызывается без аргументов.
+// в снимок не попадают. Дополнительно рендерер регистрирует РОЛЬ и ЭКЗЕМПЛЯР
+// уже привязанного guest (service / pin / export): это подсказка для выбора
+// жертвы, а не замена сервисной привязки. PID, URL и прочие данные гостя в
+// ответ не попадают.
 function selectMemoryKiB(record) {
   const memory = record.memory && typeof record.memory === 'object' ? record.memory : null
   if (!memory) return null
@@ -612,7 +614,12 @@ function serviceMemorySnapshot() {
   const kibByPid = serviceMetricKiBByPid()
   let totalKiB = 0
   for (const kib of kibByPid.values()) totalKiB += kib
-  const largestByService = new Map()
+  // Метрика привязана к конкретному экземпляру гостя, а не к «сервису
+  // целиком»: у одного мессенджера одновременно живут вкладка-сборщик,
+  // представления избранного и (во время выгрузки) короткоживущая копия.
+  // Наибольшее значение среди них больше не выдаётся за сервис.
+  const instances = []
+  const configuredServices = new Set((config.services || []).map(service => service && service.id).filter(Boolean))
   let guests = null
   try { guests = webContents.getAllWebContents() } catch { guests = null }
   if (Array.isArray(guests)) {
@@ -620,29 +627,66 @@ function serviceMemorySnapshot() {
       if (!guest || typeof guest !== 'object' || guest.isDestroyed?.()) continue
       if (guest.getType?.() !== 'webview') continue
       const serviceId = guestServiceIds.get(guest)
-      if (!serviceId) continue
+      if (!serviceId || !configuredServices.has(serviceId)) continue
       let pid = null
       try { pid = guest.getOSProcessId() } catch { continue }
       if (!Number.isInteger(pid) || pid <= 0) continue
       const kib = kibByPid.get(pid)
       if (typeof kib !== 'number') continue
-      if (!largestByService.has(serviceId) || kib > largestByService.get(serviceId)) largestByService.set(serviceId, kib)
+      const meta = guestInstances.get(guest)
+      const role = meta && (meta.role === 'service' || meta.role === 'pin' || meta.role === 'export') ? meta.role : 'unknown'
+      const instance = meta && typeof meta.instance === 'string' ? meta.instance : ''
+      instances.push({ id: serviceId, role, instance, memoryMiB: Math.floor(kib / 1024) })
     }
   }
-  const services = []
-  for (const service of config.services || []) {
-    const kib = largestByService.get(service.id)
-    if (typeof kib !== 'number') continue
-    services.push({ id: service.id, memoryMiB: Math.floor(kib / 1024) })
-  }
+  // Стабильный порядок: конфиг сервисов, затем роль и экземпляр. Так рендерер
+  // и тесты видят один и тот же снимок без зависимости от порядка вложений.
+  const serviceOrder = new Map()
+  for (const service of config.services || []) serviceOrder.set(service.id, serviceOrder.size)
+  instances.sort((a, b) => {
+    const sa = serviceOrder.has(a.id) ? serviceOrder.get(a.id) : Number.MAX_SAFE_INTEGER
+    const sb = serviceOrder.has(b.id) ? serviceOrder.get(b.id) : Number.MAX_SAFE_INTEGER
+    if (sa !== sb) return sa - sb
+    if (a.role !== b.role) return a.role < b.role ? -1 : 1
+    if (a.instance !== b.instance) return a.instance < b.instance ? -1 : 1
+    return a.memoryMiB - b.memoryMiB
+  })
   // только санированный снимок: без порогов, cooldown, видимости и команд
   // жизненного цикла; totalMiB суммирует те же выбранные per-process KiB
   // по всему дереву метрик независимо от привязки
-  return { services, totalMiB: Math.floor(totalKiB / 1024) }
+  return { instances, totalMiB: Math.floor(totalKiB / 1024) }
 }
 ipcMain.handle('service-memory:metrics', event => {
   requireShellSender(event)
   return serviceMemorySnapshot()
+})
+
+// Роль и экземпляр уже привязанного гостя. Регистрация принимается только от
+// окна-оболочки, только для существующего webview, который main уже связал с
+// настроенным сервисом и который вложен в эту же оболочку. Само описание
+// (role/instance) — подсказка для вытеснения, а не доверие к рендереру:
+// сервисную привязку по-прежнему определяет только совпадение сессии.
+const GUEST_INSTANCE_ROLES = new Set(['service', 'pin', 'export'])
+function sanitizeGuestInstance(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9:_-]{0,95}$/.test(value) ? value : ''
+}
+ipcMain.handle('webview:register', (event, payload) => {
+  requireShellSender(event)
+  if (!payload || typeof payload !== 'object') return false
+  const wcId = payload.webContentsId
+  if (!Number.isInteger(wcId) || wcId <= 0) return false
+  const role = GUEST_INSTANCE_ROLES.has(payload.role) ? payload.role : ''
+  const instance = sanitizeGuestInstance(payload.instance)
+  if (!role || !instance) return false
+  let guest = null
+  try { guest = webContents.fromId(wcId) } catch { guest = null }
+  if (!guest || typeof guest !== 'object' || guest.isDestroyed?.()) return false
+  if (guest.getType?.() !== 'webview') return false
+  if (!guestServiceIds.has(guest)) return false
+  const host = guestHostContents.get(guest)
+  if (!host || !shellContents.has(host)) return false
+  guestInstances.set(guest, { role, instance })
+  return true
 })
 
 // --- MCP-экспорт: каналы IPC, manifest и запуск моста ---
@@ -3285,6 +3329,10 @@ function isServiceProcessingUrl(contents, raw) {
 // PID и «заявления» сервисов никогда не используются — брошенное вложение
 // не может отравить следующего guest.
 const guestServiceIds = new WeakMap()       // guest webContents -> id настроенного сервиса
+// guest webContents -> { role, instance } из регистрации рендерера. Роль
+// описывает назначение экземпляра (сборщик / избранное / копия выгрузки),
+// а instance — конкретную вьюху, чтобы устаревший снимок не попал в новую.
+const guestInstances = new WeakMap()
 // guest webContents -> webContents окна-оболочки, в который он вложен.
 // Нужен для передачи ссылки в чужой раздел, если hostWebContents недоступен.
 const guestHostContents = new WeakMap()

@@ -38,6 +38,7 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
   const handlers = new Map(), notices = [], ready = [], windows = [], timers = []
   const appEvents = new Map()
   const contentsList = []
+  let contentsSeq = 0
   const metricsState = { value: opts.metrics === undefined ? [] : opts.metrics, reads: 0 }
   const shellUrl = pathToFileURL(path.join(root, 'index.html')).href
   // сессии мемоизированы по partition: session.fromPartition должен возвращать
@@ -55,6 +56,7 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
     constructor(type, url = 'about:blank') {
       this.contentsType = type
       this.contentsUrl = url
+      this.wcId = ++contentsSeq
       this.events = new Map()
       contentsList.push(this)
       emitApp('web-contents-created', {}, this)
@@ -96,7 +98,7 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
     dialog: { showErrorBox: (...args) => notices.push(args) },
     BrowserWindow: FakeWindow,
     session: { fromPartition: partitionSession },
-    webContents: { getAllWebContents: () => contentsList.slice(), fromId: () => null }
+    webContents: { getAllWebContents: () => contentsList.slice(), fromId: id => contentsList.find(c => c.wcId === id) || null }
   }
   const ctx = vm.createContext({
     require: n => n === 'electron' ? electron : n === 'fs' ? new Proxy(fs, { get: (o, k) => faults[k] || o[k] }) : n === 'path' ? path : n === 'url' ? { pathToFileURL } : n === 'os' ? require('os') : n === 'crypto' ? require('crypto') : n === 'child_process' ? childProcessStub : n === './guest-notification-policy' ? require('../guest-notification-policy') : (() => { throw Error(n) })(),
@@ -119,6 +121,12 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
     save: cfg => handlers.get('config:save')(event(), cfg),
     reload: () => vm.runInContext('loadConfig()', ctx),
     invoke: (name, ev, ...args) => handlers.get(name)(ev, ...args),
+    // Регистрация роли/экземпляра привязанного гостя — тем же shell-событием.
+    register: (guestOrId, role, instance) => handlers.get('webview:register')(event(), {
+      webContentsId: typeof guestOrId === 'number' ? guestOrId : guestOrId && guestOrId.wcId,
+      role,
+      instance
+    }),
     openShell: () => { vm.runInContext('createWindow()', ctx); return windows[windows.length - 1].webContents },
     metrics: () => handlers.get('service-memory:metrics')(event())
   }
@@ -136,12 +144,39 @@ function makeGuest(f, { pid = 0, url = 'about:blank', destroyed = false, throwPi
   return guest
 }
 
-function attachWebview(f, host, params, guest) {
+function attachWebview(f, host, params, guest, registration) {
   const ev = { prevented: false, preventDefault() { this.prevented = true } }
   const prefs = {}
   host.emit('will-attach-webview', ev, prefs, params)
-  if (!ev.prevented && guest !== undefined) host.emit('did-attach-webview', {}, guest)
+  if (!ev.prevented && guest !== undefined) {
+    host.emit('did-attach-webview', {}, guest)
+    // Рендерер сразу сообщает роль и экземпляр уже привязанного гостя.
+    if (registration !== false) {
+      const role = registration && registration.role ? registration.role : 'service'
+      const instance = registration && registration.instance ? registration.instance : 'instance:' + guest.wcId
+      f.register(guest, role, instance)
+    }
+  }
   return { ev, prefs }
+}
+
+function instancesOf(res) {
+  return Array.isArray(res && res.instances) ? res.instances : []
+}
+
+function instanceOf(res, id, role) {
+  return instancesOf(res).find(entry => entry.id === id && (!role || entry.role === role)) || null
+}
+
+function memoryOf(res, id, role) {
+  const entry = instanceOf(res, id, role)
+  return entry ? entry.memoryMiB : undefined
+}
+
+// Компактный вид без токена экземпляра: токен проверяется отдельно там, где
+// важна привязка к конкретной вьюхе.
+function compactInstances(res) {
+  return Array.from(instancesOf(res), entry => ({ id: entry.id, role: entry.role, memoryMiB: entry.memoryMiB }))
 }
 
 const good = JSON.stringify({ services: [], pinned: [], future: { nested: ['keep'] } })
@@ -316,8 +351,9 @@ test('main removes trusted-input IPC and keeps config theme focus diagnostics an
     'app:version', 'config:get', 'config:path', 'config:save',
     'diagnostics:telemost-connection', 'favorites:export', 'mcp:cancel', 'mcp:choose-dir',
     'mcp:connector-connect', 'mcp:connector-install', 'mcp:connector-status',
-    'mcp:export', 'mcp:export-status', 'mcp:open-dir', 'mcp:prefetch-progress', 'mcp:probe', 'service-memory:metrics',
-    'theme:set-source', 'win:focused'
+    'mcp:export', 'mcp:export-plan', 'mcp:export-settings', 'mcp:export-status',
+    'mcp:open-dir', 'mcp:prefetch-progress', 'mcp:probe', 'mcp:qa-tg-plan',
+    'service-memory:metrics', 'theme:set-source', 'webview:register', 'win:focused'
   ])
 })
 
@@ -344,6 +380,37 @@ test('service-memory:metrics rejects guest, shell subframe and foreign window se
   assert.throws(() => f.invoke('service-memory:metrics', foreignEvent), /Unauthorized IPC sender/)
   // отказ происходит до чтения метрик
   assert.equal(f.metricsReads(), 0)
+})
+
+test('webview:register accepts only a shell-owned bound guest with a valid role and instance', async t => {
+  const f = fixture(t, metricsServices)
+  const host = f.openShell()
+  f.setMetrics([record(100, 300)])
+  const guest = makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') })
+  attachWebview(f, host, MM, guest, false) // привязан, но роль ещё не зарегистрирована
+  const payload = { webContentsId: guest.wcId, role: 'pin', instance: 'pin:p1:9' }
+  const guestEvent = { sender: { getType: () => 'webview', getURL: () => 'https://mm.fixture.invalid/' } }
+  assert.throws(() => f.invoke('webview:register', guestEvent, payload), /Unauthorized IPC sender/)
+  const unregistered = f.metrics()
+  assert.deepEqual(compactInstances(unregistered), [{ id: 'mm', role: 'unknown', memoryMiB: 300 }])
+  assert.equal(instanceOf(unregistered, 'mm', 'unknown').instance, '', 'no role or instance is invented before registration')
+  assert.equal(f.register(guest, 'collector', 'collector:1'), false, 'unknown role rejected')
+  assert.equal(f.register(guest, 'pin', 'bad instance with spaces'), false, 'invalid instance rejected')
+  assert.equal(f.register(guest, 'pin', 'pin:p1:9'), true)
+  const res = f.metrics()
+  assert.deepEqual(compactInstances(res), [{ id: 'mm', role: 'pin', memoryMiB: 300 }])
+  assert.equal(instanceOf(res, 'mm', 'pin').instance, 'pin:p1:9')
+
+  // Непривязанный гость (сессия не совпадает) и уничтоженный гость не
+  // получают роль, даже если регистрация пришла из оболочки.
+  const unbound = makeGuest(f, { pid: 101, ses: { alien: 'SENTINEL-ALIEN-SESSION' } })
+  host.emit('did-attach-webview', {}, unbound)
+  assert.equal(f.register(unbound, 'service', 'service:mm:unbound'), false)
+  const destroyed = makeGuest(f, { pid: 102, destroyed: true, ses: f.sessionOf('persist:mm') })
+  host.emit('did-attach-webview', {}, destroyed)
+  assert.equal(f.register(destroyed, 'service', 'service:mm:destroyed'), false)
+  // Окно-оболочка само не является webview.
+  assert.equal(f.register(f.windows[0].webContents, 'service', 'service:window:1'), false)
 })
 
 /* ---------- политика will-attach-webview ---------- */
@@ -376,7 +443,7 @@ test('a guest is attributed only through exact main-owned session identity, neve
   // ассоциация определяется только совпадением guest.session, а не params
   attachWebview(f, host, TG, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
   const res = f.metrics()
-  assert.deepEqual(JSON.parse(JSON.stringify(res.services)), [{ id: 'mm', memoryMiB: 300 }])
+  assert.deepEqual(compactInstances(res), [{ id: 'mm', role: 'service', memoryMiB: 300 }])
   assert.equal(res.totalMiB, 1000)
 })
 
@@ -390,12 +457,12 @@ test('an abandoned validated attach never poisons the next real guest', async t 
   // следующий реальный guest — TG: брошенное вложение MM не должно связывать его с MM
   attachWebview(f, host, TG, makeGuest(f, { pid: 101, ses: f.sessionOf('persist:tg') }))
   let res = f.metrics()
-  assert.deepEqual(JSON.parse(JSON.stringify(res.services)), [{ id: 'tg', memoryMiB: 700 }])
+  assert.deepEqual(compactInstances(res), [{ id: 'tg', role: 'service', memoryMiB: 700 }])
   // и реальный guest MM после этого всё равно корректен
   attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
   res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 300)
-  assert.equal(res.services.find(s => s.id === 'tg').memoryMiB, 700)
+  assert.equal(memoryOf(res, 'mm'), 300)
+  assert.equal(memoryOf(res, 'tg'), 700)
   assert.equal(res.totalMiB, 1000)
 })
 
@@ -410,7 +477,7 @@ test('repeated abandoned attachments do not shift later associations', async t =
   // очередь из брошенных вложений не отравляет реального guest TG
   attachWebview(f, host, TG, makeGuest(f, { pid: 101, ses: f.sessionOf('persist:tg') }))
   const res = f.metrics()
-  assert.deepEqual(JSON.parse(JSON.stringify(res.services)), [{ id: 'tg', memoryMiB: 700 }])
+  assert.deepEqual(compactInstances(res), [{ id: 'tg', role: 'service', memoryMiB: 700 }])
   assert.equal(res.totalMiB, 1000)
 })
 
@@ -423,7 +490,7 @@ test('a guest without a session identity is safely omitted and never restarts me
   // сессия-объект, не совпадающая ни с одним настроенным сервисом
   attachWebview(f, host, TG, makeGuest(f, { pid: 101, ses: { alien: 'SENTINEL-ALIEN-SESSION' } }))
   const res = f.metrics()
-  assert.equal(JSON.stringify(res.services), '[]')
+  assert.equal(instancesOf(res).length, 0)
   // totalMiB агрегирует всё дерево метрик независимо от привязки
   assert.equal(res.totalMiB, 350)
   // одно чтение getAppMetrics на снимок: никакого «перезапуска» сборщика по догадке
@@ -437,7 +504,7 @@ test('an ambiguous session shared by two configured services leaves the guest un
   // два настроенных сервиса делят один partition — совпадение не единственно
   attachWebview(f, host, { src: 'https://mm.fixture.invalid/', partition: 'persist:mm' }, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
   const res = f.metrics()
-  assert.equal(JSON.stringify(res.services), '[]')
+  assert.equal(instancesOf(res).length, 0)
   assert.equal(res.totalMiB, 300)
 })
 
@@ -448,11 +515,11 @@ test('guest URLs titles and renderer-supplied claims never influence the associa
   // URL гостя указывает на MM, реальная сессия — TG: побеждает сессия, не URL
   attachWebview(f, host, MM, makeGuest(f, { pid: 101, url: 'https://mm.fixture.invalid/chat/mm', ses: f.sessionOf('persist:tg') }))
   let res = f.metrics()
-  assert.deepEqual(JSON.parse(JSON.stringify(res.services)), [{ id: 'tg', memoryMiB: 700 }])
+  assert.deepEqual(compactInstances(res), [{ id: 'tg', role: 'service', memoryMiB: 700 }])
   // рендерер не может протолкнуть свою ассоциацию аргументами канала
   const shellEvent = { sender: f.shellSender, senderFrame: f.shellFrame }
   res = f.invoke('service-memory:metrics', shellEvent, { serviceId: 'mm', pid: 100, partition: 'persist:mm' })
-  assert.deepEqual(JSON.parse(JSON.stringify(res.services)), [{ id: 'tg', memoryMiB: 700 }])
+  assert.deepEqual(compactInstances(res), [{ id: 'tg', role: 'service', memoryMiB: 700 }])
   assert.equal(res.totalMiB, 1000)
 })
 
@@ -479,22 +546,26 @@ test('denied unattached unknown or broken guests never appear in the snapshot', 
   const pending = attachWebview(f, host, MM)
   assert.equal(pending.ev.prevented, false)
   const res = f.metrics()
-  assert.equal(JSON.stringify(res.services), '[]')
+  assert.equal(instancesOf(res).length, 0)
   // totalMiB агрегирует всё дерево метрик независимо от привязки
   assert.equal(res.totalMiB, 3650)
 })
 
-test('a service reports the largest of its mapped guests exactly once', async t => {
+test('each mapped guest reports its own role and instance instead of a role-blind service maximum', async t => {
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(100, 300), record(101, 700), record(102, 50), record(7, 32)])
-  attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
-  attachWebview(f, host, MM, makeGuest(f, { pid: 101, ses: f.sessionOf('persist:mm') }))
-  attachWebview(f, host, TG, makeGuest(f, { pid: 102, ses: f.sessionOf('persist:tg') }))
+  attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }), { role: 'service', instance: 'service:mm:collector' })
+  attachWebview(f, host, MM, makeGuest(f, { pid: 101, ses: f.sessionOf('persist:mm') }), { role: 'pin', instance: 'pin:p1:1' })
+  attachWebview(f, host, TG, makeGuest(f, { pid: 102, ses: f.sessionOf('persist:tg') }), { role: 'service', instance: 'service:tg:collector' })
   const res = f.metrics()
-  assert.equal(res.services.length, 2)
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 700)
-  assert.equal(res.services.find(s => s.id === 'tg').memoryMiB, 50)
+  assert.deepEqual(compactInstances(res), [
+    { id: 'mm', role: 'pin', memoryMiB: 700 },
+    { id: 'mm', role: 'service', memoryMiB: 300 },
+    { id: 'tg', role: 'service', memoryMiB: 50 }
+  ])
+  assert.equal(instanceOf(res, 'mm', 'pin').instance, 'pin:p1:1')
+  assert.equal(instanceOf(res, 'mm', 'service').instance, 'service:mm:collector')
   assert.equal(res.totalMiB, 1082)
 })
 
@@ -503,12 +574,12 @@ test('a mapped guest disappears once its service leaves the config', async t => 
   const host = f.openShell()
   attachWebview(f, host, MM, makeGuest(f, { pid: 100, ses: f.sessionOf('persist:mm') }))
   f.setMetrics([record(100, 64), record(2, 32)])
-  assert.equal(f.metrics().services.length, 1)
+  assert.equal(instancesOf(f.metrics()).length, 1)
   const cfg = JSON.parse(JSON.stringify(f.get()))
   cfg.services = cfg.services.filter(s => s.id !== 'mm')
   assert.equal(await f.save(cfg), true)
   const res = f.metrics()
-  assert.equal(JSON.stringify(res.services), '[]')
+  assert.equal(instancesOf(res).length, 0)
   assert.equal(res.totalMiB, 96)
 })
 
@@ -518,12 +589,14 @@ test('metrics response carries exactly the sanitized shape and no identity', asy
   const f = fixture(t, metricsServices)
   const host = f.openShell()
   f.setMetrics([record(4242, 512), record(7, 50)])
-  attachWebview(f, host, MM, makeGuest(f, { pid: 4242, url: 'https://sentinel-url.example/private?token=1', ses: f.sessionOf('persist:mm') }))
+  attachWebview(f, host, MM, makeGuest(f, { pid: 4242, url: 'https://sentinel-url.example/private?token=1', ses: f.sessionOf('persist:mm') }), { role: 'service', instance: 'service:mm:1' })
   const res = f.metrics()
-  assert.deepEqual(Object.keys(res).sort(), ['services', 'totalMiB'])
-  for (const entry of res.services) {
-    assert.deepEqual(Object.keys(entry).sort(), ['id', 'memoryMiB'])
+  assert.deepEqual(Object.keys(res).sort(), ['instances', 'totalMiB'])
+  for (const entry of res.instances) {
+    assert.deepEqual(Object.keys(entry).sort(), ['id', 'instance', 'memoryMiB', 'role'])
     assert.equal(Number.isInteger(entry.memoryMiB), true)
+    assert.equal(entry.role, 'service')
+    assert.equal(entry.instance, 'service:mm:1')
   }
   assert.equal(Number.isInteger(res.totalMiB), true)
   const json = JSON.stringify(res)
@@ -542,11 +615,11 @@ test('KiB metric values report exact MiB with no factor-1024 underreporting', as
   // Electron MemoryInfo сообщает KiB: 262144 KiB — это 256 MiB, а не 0
   f.setMetrics([{ pid: 4242, type: 'Tab', memory: { workingSetSize: 256 * KIB } }, record(7, 1)])
   const res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 256)
+  assert.equal(memoryOf(res, 'mm'), 256)
   assert.equal(res.totalMiB, 257)
   // 1023 KiB — меньше одного MiB
   f.setMetrics([{ pid: 4242, type: 'Tab', memory: { workingSetSize: 1023 } }])
-  assert.equal(f.metrics().services.find(s => s.id === 'mm').memoryMiB, 0)
+  assert.equal(memoryOf(f.metrics(), 'mm'), 0)
   assert.equal(f.metrics().totalMiB, 0)
 })
 
@@ -561,9 +634,9 @@ test('privateBytes is preferred over workingSetSize and an exact zero is valid',
   ])
   const res = f.metrics()
   // privateBytes предпочтительнее workingSetSize
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 200)
+  assert.equal(memoryOf(res, 'mm'), 200)
   // ноль в privateBytes валиден: fallback на workingSetSize не выполняется
-  assert.equal(res.services.find(s => s.id === 'tg').memoryMiB, 0)
+  assert.equal(memoryOf(res, 'tg'), 0)
   // total суммирует те же выбранные значения, без второго выбора метрики
   assert.equal(res.totalMiB, 200)
 })
@@ -582,7 +655,7 @@ test('missing invalid or negative privateBytes falls back to workingSetSize and 
     record(106, 500, { memory: { privateBytes: Number.NaN, workingSetSize: Number.NaN } })
   ])
   const res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 100)
+  assert.equal(memoryOf(res, 'mm'), 100)
   // total суммирует те же выбранные per-process KiB: 100+200+300+400+50;
   // записи без единой валидной метрики (105, 106) ничего не изобретают
   assert.equal(res.totalMiB, 1050)
@@ -595,7 +668,7 @@ test('KiB amounts floor to integer MiB and prove the 1536/3072 thresholds exactl
   // на 1 KiB ниже порога рендерера 1536 MiB
   f.setMetrics([{ pid: 4242, type: 'Tab', memory: { workingSetSize: 1536 * KIB - 1 } }])
   let res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 1535)
+  assert.equal(memoryOf(res, 'mm'), 1535)
   assert.equal(res.totalMiB, 1535)
   // ровно порог рендерера 1536 MiB; второй процесс на 1536 MiB даёт ровно 3072 MiB
   f.setMetrics([
@@ -603,20 +676,20 @@ test('KiB amounts floor to integer MiB and prove the 1536/3072 thresholds exactl
     { pid: 8, type: 'GPU', memory: { workingSetSize: 1536 * KIB } }
   ])
   res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 1536)
+  assert.equal(memoryOf(res, 'mm'), 1536)
   assert.equal(res.totalMiB, 3072)
   // на 1 KiB ниже общего порога 3072 MiB
   f.setMetrics([{ pid: 9, type: 'Browser', memory: { workingSetSize: 3072 * KIB - 1 } }])
   res = f.metrics()
   assert.equal(res.totalMiB, 3071)
-  assert.equal(JSON.stringify(res.services), '[]')
+  assert.equal(instancesOf(res).length, 0)
   // два процесса по 1536 MiB без 1 KiB остаются ниже 3072 MiB
   f.setMetrics([
     { pid: 4242, type: 'Tab', memory: { workingSetSize: 1536 * KIB - 1 } },
     { pid: 10, type: 'Utility', memory: { workingSetSize: 1536 * KIB - 1 } }
   ])
   res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 1535)
+  assert.equal(memoryOf(res, 'mm'), 1535)
   assert.equal(res.totalMiB, 3071)
 })
 
@@ -626,7 +699,7 @@ test('duplicate PID records are counted once and never double the total', async 
   attachWebview(f, host, MM, makeGuest(f, { pid: 500, ses: f.sessionOf('persist:mm') }))
   f.setMetrics([record(500, 100), record(500, 900), record(600, 50)])
   let res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 100)
+  assert.equal(memoryOf(res, 'mm'), 100)
   assert.equal(res.totalMiB, 150)
   // первая выбранная запись закрепляет PID: privateBytes дубля не переигрывает выбор
   f.setMetrics([
@@ -635,7 +708,7 @@ test('duplicate PID records are counted once and never double the total', async 
     record(600, 50)
   ])
   res = f.metrics()
-  assert.equal(res.services.find(s => s.id === 'mm').memoryMiB, 100)
+  assert.equal(memoryOf(res, 'mm'), 100)
   assert.equal(res.totalMiB, 150)
 })
 
@@ -660,7 +733,8 @@ test('invalid negative or missing PID and memory records fabricate nothing', asy
     { pid: 700, type: 'Tab', memory: { workingSetSize: 64 * KIB } }
   ])
   const res = f.metrics()
-  assert.deepEqual(JSON.parse(JSON.stringify(res)), { services: [{ id: 'mm', memoryMiB: 64 }], totalMiB: 64 })
+  assert.deepEqual(compactInstances(res), [{ id: 'mm', role: 'service', memoryMiB: 64 }])
+  assert.equal(res.totalMiB, 64)
 })
 
 test('metrics stays a safe empty snapshot when getAppMetrics fails or returns junk', async t => {
@@ -670,7 +744,7 @@ test('metrics stays a safe empty snapshot when getAppMetrics fails or returns ju
   for (const junk of [() => { throw new Error('SENTINEL-METRICS-FAIL') }, undefined, 'SENTINEL-NOT-ARRAY', {}]) {
     f.setMetrics(junk)
     const res = f.metrics()
-    assert.deepEqual(JSON.parse(JSON.stringify(res)), { services: [], totalMiB: 0 })
+    assert.deepEqual(JSON.parse(JSON.stringify(res)), { instances: [], totalMiB: 0 })
   }
 })
 
@@ -691,11 +765,14 @@ test('preload removes trusted input and retains every non-input method including
   assert.deepEqual(Object.keys(exposedApi).sort(), [
     'configPath', 'favoritesExport', 'getConfig', 'getServiceMemoryMetrics', 'getVersion', 'isWinFocused',
     'mcpCancel', 'mcpChooseDir', 'mcpConnectorConnect', 'mcpConnectorInstall',
-    'mcpConnectorStatus', 'mcpExport', 'mcpExportStatus', 'mcpOpenDir', 'mcpPrefetchProgress', 'mcpProbe', 'onMcpProgress',
+    'mcpConnectorStatus', 'mcpExport', 'mcpExportPlan', 'mcpExportStatus',
+    'mcpOpenDir', 'mcpPrefetchProgress', 'mcpProbe', 'mcpQaTgPlan', 'mcpSaveExportSettings',
+    'onMcpProgress', 'onOpenService', 'registerWebviewInstance',
     'reportTelemostConnection', 'saveConfig', 'setThemeSource'
   ])
   assert.equal(typeof exposedApi.getServiceMemoryMetrics, 'function')
   assert.equal(exposedApi.getServiceMemoryMetrics.length, 0)
+  assert.equal(typeof exposedApi.registerWebviewInstance, 'function')
   // лишние аргументы рендерера не доходят до канала
   assert.equal(await exposedApi.getServiceMemoryMetrics('sentinel-arg', 42), 'SENTINEL-REPLY')
   assert.equal(calls.length, 1)

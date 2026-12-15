@@ -138,11 +138,11 @@ class Element {
     this.listeners.get(type).set(cb, options || {})
   }
   removeEventListener(type, cb) { this.listeners.get(type)?.delete(cb) }
-  emit(type, event) {
+  emit(type, ...args) {
     const handlers = [...(this.listeners.get(type) || [])]
     for (const [cb, opts] of handlers) {
       if (opts.once) this.removeEventListener(type, cb)
-      cb(event || {})
+      cb(...args)
     }
   }
   closest(selector) {
@@ -308,8 +308,14 @@ const CORE_FUNCTIONS = [
   'enqueueLoad', 'pumpPreload', 'maxLiveViews', 'destroyPinView', 'trimPinViews',
   'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig',
   'serviceMemoryPolicy', 'retireServiceView',
-  'recreateServiceView', 'serviceIdleTick', 'serviceIdleWatch',
-  'serviceMemoryGuardTick', 'serviceMemoryGuardWatch'
+  'recreateServiceView', 'replaceServiceView', 'serviceIdleTick', 'serviceIdleWatch',
+  'serviceMemoryGuardTick', 'serviceMemoryGuardWatch',
+  'muteMessengerAudio', 'createHubWebview', 'destroyHubWebview', 'nextHubViewInstance',
+  'registerHubWebviewInstance', 'preloadStatsState', 'preloadReasonStats',
+  'recordPreloadWait', 'preloadQueueStats', 'insertPreloadJob',
+  'guardMetricInstances', 'guardMemoryFor', 'guardPinCandidate',
+  'guardServiceCandidate', 'guardForeignPressure', 'mcpCollectionActive',
+  'ensurePinView'
 ]
 
 const CORE_CONSTS = [
@@ -318,7 +324,10 @@ const CORE_CONSTS = [
   'SERVICE_MEMORY_GUARD_POLL_MS',
   'SERVICE_MEMORY_GUARD_SINGLE_MIB',
   'SERVICE_MEMORY_GUARD_TOTAL_MIB',
-  'SERVICE_MEMORY_GUARD_COOLDOWN_MS'
+  'SERVICE_MEMORY_GUARD_COOLDOWN_MS',
+  'SERVICE_MEMORY_GUARD_ENTER_GRACE_MS',
+  'PRELOAD_REASON_USER',
+  'UNREAD_POLL_BASE_MS'
 ]
 
 function createEnv(options = {}) {
@@ -326,6 +335,9 @@ function createEnv(options = {}) {
   const content = doc.createElement('section')
   content.id = 'content'
   doc.body.appendChild(content)
+  const stack = doc.createElement('div')
+  stack.id = 'chat-view-stack'
+  doc.body.appendChild(stack)
   const timers = new Map()
   const intervals = new Map()
   const srcCalls = []
@@ -333,7 +345,12 @@ function createEnv(options = {}) {
   const pendingSaves = []
   const badges = []
   const metricsCalls = []
+  const registrations = []
+  const fastpathAttach = []
+  const fastpathDisarm = []
+  let metricsSource = options.metrics || null
   let timerSeq = 0
+  let webContentsSeq = 100
 
   const state = {
     cfg: {
@@ -376,7 +393,11 @@ function createEnv(options = {}) {
         isWinFocused: async () => true,
         getServiceMemoryMetrics: async () => {
           metricsCalls.push(1)
-          return options.metrics ? options.metrics() : null
+          return metricsSource ? metricsSource() : null
+        },
+        registerWebviewInstance: async payload => {
+          registrations.push(payload)
+          return true
         }
       },
       location: { reloaded: false, reload() { this.reloaded = true } }
@@ -403,12 +424,24 @@ function createEnv(options = {}) {
     toast() {}, renderChatList() {}, renderSvcRows() {}, renderCssRows() {}, renderZoomRows() {},
     renderPinRows() {}, initSettingsTabs() {}, localSelfcheck: () => [], buildSettings: () => {},
     sortFavoritesByActivity() {}, scheduleActSave() {}, setRowPreview() {},
+    initServiceOpenListener() {}, scheduleUnreadPolling() {}, wireYdxHide() {},
+    ensureCssProbe() {}, applyColumnTweaks() {},
+    trackGuestDocumentGeneration(view) { view.__chatHubNavigationEpoch = view.__chatHubNavigationEpoch || 0 },
+    eventFastpathAttach(serviceId, view) {
+      fastpathAttach.push([serviceId, view])
+      view.__hubFastpathWired = true
+      return true
+    },
+    eventFastpathDisarm(serviceId) { fastpathDisarm.push(serviceId); return true },
     confirm: () => false,
     runUnreadJob: options.runUnreadJob,
     __srcCalls: srcCalls,
     __saves: saves,
     __badges: badges,
     __metricsCalls: metricsCalls,
+    __registrations: registrations,
+    __fastpathAttach: fastpathAttach,
+    __fastpathDisarm: fastpathDisarm,
     __timersSize: () => timers.size
   })
 
@@ -418,7 +451,7 @@ function createEnv(options = {}) {
   }
   for (const name of CORE_FUNCTIONS) vm.runInContext(extractFunction(name), ctx)
   // module-level preload queue shared by the real enqueueLoad/pumpPreload
-  vm.runInContext('const preloadQueue = []\nlet preloadBusy = false', ctx)
+  vm.runInContext('const preloadQueue = []\nlet preloadBusy = false\nlet mcpExportRun = { running: false }', ctx)
 
   // Wrap webview.setAttribute after creation instead: patch createElement on doc.
   const createElement = doc.createElement
@@ -434,12 +467,21 @@ function createEnv(options = {}) {
       el.reload = () => { el.attributes.reloads = String((Number(el.attributes.reloads) || 0) + 1) }
       el.executeJavaScript = async () => ''
       el.getURL = () => el.attributes.src || ''
+      el.getWebContentsId = () => {
+        if (!el.__wcId) el.__wcId = ++webContentsSeq
+        return el.__wcId
+      }
+      el.setAudioMuted = () => {}
       el.insertCSS = () => {}
     }
     return el
   }
 
-  return { ctx, state, doc, content, srcCalls, saves, pendingSaves, badges, timers, intervals, metricsCalls }
+  return {
+    ctx, state, doc, content, srcCalls, saves, pendingSaves, badges, timers, intervals, metricsCalls,
+    registrations, fastpathAttach, fastpathDisarm,
+    setMetrics: fn => { metricsSource = fn }
+  }
 }
 
 async function flush(count = 40) {
@@ -544,6 +586,12 @@ test('throttling changes only webpreferences, including the Telegram healing rep
     assert.notEqual(tgAfter, tgBefore, 'healing replaced the Telegram view')
     assert.equal(tgAfter.getAttribute('webpreferences'), throttled ? null : 'backgroundThrottling=no', 'healing honours the runtime policy')
     assert.equal(tgAfter.getAttribute('partition'), 'persist:tg')
+    assert.equal(tgAfter.__hubRole, 'service', 'healing uses the common webview factory')
+    assert.equal(tgAfter.__hubFastpathWired, true, 'healing reattaches the event fast path')
+    const lastAttach = env.fastpathAttach[env.fastpathAttach.length - 1]
+    assert.equal(lastAttach[0], 'tg')
+    assert.equal(lastAttach[1], tgAfter, 'eventFastpathAttach received the replacement view')
+    assert.ok(env.fastpathDisarm.includes('tg'), 'the old Telegram fast path was disarmed')
     assert.equal(Object.keys(env.state.svcViews).length, 4, 'residency unchanged by healing')
     assert.equal(env.state.svcViews.mm, viewsBefore.mm)
     assert.equal(env.state.svcViews.max, viewsBefore.max)
@@ -687,12 +735,41 @@ test('a disabled guard makes no metrics request and registers no guard timer', a
   assert.equal(env.metricsCalls.length, 0, 'direct tick call still performs no request while disabled')
 })
 
+function serviceEntry(env, id, memoryMiB) {
+  const view = env.state.svcViews[id]
+  return { id, role: 'service', instance: view ? view.__hubInstance : '', memoryMiB }
+}
+
+function pinEntry(env, pinId, serviceId, memoryMiB) {
+  const view = env.state.pinViews[pinId]
+  return { id: serviceId, role: 'pin', instance: view ? view.__hubInstance : '', memoryMiB }
+}
+
+function ageServiceClocks(env) {
+  env.state.svcIdleAt = { mm: 1, tg: 1, max: 1, ydx: 1 }
+}
+
+function makePinView(env, pinId, options = {}) {
+  const view = {
+    __hubInstance: 'pin:' + pinId + ':manual',
+    isConnected: true,
+    classList: { contains: () => false },
+    removed: false,
+    remove() { this.removed = true; this.isConnected = false }
+  }
+  env.state.pinViews[pinId] = view
+  env.state.lastUsed[pinId] = options.lastUsed === undefined ? 1 : options.lastUsed
+  return view
+}
+
 test('an enabled guard registers one 30 s timer and skips a visible service even above the threshold', async () => {
-  const env = guardEnv({ metrics: () => ({ services: [{ id: 'mm', memoryMiB: 2000 }], totalMiB: 2100 }) })
+  const env = guardEnv()
   await startAll(env)
+  ageServiceClocks(env)
   assert.deepEqual(intervalHandlers(env, 30000).map(fn => fn.name), ['serviceMemoryGuardWatch'])
 
   env.doc.querySelector('section[data-tab="svc:mm"]').classList.add('visible')
+  env.setMetrics(() => ({ instances: [serviceEntry(env, 'mm', 2000)], totalMiB: 2100 }))
   const mm = env.state.svcViews.mm
   assert.equal(await env.ctx.serviceMemoryGuardTick(), null)
   assert.equal(env.state.svcViews.mm, mm, 'visible service never restarted')
@@ -700,15 +777,25 @@ test('an enabled guard registers one 30 s timer and skips a visible service even
 })
 
 test('the individual threshold restarts the largest eligible hidden service and recreates it immediately', async () => {
-  const env = guardEnv({ metrics: () => ({ services: [{ id: 'tg', memoryMiB: 1536 }, { id: 'mm', memoryMiB: 900 }], totalMiB: 2500 }) })
+  const env = guardEnv()
   await startAll(env)
+  ageServiceClocks(env)
   const tgBefore = env.state.svcViews.tg
+  const tgInstance = tgBefore.__hubInstance
   const srcBefore = env.srcCalls.length
+  env.setMetrics(() => ({
+    instances: [serviceEntry(env, 'tg', 1536), serviceEntry(env, 'mm', 900)],
+    totalMiB: 2500
+  }))
 
-  assert.equal(await env.ctx.serviceMemoryGuardTick(), 'tg')
+  const victim = await env.ctx.serviceMemoryGuardTick()
+  assert.equal(victim.role, 'service')
+  assert.equal(victim.id, 'tg')
+  assert.equal(victim.instance, tgInstance, 'metric is bound to the old instance')
   const tgAfter = env.state.svcViews.tg
   assert.notEqual(tgAfter, tgBefore, 'restarted, not left absent')
   assert.ok(tgAfter && tgAfter.isConnected, 'replacement is attached')
+  assert.equal(tgAfter.__hubRole, 'service')
   assert.equal(tgAfter.getAttribute('partition'), 'persist:tg')
   assert.equal(env.doc.querySelectorAll('section[data-tab="svc:tg"]').length, 1, 'exactly one tg section')
   assert.equal(env.doc.querySelectorAll('webview').length, 4)
@@ -718,47 +805,161 @@ test('the individual threshold restarts the largest eligible hidden service and 
 })
 
 test('the whole-app threshold selects at most one largest hidden victim; sub-threshold metrics do nothing', async () => {
-  const env = guardEnv({
-    metrics: () => ({
-      services: [{ id: 'mm', memoryMiB: 700 }, { id: 'max', memoryMiB: 400 }, { id: 'tg', memoryMiB: 950 }],
-      totalMiB: 3072
-    })
-  })
+  const env = guardEnv()
   await startAll(env)
+  ageServiceClocks(env)
+  env.setMetrics(() => ({
+    instances: [
+      serviceEntry(env, 'mm', 700),
+      serviceEntry(env, 'max', 400),
+      serviceEntry(env, 'tg', 950)
+    ],
+    totalMiB: 3072
+  }))
   const mm = env.state.svcViews.mm
   const max = env.state.svcViews.max
 
-  assert.equal(await env.ctx.serviceMemoryGuardTick(), 'tg', 'largest eligible hidden service chosen under the total threshold')
+  const victim = await env.ctx.serviceMemoryGuardTick()
+  assert.equal(victim.role, 'service')
+  assert.equal(victim.id, 'tg', 'largest eligible hidden service chosen under the total threshold')
   assert.equal(env.state.svcViews.mm, mm, 'only one victim')
   assert.equal(env.state.svcViews.max, max)
 
-  const calm = guardEnv({ metrics: () => ({ services: [{ id: 'mm', memoryMiB: 1535 }], totalMiB: 3071 }) })
+  const calm = guardEnv()
   await startAll(calm)
+  ageServiceClocks(calm)
+  calm.setMetrics(() => ({ instances: [serviceEntry(calm, 'mm', 1535)], totalMiB: 3071 }))
   const calmMm = calm.state.svcViews.mm
   assert.equal(await calm.ctx.serviceMemoryGuardTick(), null)
   assert.equal(calm.state.svcViews.mm, calmMm, 'below both thresholds nothing restarts')
 })
 
+test('memory pressure from an inactive favourite view evicts only that view, never the collector', async () => {
+  const pinned = [
+    { id: 'p1', serviceId: 'mm', url: 'https://mm.fixture.invalid/team/channels/a', title: 'A' },
+    { id: 'p2', serviceId: 'mm', url: 'https://mm.fixture.invalid/team/channels/b', title: 'B' }
+  ]
+  const env = guardEnv({ pinned })
+  await startAll(env)
+  ageServiceClocks(env)
+  const active = makePinView(env, 'p1', { lastUsed: 1 })
+  const inactive = makePinView(env, 'p2', { lastUsed: 1 })
+  env.state.activePinId = 'p1'
+  const serviceBefore = env.state.svcViews.mm
+  const srcBefore = env.srcCalls.length
+  env.setMetrics(() => ({
+    instances: [
+      pinEntry(env, 'p1', 'mm', 2200),
+      pinEntry(env, 'p2', 'mm', 1800),
+      serviceEntry(env, 'mm', 1900)
+    ],
+    totalMiB: 5900
+  }))
+
+  const victim = await env.ctx.serviceMemoryGuardTick()
+  assert.equal(victim.role, 'pin')
+  assert.equal(victim.id, 'p2', 'the inactive view is evicted even though the collector is also large')
+  assert.equal(inactive.removed, true, 'favourite view destroyed')
+  assert.equal(active.removed, false, 'the active chat document is never replaced')
+  assert.equal(env.state.svcViews.mm, serviceBefore, 'collector is not restarted')
+  assert.equal(env.srcCalls.length, srcBefore, 'no navigation caused by the pin eviction')
+  assert.equal(env.state.pinViews.p2, undefined)
+  assert.equal(env.state.pinViews.p1, active)
+})
+
+test('guard never replaces a document the user just entered or one used by an active collection', async () => {
+  const pinned = [{ id: 'p1', serviceId: 'mm', url: 'https://mm.fixture.invalid/team/channels/a', title: 'A' }]
+  const env = guardEnv({ pinned })
+  await startAll(env)
+  ageServiceClocks(env)
+  const pin = makePinView(env, 'p1', { lastUsed: Date.now() })
+  env.state.svcIdleAt = { mm: Date.now(), tg: Date.now(), max: Date.now(), ydx: Date.now() }
+  env.setMetrics(() => ({
+    instances: [pinEntry(env, 'p1', 'mm', 3000), serviceEntry(env, 'mm', 3000)],
+    totalMiB: 6000
+  }))
+
+  // Пользователь только что вошёл в чат: документ не заменяем.
+  assert.equal(await env.ctx.serviceMemoryGuardTick(), null)
+  assert.equal(pin.removed, false)
+
+  // Активный сбор читает документы: защита не вмешивается вообще, даже когда
+  // окна входа уже истекли.
+  env.state.lastUsed.p1 = 1
+  ageServiceClocks(env)
+  vm.runInContext('mcpExportRun.running = true', env.ctx)
+  assert.equal(await env.ctx.serviceMemoryGuardTick(), null)
+  assert.equal(pin.removed, false)
+  vm.runInContext('mcpExportRun.running = false', env.ctx)
+
+  // Только что открытая сервисная вкладка тоже защищена от перезапуска.
+  env.state.lastUsed.p1 = 1
+  env.state.svcIdleAt = { mm: Date.now(), tg: Date.now(), max: Date.now(), ydx: Date.now() }
+  const serviceBefore = env.state.svcViews.mm
+  env.state.pinViews = {}
+  env.setMetrics(() => ({ instances: [serviceEntry(env, 'mm', 3000)], totalMiB: 4000 }))
+  assert.equal(await env.ctx.serviceMemoryGuardTick(), null)
+  assert.equal(env.state.svcViews.mm, serviceBefore)
+})
+
+test('when no inactive favourite is evictable the guard may still restart a hidden collector', async () => {
+  const pinned = [{ id: 'p1', serviceId: 'mm', url: 'https://mm.fixture.invalid/team/channels/a', title: 'A' }]
+  const env = guardEnv({ pinned })
+  await startAll(env)
+  ageServiceClocks(env)
+  makePinView(env, 'p1', { lastUsed: Date.now() }) // only favourite is protected
+  env.state.activePinId = 'p1'
+  env.setMetrics(() => ({
+    instances: [pinEntry(env, 'p1', 'mm', 2500), serviceEntry(env, 'tg', 2000)],
+    totalMiB: 5000
+  }))
+  const tgBefore = env.state.svcViews.tg
+  const victim = await env.ctx.serviceMemoryGuardTick()
+  assert.equal(victim.role, 'service')
+  assert.equal(victim.id, 'tg')
+  assert.notEqual(env.state.svcViews.tg, tgBefore, 'fallback restart still works when favourites are protected')
+})
+
+test('metrics without a role or instance never choose a victim', async () => {
+  const env = guardEnv()
+  await startAll(env)
+  ageServiceClocks(env)
+  const mm = env.state.svcViews.mm
+  env.setMetrics(() => ({
+    instances: [{ id: 'mm', role: 'unknown', instance: '', memoryMiB: 3000 }],
+    totalMiB: 4000
+  }))
+  assert.equal(await env.ctx.serviceMemoryGuardTick(), null, 'role-less pressure is not attributed to a view')
+  assert.equal(env.state.svcViews.mm, mm)
+  assert.equal(env.metricsCalls.length, 1)
+})
+
 test('a stale metrics response is ignored when view identity or visibility changed meanwhile', async () => {
   const deferred = {}
   deferred.promise = new Promise(resolve => { deferred.resolve = resolve })
-  const env = guardEnv({ metrics: () => deferred.promise })
+  const env = guardEnv()
   await startAll(env)
+  ageServiceClocks(env)
+  env.setMetrics(() => deferred.promise)
+  const mmInstance = env.state.svcViews.mm.__hubInstance
 
   const pending = env.ctx.serviceMemoryGuardTick()
   env.ctx.retireServiceView('mm') // identity changed while the request was in flight
-  deferred.resolve({ services: [{ id: 'mm', memoryMiB: 3000 }], totalMiB: 4000 })
+  deferred.resolve({ instances: [{ id: 'mm', role: 'service', instance: mmInstance, memoryMiB: 3000 }], totalMiB: 4000 })
   assert.equal(await pending, null, 'stale victim ignored')
   assert.equal(env.state.svcViews.mm, undefined, 'no recreation for an absent view')
 
   const deferred2 = {}
   deferred2.promise = new Promise(resolve => { deferred2.resolve = resolve })
-  const env2 = guardEnv({ metrics: () => deferred2.promise })
+  const env2 = guardEnv()
   await startAll(env2)
+  ageServiceClocks(env2)
+  env2.setMetrics(() => deferred2.promise)
   const tg = env2.state.svcViews.tg
+  const tgInstance = tg.__hubInstance
   const pending2 = env2.ctx.serviceMemoryGuardTick()
   env2.doc.querySelector('section[data-tab="svc:tg"]').classList.add('visible') // became visible
-  deferred2.resolve({ services: [{ id: 'tg', memoryMiB: 3000 }], totalMiB: 3200 })
+  deferred2.resolve({ instances: [{ id: 'tg', role: 'service', instance: tgInstance, memoryMiB: 3000 }], totalMiB: 3200 })
   assert.equal(await pending2, null, 'stale visibility ignored')
   assert.equal(env2.state.svcViews.tg, tg)
 })
@@ -766,16 +967,22 @@ test('a stale metrics response is ignored when view identity or visibility chang
 test('the guard is single-flight and honours a 15 minute per-service cooldown', async () => {
   let release
   const deferred = new Promise(resolve => { release = resolve })
-  const env = guardEnv({ metrics: () => deferred })
+  const env = guardEnv()
   await startAll(env)
+  ageServiceClocks(env)
+  env.setMetrics(() => deferred)
+  const mmInstance = env.state.svcViews.mm.__hubInstance
   const first = env.ctx.serviceMemoryGuardTick()
   const second = await env.ctx.serviceMemoryGuardTick()
   assert.equal(second, null, 'no second concurrent request')
   assert.equal(env.metricsCalls.length, 1, 'single-flight')
-  release({ services: [{ id: 'mm', memoryMiB: 2000 }], totalMiB: 2100 })
-  assert.equal(await first, 'mm')
+  release({ instances: [{ id: 'mm', role: 'service', instance: mmInstance, memoryMiB: 2000 }], totalMiB: 2100 })
+  const victim = await first
+  assert.equal(victim.role, 'service')
+  assert.equal(victim.id, 'mm')
 
   const restarted = env.state.svcViews.mm
+  env.setMetrics(() => ({ instances: [serviceEntry(env, 'mm', 2000)], totalMiB: 2100 }))
   assert.equal(await env.ctx.serviceMemoryGuardTick(), null, 'cooldown blocks an immediate restart')
   assert.equal(env.state.svcViews.mm, restarted)
   assert.equal(env.metricsCalls.length, 2)
@@ -784,11 +991,12 @@ test('the guard is single-flight and honours a 15 minute per-service cooldown', 
 
 test('the guard keeps cached unread values byte-for-value across a restart', async () => {
   const env = guardEnv({
-    metrics: () => ({ services: [{ id: 'mm', memoryMiB: 1600 }], totalMiB: 1700 }),
     unreadTotals: { p1: { c: 5, m: 2 } },
     unreadTotalsAt: { p1: 111222 }
   })
   await startAll(env)
+  ageServiceClocks(env)
+  env.setMetrics(() => ({ instances: [serviceEntry(env, 'mm', 1600)], totalMiB: 1700 }))
   env.state.unreadDots = { p1: true }
   env.state.svcTabTotals = { mm: { t: 9, m: 1, partial: false } }
   const totals = JSON.stringify(env.state.unreadTotals)
@@ -796,7 +1004,8 @@ test('the guard keeps cached unread values byte-for-value across a restart', asy
   const dots = JSON.stringify(env.state.unreadDots)
   const tabs = JSON.stringify(env.state.svcTabTotals)
 
-  assert.equal(await env.ctx.serviceMemoryGuardTick(), 'mm')
+  const victim = await env.ctx.serviceMemoryGuardTick()
+  assert.equal(victim.role, 'service')
   assert.equal(JSON.stringify(env.state.unreadTotals), totals)
   assert.equal(JSON.stringify(env.state.unreadTotalsAt), at)
   assert.equal(JSON.stringify(env.state.unreadDots), dots)
@@ -805,14 +1014,100 @@ test('the guard keeps cached unread values byte-for-value across a restart', asy
 
 test('a hidden service with favourites may be restarted by the guard, and it comes back immediately', async () => {
   const env = guardEnv({
-    metrics: () => ({ services: [{ id: 'mm', memoryMiB: 1800 }], totalMiB: 1900 }),
     pinned: [{ id: 'p1', serviceId: 'mm', url: 'https://mm.fixture.invalid/team/channels/town-square', title: 'Fixture' }]
   })
   await startAll(env)
+  ageServiceClocks(env)
   const before = env.state.svcViews.mm
-  assert.equal(await env.ctx.serviceMemoryGuardTick(), 'mm')
+  env.setMetrics(() => ({ instances: [serviceEntry(env, 'mm', 1800)], totalMiB: 1900 }))
+  const victim = await env.ctx.serviceMemoryGuardTick()
+  assert.equal(victim.role, 'service')
   assert.notEqual(env.state.svcViews.mm, before)
   assert.ok(env.state.svcViews.mm.isConnected)
+})
+
+test('service and favourite views share the factory, role and instance registration', async () => {
+  const pinned = [{ id: 'p1', serviceId: 'mm', url: 'https://mm.fixture.invalid/team/channels/a', title: 'A' }]
+  const env = createEnv({ pinned })
+  await startAll(env)
+  const service = env.state.svcViews.mm
+  assert.equal(service.__hubRole, 'service')
+  assert.match(service.__hubInstance, /^service:mm:/)
+  assert.ok(env.registrations.some(item => item.role === 'service' && item.instance === service.__hubInstance),
+    'collector role and instance registered in main')
+
+  const pin = env.ctx.ensurePinView(env.state.cfg.pinned[0])
+  assert.ok(pin)
+  assert.equal(pin.__hubRole, 'pin')
+  assert.match(pin.__hubInstance, /^pin:p1:/)
+  assert.notEqual(pin.__hubInstance, service.__hubInstance)
+  assert.equal(pin.getAttribute('partition'), 'persist:mm')
+  assert.ok(env.registrations.some(item => item.role === 'pin' && item.instance === pin.__hubInstance),
+    'favourite role and instance registered in main')
+
+  env.ctx.destroyPinView('p1', pin)
+  assert.equal(pin.isConnected, false, 'common destroy path detached the favourite view')
+  assert.equal(pin.__hubInstance, '', 'destroyed instance can never match a stale metric')
+  assert.equal(env.state.pinViews.p1, undefined)
+})
+
+test('a main-frame load failure releases the queue and the failed view may retry', async () => {
+  const env = createEnv()
+  await env.ctx.init()
+  assert.equal(vm.runInContext('preloadBusy', env.ctx), true)
+  assert.equal(vm.runInContext('preloadQueue.length', env.ctx), 3)
+  const mm = env.state.svcViews.mm
+
+  // Ошибка подфрейма/подресурса не завершает загрузку главного документа.
+  mm.emit('did-fail-load', {}, -3, 'ERR_ABORTED', SERVICES[0].url, false)
+  assert.equal(vm.runInContext('preloadBusy', env.ctx), true, 'subframe failure keeps the loader')
+
+  mm.emit('did-fail-load', {}, -2, 'ERR_FAILED', SERVICES[0].url, true)
+  await flush()
+  assert.equal(vm.runInContext('preloadBusy', env.ctx), true, 'the next queued service starts immediately')
+  assert.equal(env.state.svcViews.tg.dataset.loadedSrc, 'https://web.telegram.org/k/', 'queue advanced to Telegram')
+  assert.equal(mm.dataset.loadedSrc, undefined, 'failed URL is not marked as loaded, so a retry is possible')
+  assert.equal(vm.runInContext('preloadQueue.length', env.ctx), 2)
+  const stats = env.ctx.preloadQueueStats()
+  assert.equal(stats.failed, 1)
+  assert.equal(stats.started, 2)
+  assert.equal(stats.enqueued, 4)
+})
+
+test('an explicit user open jumps ahead of background preloads, keeps its deep link and records wait metrics', async () => {
+  const env = createEnv()
+  await env.ctx.init()
+  assert.equal(vm.runInContext('preloadBusy', env.ctx), true)
+  env.ctx.activateTab('svc:max')
+  await flush()
+
+  const queued = vm.runInContext('preloadQueue.map(job => ({ id: job.wv.__hubServiceId, priority: job.priority, reason: job.reason, url: job.url }))', env.ctx)
+  assert.equal(queued[0].id, 'max', 'user-opened tab is first in the queue')
+  assert.equal(queued[0].priority, 0)
+  assert.equal(queued[0].reason, 'user')
+  assert.equal(env.ctx.preloadQueueStats().byReason.user.enqueued, 1, 'user priority has its own metric')
+
+  const srcBefore = env.srcCalls.length
+  env.state.svcViews.mm.emit('dom-ready')
+  await flush()
+  assert.equal(env.srcCalls.length, srcBefore + 1)
+  assert.equal(env.srcCalls[env.srcCalls.length - 1], SERVICES[2].url, 'max starts before the earlier background jobs')
+  const after = env.ctx.preloadQueueStats()
+  assert.equal(after.started, 2)
+  assert.ok(after.byReason.user.waitCount >= 1, 'wait time of the user job is recorded')
+  assert.ok(after.waitMaxMs >= 0)
+
+  // Явное открытие Telegram с глубокой ссылкой обновляет уже стоящий в
+  // очереди адрес, а не оставляет отложенный корень сервиса.
+  const env2 = createEnv()
+  await env2.ctx.init()
+  env2.state.svcViews.tg.__hubPendingUrl = 'https://web.telegram.org/k/#@fixture_chat'
+  env2.ctx.activateTab('svc:tg')
+  await flush()
+  const queued2 = vm.runInContext('preloadQueue.map(job => ({ id: job.wv.__hubServiceId, url: job.url, reason: job.reason }))', env2.ctx)
+  assert.equal(queued2[0].id, 'tg')
+  assert.equal(queued2[0].reason, 'user')
+  assert.equal(queued2[0].url, 'https://web.telegram.org/k/#@fixture_chat')
 })
 
 test('no forceful renderer crash or invented metrics fallback is used', () => {
@@ -827,7 +1122,7 @@ test('no forceful renderer crash or invented metrics fallback is used', () => {
 
 function settingsEnv(flags = {}) {
   const env = memoryPolicy(flags)
-  loadExtra(env.ctx, ['buildSettings', 'initSettingsTabs'])
+  loadExtra(env.ctx, ['buildSettings', 'initSettingsTabs', 'saveSettingFrom', 'showSettingStatus', 'clearSettingStatus', 'configWriteErrorText'])
   const sec = env.doc.createElement('section')
   sec.dataset.tab = 'settings'
   env.content.appendChild(sec)
@@ -846,7 +1141,7 @@ const MEMORY_PANE_COPY = {
   idleLabel: 'Закрывать мессенджеры без избранных чатов через 15 минут',
   idleHelp: 'Если у мессенджера есть хотя бы один избранный чат, он остаётся открытым, поэтому «Сборная» продолжает получать свежие обновления. Мессенджер без избранных чатов откроется снова при выборе его вкладки. Изменение вступит в силу после «Сохранить и перезапустить».',
   guardLabel: 'Перезапускать вкладку мессенджера, если она заняла слишком много памяти',
-  guardHelp: 'Пороги: 1,5 ГиБ для одной вкладки мессенджера или 3 ГиБ для всего ChatHub. Видимый мессенджер не перезапускается. Фоновый может перезагружаться несколько секунд, а неотправленный черновик может быть потерян. Сборщик автоматически переподключится, и обновление избранного продолжится. Изменение вступит в силу после «Сохранить и перезапустить».'
+  guardHelp: 'Пороги: 1,5 ГиБ для одной вкладки мессенджера или 3 ГиБ для всего ChatHub. Сначала закрываются неактивные представления избранного; если закрывать нечего, скрытая вкладка мессенджера перезапускается. Видимый мессенджер и открытый чат не заменяются. Фоновая вкладка может перезагружаться несколько секунд, а неотправленный черновик может быть потерян. Сборщик автоматически переподключится, и обновление избранного продолжится. Изменение вступит в силу после «Сохранить и перезапустить».'
 }
 
 const CONTROLS = [
@@ -935,7 +1230,8 @@ test('each control persists independently and never changes the current lifecycl
     assert.equal(saved[key], true, 'flag persisted: ' + key)
     for (const [, other] of CONTROLS) {
       if (other === key) continue
-      assert.equal(saved[other], before[other] === true, 'other flags untouched: ' + other)
+      const savedOther = Object.prototype.hasOwnProperty.call(saved, other) ? saved[other] : before[other]
+      assert.equal(savedOther === true, before[other] === true, 'other flags untouched: ' + other)
     }
     assert.equal(env.state.cfg[key], true)
 

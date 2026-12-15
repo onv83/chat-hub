@@ -412,7 +412,7 @@ async function init() {
     if (!document.querySelector('section[data-tab="' + id + '"]')) {
       document.getElementById('content').appendChild(buildSection(id, true))
       // Очередь отбрасывает отсоединённые webview: сначала добавляем секцию в DOM.
-      enqueueLoad(state.svcViews[svc.id], initialSvcUrl(svc))
+      enqueueLoad(state.svcViews[svc.id], initialSvcUrl(svc), { reason: 'startup' })
     }
   }
   document.addEventListener('click', (e) => { if (!e.target.closest('.fav-menu-wrap')) closeAllFavMenus() })
@@ -468,25 +468,13 @@ async function init() {
           if (tgHealVisibleEmpty < 10) return
         } else tgHealVisibleEmpty = 0
         if (tgHealTries >= 3) return
+        // Активный сбор читает живой документ Telegram: не заменяем его.
+        if (mcpCollectionActive()) return
         tgHealTries++
-        const sec = wv.parentElement
-        if (!svc || !sec || state.svcViews.tg !== wv || wv.isConnected === false) return
-        const nv = document.createElement('webview')
-        nv.setAttribute('partition', svc.partition)
-        muteMessengerAudio(nv)
-        nv.setAttribute('allowpopups', '')
-        if (!(state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling)) nv.setAttribute('webpreferences', 'backgroundThrottling=no')
-        nv.className = wv.className
-        state.svcViews.tg = nv
-        wv.remove()
-        sec.appendChild(nv)
-        nv.setAttribute('src', initialSvcUrl(svc))
-        nv.addEventListener('dom-ready', () => { captureSvcIcon('tg', nv); updateSvcBar('tg') })
-        nv.addEventListener('did-navigate-in-page', () => updateSvcBar('tg'))
-        nv.addEventListener('page-title-updated', () => setTimeout(() => updateSvcBar('tg'), 400))
-        nv.addEventListener('dom-ready', () => {
-          nv.executeJavaScript('document.querySelectorAll(".row-clickable").length').then(r => { if (r) tgHealTries = 0 }).catch(() => {})
-        })
+        // Общий путь замены: buildSection заново вешает mute, поколение
+        // документа и eventFastpathAttach. Раньше здесь собирался webview
+        // вручную, и событийный быстрый путь после лечения терялся.
+        replaceServiceView('tg')
       }).catch(() => {})
     } catch (e) {}
   }, 20000)
@@ -1041,7 +1029,7 @@ function activateTab(id) {
   // и живёт ровно до этой постановки в очередь.
   const pendingUrl = wv && wv.__hubPendingUrl
   if (wv && pendingUrl) delete wv.__hubPendingUrl
-  if (svc && wv && !built && !wv.dataset.loadedSrc) enqueueLoad(wv, pendingUrl || initialSvcUrl(svc), true)
+  if (svc && wv && !built && !wv.dataset.loadedSrc) enqueueLoad(wv, pendingUrl || initialSvcUrl(svc), { reason: 'user', priority: 'user' })
   // «Сборная» и «Настройки» — это только выбор вкладки, а не безопасный простой:
   // сервисные вьюхи здесь не выгружаются (это делает лишь таймер простоя).
   if (id === 'settings') { state.settingsActive = true; buildSettings(sec) }
@@ -1076,6 +1064,9 @@ const SERVICE_MEMORY_GUARD_POLL_MS = 30000
 const SERVICE_MEMORY_GUARD_SINGLE_MIB = 1536
 const SERVICE_MEMORY_GUARD_TOTAL_MIB = 3072
 const SERVICE_MEMORY_GUARD_COOLDOWN_MS = 900000
+// Только что открытую вкладку/чат не заменяем: пользователь входит в документ,
+// а сборщик мог ещё не отдать первый скан.
+const SERVICE_MEMORY_GUARD_ENTER_GRACE_MS = 60000
 
 // Снимок неизменяем: даже если state.cfg поменяют до перезапуска, поведение
 // останется тем, каким было на старте.
@@ -1090,21 +1081,17 @@ function markServiceTabOpened(svcId) {
   state.svcIdleAt[svcId] = Date.now()
 }
 
-// Снять сервисную вьюху: убрать работу из очереди, закрыть активный загрузчик,
-// сделать устаревшие колбэки инертными, убрать только свою секцию и запись
-// состояния. Кэши непрочитанных не трогаются.
+// Снять сервисную вьюху: общий путь уничтожения webview плюс удаление только
+// своей секции и записи состояния. Кэши непрочитанных не трогаются.
 function retireServiceView(svcId) {
   const wv = state.svcViews[svcId]
   if (!wv) return null
   const sec = wv.parentElement
-  for (let i = preloadQueue.length - 1; i >= 0; i--) {
-    if (preloadQueue[i].wv === wv) preloadQueue.splice(i, 1)
-  }
-  state.svcRetireDepth = (state.svcRetireDepth || 0) + 1
-  try { if (typeof wv.__hubPreloadDone === 'function') wv.__hubPreloadDone() } catch (e) {} finally { state.svcRetireDepth -= 1 }
+  destroyHubWebview(wv)
   delete state.svcViews[svcId]
-  if (typeof eventFastpathDisarm === 'function') eventFastpathDisarm(svcId)
-  try { wv.remove() } catch (e) {}
+  if (typeof eventFastpathDisarm === 'function') {
+    try { eventFastpathDisarm(svcId) } catch (e) {}
+  }
   if (sec && sec.dataset && sec.dataset.tab === 'svc:' + svcId) {
     try { sec.remove() } catch (e) {}
   }
@@ -1124,8 +1111,24 @@ function recreateServiceView(svcId) {
   const sec = buildSection('svc:' + svcId, true)
   content.appendChild(sec)
   const wv = state.svcViews[svcId]
-  if (wv) enqueueLoad(wv, initialSvcUrl(svc))
+  if (wv) enqueueLoad(wv, initialSvcUrl(svc), { reason: 'heal' })
   return wv || null
+}
+
+// Общая замена сервисной вкладки: старый документ снимается тем же путём, что
+// и выгрузка, новый создаётся buildSection (mute, fastpath, поколение DOM).
+// Используется защитой памяти и лечением пустого Telegram.
+function replaceServiceView(svcId) {
+  if (!state.svcViews[svcId]) return null
+  state.svcRetireDepth = (state.svcRetireDepth || 0) + 1
+  try {
+    retireServiceView(svcId)
+    recreateServiceView(svcId)
+  } finally {
+    state.svcRetireDepth -= 1
+  }
+  if (!state.svcRetireDepth) pumpPreload()
+  return state.svcViews[svcId] || null
 }
 
 // Простой: закрываем только скрытый сервис без единого избранного чата, у
@@ -1159,48 +1162,231 @@ function serviceIdleWatch() {
   try { serviceIdleTick() } catch (e) {}
 }
 
-// Защита памяти: перезапускаем одну самую тяжёлую скрытую вкладку и сразу
-// создаём её заново — сборщик переподключится сам, вкладка не останется пустой.
+// Активный сбор (MCP-выгрузка) читает живые документы: менять их под ним
+// нельзя — ни представления избранного, ни вкладки-сборщики.
+function mcpCollectionActive() {
+  try {
+    return !!(typeof mcpExportRun !== 'undefined' && mcpExportRun && mcpExportRun.running)
+  } catch (e) { return false }
+}
+
+// Снимок main: массив экземпляров с ролью и токеном. Старый ответ без
+// instances не используется — без роли нельзя безопасно выбрать жертву.
+function guardMetricInstances(metrics) {
+  if (!metrics || typeof metrics !== 'object') return []
+  return Array.isArray(metrics.instances) ? metrics.instances : []
+}
+
+// Память конкретного экземпляра (id сервиса + роль + токен). Один экземпляр —
+// одна запись; несколько записей одного токена берут максимум, не сумму.
+function guardMemoryFor(entries, serviceId, role, instance) {
+  if (!instance) return null
+  let best = null
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue
+    if (entry.id !== serviceId || entry.role !== role || entry.instance !== instance) continue
+    const mem = Number(entry.memoryMiB)
+    if (!Number.isFinite(mem) || mem <= 0) continue
+    best = best === null ? mem : Math.max(best, mem)
+  }
+  return best
+}
+
+// Первый кандидат защиты — неактивное представление избранного. Активный чат,
+// только что открытый и недавно уже вытесненный не трогаем.
+function guardPinCandidate(entries, total, now) {
+  const overTotal = total >= SERVICE_MEMORY_GUARD_TOTAL_MIB
+  const pins = new Map()
+  for (const pin of ((state.cfg && state.cfg.pinned) || [])) if (pin && pin.id) pins.set(pin.id, pin)
+  let victim = null
+  for (const [pinId, view] of Object.entries(state.pinViews || {})) {
+    if (!view || view.isConnected === false) continue
+    const pin = pins.get(pinId)
+    if (!pin || !pin.serviceId) continue
+    if (pinId === state.activePinId) continue
+    if (view.classList && view.classList.contains('active')) continue
+    const openedAt = Number((state.lastUsed || {})[pinId]) || 0
+    if (now - openedAt < SERVICE_MEMORY_GUARD_ENTER_GRACE_MS) continue
+    const cooldownKey = 'pin:' + pinId
+    if (now - (state.svcGuardCooldown[cooldownKey] || 0) < SERVICE_MEMORY_GUARD_COOLDOWN_MS) continue
+    const mem = guardMemoryFor(entries, pin.serviceId, 'pin', view.__hubInstance)
+    if (mem === null) continue
+    if (mem < SERVICE_MEMORY_GUARD_SINGLE_MIB && !overTotal) continue
+    if (!victim || mem > victim.memoryMiB ||
+        (mem === victim.memoryMiB && openedAt < victim.openedAt)) {
+      victim = { role: 'pin', id: pinId, serviceId: pin.serviceId, instance: view.__hubInstance, memoryMiB: mem, openedAt }
+    }
+  }
+  return victim
+}
+
+// Запасной кандидат — скрытая сервисная вкладка. Видимую и только что
+// открытую не заменяем; cooldown не даёт крутить один и тот же документ.
+function guardServiceCandidate(entries, total, now) {
+  const overTotal = total >= SERVICE_MEMORY_GUARD_TOTAL_MIB
+  let victim = null
+  for (const [serviceId, view] of Object.entries(state.svcViews || {})) {
+    if (!view || view.isConnected !== true) continue
+    const pane = document.querySelector('section[data-tab="svc:' + serviceId + '"]')
+    if (pane && pane.classList.contains('visible')) continue
+    const openedAt = Number((state.svcIdleAt || {})[serviceId]) || 0
+    if (now - openedAt < SERVICE_MEMORY_GUARD_ENTER_GRACE_MS) continue
+    if (now - (state.svcGuardCooldown[serviceId] || 0) < SERVICE_MEMORY_GUARD_COOLDOWN_MS) continue
+    const mem = guardMemoryFor(entries, serviceId, 'service', view.__hubInstance)
+    if (mem === null) continue
+    if (mem < SERVICE_MEMORY_GUARD_SINGLE_MIB && !overTotal) continue
+    if (!victim || mem > victim.memoryMiB) {
+      victim = { role: 'service', id: serviceId, instance: view.__hubInstance, memoryMiB: mem, openedAt }
+    }
+  }
+  return victim
+}
+
+// Давление может исходить от гостя без роли (старый/чужой экземпляр). Если он
+// не меньше сервисного кандидата, перезапуск сборщика ничего не докажет —
+// лучше подождать следующего снимка, чем жертвовать сборщиком по догадке.
+function guardForeignPressure(entries, candidateMemoryMiB) {
+  const floor = Math.max(SERVICE_MEMORY_GUARD_SINGLE_MIB, Number(candidateMemoryMiB) || 0)
+  return entries.some(entry => {
+    if (!entry || typeof entry !== 'object') return false
+    if (entry.role === 'service' || entry.role === 'pin') return false
+    const mem = Number(entry.memoryMiB)
+    return Number.isFinite(mem) && mem >= floor
+  })
+}
+
+// Защита памяти: сначала вытесняем неактивное представление избранного —
+// его закрытие не трогает сборщик, а чат загрузится при следующем открытии.
+// Сборщик перезапускаем только когда вытеснять избранное нечего и порог
+// превышен именно его экземпляром. Активный сбор и вход пользователя
+// (видимая вкладка, активный/только что открытый чат) не заменяются.
 async function serviceMemoryGuardTick() {
   if (!serviceMemoryPolicy().memoryGuard) return null
+  if (mcpCollectionActive()) return null
   if (typeof (window.hub && window.hub.getServiceMemoryMetrics) !== 'function') return null
   if (state.svcGuardBusy) return null
   state.svcGuardBusy = true
   let metrics = null
   try { metrics = await window.hub.getServiceMemoryMetrics() } catch (e) { metrics = null } finally { state.svcGuardBusy = false }
-  if (!metrics || !Array.isArray(metrics.services)) return null
+  const entries = guardMetricInstances(metrics)
+  if (!entries.length) return null
   const total = Number(metrics.totalMiB) || 0
   const now = Date.now()
   if (!state.svcGuardCooldown) state.svcGuardCooldown = {}
-  let victim = null
-  // Ответ мог устареть: кандидат проверяется по ТЕКУЩЕМУ состоянию вьюхи.
-  for (const entry of metrics.services) {
-    const id = entry && entry.id
-    const mem = Number(entry && entry.memoryMiB)
-    if (!id || !isFinite(mem) || mem <= 0) continue
-    const wv = state.svcViews[id]
-    if (!wv || wv.isConnected !== true) continue
-    const pane = document.querySelector('section[data-tab="svc:' + id + '"]')
-    if (pane && pane.classList.contains('visible')) continue
-    if (now - (state.svcGuardCooldown[id] || 0) < SERVICE_MEMORY_GUARD_COOLDOWN_MS) continue
-    if (!victim || mem > victim.mem) victim = { id, mem }
+
+  // 1. Неактивное избранное: самая тяжёлая вьюха среди незащищённых.
+  const pinVictim = guardPinCandidate(entries, total, now)
+  if (pinVictim) {
+    const view = state.pinViews[pinVictim.id]
+    if (!view || view.__hubInstance !== pinVictim.instance) return null
+    state.svcGuardCooldown['pin:' + pinVictim.id] = now
+    destroyPinView(pinVictim.id, view)
+    if (!state.svcRetireDepth) pumpPreload()
+    return { role: 'pin', id: pinVictim.id, instance: pinVictim.instance, memoryMiB: pinVictim.memoryMiB }
   }
-  if (!victim) return null
-  if (victim.mem < SERVICE_MEMORY_GUARD_SINGLE_MIB && total < SERVICE_MEMORY_GUARD_TOTAL_MIB) return null
-  state.svcGuardCooldown[victim.id] = now
-  state.svcRetireDepth = (state.svcRetireDepth || 0) + 1
-  try {
-    retireServiceView(victim.id)
-    recreateServiceView(victim.id)
-  } finally {
-    state.svcRetireDepth -= 1
-  }
-  if (!state.svcRetireDepth) pumpPreload()
-  return victim.id
+
+  // 2. Только если избранное защищено/отсутствует — скрытый сборщик.
+  const serviceVictim = guardServiceCandidate(entries, total, now)
+  if (!serviceVictim) return null
+  if (total < SERVICE_MEMORY_GUARD_TOTAL_MIB && serviceVictim.memoryMiB < SERVICE_MEMORY_GUARD_SINGLE_MIB) return null
+  if (guardForeignPressure(entries, serviceVictim.memoryMiB)) return null
+  const activeView = state.svcViews[serviceVictim.id]
+  if (!activeView || activeView.__hubInstance !== serviceVictim.instance) return null
+  state.svcGuardCooldown[serviceVictim.id] = now
+  replaceServiceView(serviceVictim.id)
+  return { role: 'service', id: serviceVictim.id, instance: serviceVictim.instance, memoryMiB: serviceVictim.memoryMiB }
 }
 
 function serviceMemoryGuardWatch() {
   try { serviceMemoryGuardTick().catch(() => {}) } catch (e) {}
+}
+
+/* ---------- единая фабрика webview ----------
+   Все живые представления мессенджеров (вкладка-сборщик, избранное, копия
+   выгрузки) создаются и уничтожаются одним путём. Так одинаковы партиция,
+   заглушение звука, учёт поколения документа, снятие очереди и событийный
+   быстрый путь; у каждого экземпляра есть роль и неизменяемый токен, по
+   которому метрики main связываются именно с этой вьюхой. */
+function nextHubViewInstance(role, id) {
+  state.hubViewSeq = (Number(state.hubViewSeq) || 0) + 1
+  return String(role || 'view') + ':' + String(id || '') + ':' + state.hubViewSeq
+}
+
+// Регистрация роли/экземпляра в main. getWebContentsId() доступен только
+// после вложения; до этого вызов молча пропускается и повторяется на dom-ready.
+function registerHubWebviewInstance(view) {
+  if (!view || !view.__hubInstance) return false
+  if (view.__hubRegistered === view.__hubInstance) return true
+  const hub = typeof window !== 'undefined' ? window.hub : null
+  if (!hub || typeof hub.registerWebviewInstance !== 'function') return false
+  let wcId = 0
+  try { wcId = typeof view.getWebContentsId === 'function' ? Number(view.getWebContentsId()) : 0 } catch (e) { wcId = 0 }
+  if (!Number.isInteger(wcId) || wcId <= 0) return false
+  view.__hubRegistered = view.__hubInstance
+  try {
+    const pending = hub.registerWebviewInstance({
+      webContentsId: wcId,
+      role: view.__hubRole,
+      instance: view.__hubInstance
+    })
+    // main мог ещё не видеть вложение (редкая гонка dom-ready/did-attach):
+    // отказ или ошибка снимают отметку, и следующий dom-ready повторит.
+    if (pending && typeof pending.then === 'function') {
+      pending.then(ok => {
+        if (ok !== true && view.__hubRegistered === view.__hubInstance) view.__hubRegistered = ''
+      }, () => {
+        if (view.__hubRegistered === view.__hubInstance) view.__hubRegistered = ''
+      })
+    }
+  } catch (e) { view.__hubRegistered = ''; return false }
+  return true
+}
+
+function createHubWebview(options) {
+  const opts = options && typeof options === 'object' ? options : {}
+  const role = opts.role === 'pin' || opts.role === 'export' ? opts.role : 'service'
+  const wv = document.createElement('webview')
+  wv.setAttribute('partition', opts.partition)
+  wv.setAttribute('allowpopups', '')
+  // По умолчанию сервисный сборщик не тормозится в фоне. У представлений
+  // избранного и копий выгрузки политика задаётся вызывающим.
+  if (opts.backgroundThrottling === 'no') wv.setAttribute('webpreferences', 'backgroundThrottling=no')
+  wv.className = opts.className || 'svc-webview'
+  wv.__hubRole = role
+  wv.__hubServiceId = String(opts.serviceId || '')
+  wv.__hubInstance = nextHubViewInstance(role, opts.id)
+  if (opts.src) wv.setAttribute('src', opts.src)
+  // Заглушение звука — только там, где оно было и раньше: у сервисных
+  // сборщиков. Представления избранного и копии выгрузки не меняют звук.
+  if (opts.muteAudio === true) muteMessengerAudio(wv)
+  if (typeof trackGuestDocumentGeneration === 'function') trackGuestDocumentGeneration(wv)
+  // Событийный наблюдатель списка — часть общего пути создания вкладки.
+  // Лечение Telegram раньше собирало webview вручную и теряло этот путь.
+  if (role === 'service' && opts.fastpathServiceId && typeof eventFastpathAttach === 'function') {
+    if (eventFastpathAttach(opts.fastpathServiceId, wv)) wv.__hubFastpathServiceId = String(opts.fastpathServiceId)
+  }
+  const register = () => { registerHubWebviewInstance(wv) }
+  try { wv.addEventListener('dom-ready', register) } catch (e) {}
+  register()
+  return wv
+}
+
+// Снятие любого webview: убрать из очереди, освободить серийный загрузчик,
+// снять событийный быстрый путь и удалить из DOM. Состояние конкретного
+// владельца (svcViews / pinViews / mcpExportViews) удаляет вызывающий.
+function destroyHubWebview(view) {
+  if (!view) return false
+  for (let i = preloadQueue.length - 1; i >= 0; i--) {
+    if (preloadQueue[i].wv === view) preloadQueue.splice(i, 1)
+  }
+  try { if (typeof view.__hubPreloadDone === 'function') view.__hubPreloadDone() } catch (e) {}
+  if (view.__hubFastpathServiceId && typeof eventFastpathDisarm === 'function') {
+    try { eventFastpathDisarm(view.__hubFastpathServiceId) } catch (e) {}
+  }
+  try { view.remove() } catch (e) {}
+  view.__hubInstance = ''
+  view.__hubRegistered = ''
+  return true
 }
 
 function buildSection(id, deferSrc) {
@@ -1265,24 +1451,19 @@ function buildSection(id, deferSrc) {
 
   sec.appendChild(bar)
 
-  const wv = document.createElement('webview')
-  if (!deferSrc) wv.setAttribute('src', initialSvcUrl(svc))
-  wv.setAttribute('partition', svc.partition)
-  muteMessengerAudio(wv)
-  wv.setAttribute('allowpopups', '')
-  // По умолчанию сервисный коллектор не тормозится в фоне
-  // (backgroundThrottling=no). Переключатель «Уменьшать нагрузку от
-  // мессенджеров в фоне» убирает это переопределение у вновь создаваемых и
-  // пересоздаваемых вкладок. Живучесть вкладок не зависит от него.
-  if (!(state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling)) wv.setAttribute('webpreferences', 'backgroundThrottling=no')
-  wv.className = 'svc-webview'
+  const wv = createHubWebview({
+    role: 'service',
+    id: svc.id,
+    serviceId: svc.id,
+    partition: svc.partition,
+    className: 'svc-webview',
+    src: deferSrc ? '' : initialSvcUrl(svc),
+    backgroundThrottling: (state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling) ? '' : 'no',
+    muteAudio: true,
+    fastpathServiceId: svc.id
+  })
   sec.appendChild(wv)
   state.svcViews[svc.id] = wv
-  // Поколение документа: смена навигации инвалидирует результат прежнего DOM.
-  if (typeof trackGuestDocumentGeneration === 'function') trackGuestDocumentGeneration(wv)
-  // событийный наблюдатель списка (TG/MAX/YDX): переарминг на загрузку/навигацию,
-  // снятие при уничтожении вьюхи
-  if (typeof eventFastpathAttach === 'function') eventFastpathAttach(svc.id, wv)
   // Телемост: левый глобальный рельс Яндекса скрываем тем же inline-механизмом,
   // что и columnCss (insertCSS до гостя не доходит). Подписка на dom-ready и
   // did-finish-load ставится здесь, до первого показа вкладки.
@@ -3191,7 +3372,7 @@ function selectChat(pinId, opts) {
   // наверх чат поднимают только сообщения («время последней активности»)
   state.lastUsed[pinId] = Date.now()
   const wv = ensurePinView(p)
-  if (wv && !wv.dataset.loadedSrc) enqueueLoad(wv, p.url, true)
+  if (wv && !wv.dataset.loadedSrc) enqueueLoad(wv, p.url, { reason: 'user', priority: 'user' })
   trimPinViews(pinId)
   for (const [pid, v] of Object.entries(state.pinViews)) v.classList.toggle('active', pid === pinId)
   // A visible guest must receive focus so Telegram can acknowledge the opened
@@ -3211,46 +3392,182 @@ function currentPinFor(svcId) {
 // Последовательная загрузка webview: при одновременном старте многих вьюх
 // Mattermost уводит часть чатов на экран «Присоединиться к команде» (гонка
 // команд/членства в команде), а Telegram теряет строки сайдбара. Поэтому
-// источники грузим по очереди: dom-ready (или 8 c) → следующий в очереди.
+// источники грузим по очереди: dom-ready, ошибка загрузки или 8 c → следующий.
+// Явное открытие пользователем имеет приоритет над фоновой предзагрузкой;
+// ожидание каждого задания измеряется (preloadQueueStats).
 const preloadQueue = []
 let preloadBusy = false
-function enqueueLoad(wv, url, front) {
+const PRELOAD_REASON_USER = 'user'
+
+function preloadStatsState() {
+  let stats = state.preloadStats
+  if (!stats || typeof stats !== 'object') {
+    stats = state.preloadStats = {
+      enqueued: 0, started: 0, done: 0, failed: 0, timedOut: 0, dropped: 0,
+      waitCount: 0, waitTotalMs: 0, waitMaxMs: 0, lastWaitMs: 0, byReason: {}
+    }
+  }
+  if (!stats.byReason || typeof stats.byReason !== 'object') stats.byReason = {}
+  return stats
+}
+
+function preloadReasonStats(reason) {
+  const stats = preloadStatsState()
+  const key = String(reason || 'auto').slice(0, 24)
+  if (!stats.byReason[key]) stats.byReason[key] = { enqueued: 0, waitCount: 0, waitTotalMs: 0, waitMaxMs: 0, lastWaitMs: 0 }
+  return stats.byReason[key]
+}
+
+function recordPreloadWait(job, now) {
+  const stats = preloadStatsState()
+  const wait = Math.max(0, Number(now) - (Number(job && job.enqueuedAt) || Number(now)))
+  stats.waitCount += 1
+  stats.waitTotalMs += wait
+  stats.waitMaxMs = Math.max(stats.waitMaxMs, wait)
+  stats.lastWaitMs = wait
+  const byReason = preloadReasonStats(job && job.reason)
+  byReason.waitCount += 1
+  byReason.waitTotalMs += wait
+  byReason.waitMaxMs = Math.max(byReason.waitMaxMs, wait)
+  byReason.lastWaitMs = wait
+  job.waitMs = wait
+}
+
+// Наблюдаемые метрики очереди: глубина, исходы загрузок и ожидание по причинам.
+function preloadQueueStats() {
+  const stats = preloadStatsState()
+  const byReason = {}
+  for (const key of Object.keys(stats.byReason)) {
+    const item = stats.byReason[key] || {}
+    const count = Number(item.waitCount) || 0
+    byReason[key] = {
+      enqueued: Number(item.enqueued) || 0,
+      waitCount: count,
+      waitAvgMs: count ? Math.round((Number(item.waitTotalMs) || 0) / count) : 0,
+      waitMaxMs: Number(item.waitMaxMs) || 0,
+      lastWaitMs: Number(item.lastWaitMs) || 0
+    }
+  }
+  const waitCount = Number(stats.waitCount) || 0
+  return {
+    depth: preloadQueue.length,
+    busy: preloadBusy,
+    enqueued: Number(stats.enqueued) || 0,
+    started: Number(stats.started) || 0,
+    done: Number(stats.done) || 0,
+    failed: Number(stats.failed) || 0,
+    timedOut: Number(stats.timedOut) || 0,
+    dropped: Number(stats.dropped) || 0,
+    waitCount,
+    waitAvgMs: waitCount ? Math.round((Number(stats.waitTotalMs) || 0) / waitCount) : 0,
+    waitMaxMs: Number(stats.waitMaxMs) || 0,
+    lastWaitMs: Number(stats.lastWaitMs) || 0,
+    byReason
+  }
+}
+
+function enqueueLoad(wv, url, opts) {
   if (!wv || !url) return
+  const options = typeof opts === 'boolean' ? { front: opts, reason: opts ? PRELOAD_REASON_USER : 'auto' } : (opts || {})
+  const reason = String(options.reason || (options.front ? PRELOAD_REASON_USER : 'auto')).slice(0, 24)
+  const priority = options.priority === 'user' || options.priority === 0 || reason === PRELOAD_REASON_USER || options.front ? 0 : 1
   if (wv.dataset.loadedSrc === url) return
-  if (wv.dataset.loadedSrc) { try { wv.loadURL(url) } catch (e) {}; wv.dataset.loadedSrc = url; return }
-  // уже ждёт в очереди? при front — поднимаем наверх, дублей не создаём
-  const i = preloadQueue.findIndex(j => j.wv === wv)
-  if (i >= 0) {
-    if (front) { preloadQueue.splice(i, 1); preloadQueue.unshift({ wv, url }) }
+  if (wv.dataset.loadedSrc) {
+    try { wv.loadURL(url) } catch (e) {}
+    wv.dataset.loadedSrc = url
     return
   }
-  const job = { wv, url }
-  if (front) preloadQueue.unshift(job); else preloadQueue.push(job)
+  // Уже ждёт в очереди? Дублей не создаём. Явное открытие пользователем
+  // поднимает задание в приоритетную полосу и обновляет адрес: глубокая
+  // ссылка важнее отложенного корня сервиса.
+  const i = preloadQueue.findIndex(j => j.wv === wv)
+  if (i >= 0) {
+    const job = preloadQueue[i]
+    if (priority < job.priority || job.reason !== reason) {
+      const previousReason = job.reason
+      preloadQueue.splice(i, 1)
+      job.url = url
+      job.reason = reason
+      job.priority = priority
+      // Задание уже учтено при постановке: переносим его в полосу новой
+      // причины, чтобы сумма по причинам совпадала с общим числом.
+      if (previousReason !== reason) {
+        const previous = preloadReasonStats(previousReason)
+        previous.enqueued = Math.max(0, (Number(previous.enqueued) || 0) - 1)
+        preloadReasonStats(reason).enqueued += 1
+      }
+      insertPreloadJob(job)
+    } else if (job.url !== url) {
+      job.url = url
+    }
+    return
+  }
+  const job = { wv, url, priority, reason, enqueuedAt: Date.now() }
+  const stats = preloadStatsState()
+  stats.enqueued += 1
+  preloadReasonStats(reason).enqueued += 1
+  insertPreloadJob(job)
   pumpPreload()
 }
+
+// Стабильная вставка: пользовательские задания идут перед фоновыми, внутри
+// полосы сохраняется порядок постановки.
+function insertPreloadJob(job) {
+  if (job.priority > 0) { preloadQueue.push(job); return }
+  let i = 0
+  while (i < preloadQueue.length && preloadQueue[i].priority === 0) i++
+  preloadQueue.splice(i, 0, job)
+}
+
 function pumpPreload() {
   // Снятие сервисной вьюхи: очередь не должна стартовать следующий мессенджер
   // в середине teardown (иначе закрываемая вкладка успевает загрузиться).
   if (state.svcRetireDepth > 0) return
   if (preloadBusy || !preloadQueue.length) return
-  const { wv, url } = preloadQueue.shift()
-  if (!wv.isConnected) { pumpPreload(); return }
+  const job = preloadQueue.shift()
+  const wv = job.wv
+  const url = job.url
+  if (!wv || wv.isConnected === false) {
+    preloadStatsState().dropped += 1
+    pumpPreload()
+    return
+  }
   preloadBusy = true
+  const stats = preloadStatsState()
+  stats.started += 1
+  recordPreloadWait(job, Date.now())
   let settled = false
-  const done = () => {
+  let tid = null
+  const done = (outcome) => {
     if (settled) return
     settled = true
-    clearTimeout(tid)
-    wv.removeEventListener('dom-ready', done)
-    delete wv.__hubPreloadDone
+    if (tid) clearTimeout(tid)
+    try { wv.removeEventListener('dom-ready', onReady) } catch (e) {}
+    try { wv.removeEventListener('did-fail-load', onFail) } catch (e) {}
+    if (wv.__hubPreloadDone === stopLoading) delete wv.__hubPreloadDone
     preloadBusy = false
+    if (outcome === 'failed') {
+      stats.failed += 1
+      // Неудачная загрузка не должна навсегда блокировать повторное открытие.
+      try { delete wv.dataset.loadedSrc } catch (e) {}
+    } else if (outcome === 'timeout') stats.timedOut += 1
+    else if (outcome === 'dropped') stats.dropped += 1
+    else stats.done += 1
     pumpPreload()
   }
-  const tid = setTimeout(done, 8000)
-  wv.__hubPreloadDone = done
-  wv.addEventListener('dom-ready', done, { once: true })
+  const onReady = () => done('done')
+  const onFail = (_event, _errorCode, _errorDescription, _validatedURL, isMainFrame) => {
+    // Ошибка подресурса/подфрейма не завершает загрузку главного документа.
+    if (isMainFrame === false) return
+    done('failed')
+  }
+  const stopLoading = () => done('dropped')
+  tid = setTimeout(() => done('timeout'), 8000)
+  wv.__hubPreloadDone = stopLoading
+  wv.addEventListener('dom-ready', onReady, { once: true })
+  wv.addEventListener('did-fail-load', onFail)
   wv.dataset.loadedSrc = url
-  try { wv.setAttribute('src', url) } catch (e) { done() }
+  try { wv.setAttribute('src', url) } catch (e) { done('failed') }
 }
 
 // Страховка CSS: один контроллер на все живые пин-вьюхи (P2-09). Раньше каждая
@@ -3364,18 +3681,20 @@ function ensurePinView(p) {
   if (wv) return wv
   const svc = state.cfg.services.find(s => s.id === p.serviceId)
   if (!svc) return null
-  wv = document.createElement('webview')
-  wv.setAttribute('partition', svc.partition)
-  wv.setAttribute('allowpopups', '')
   // Service views stay unthrottled for background collection. Hidden pin views
   // are disposable LRU renderers, so let Chromium throttle them off-screen.
-  if (state.cfg.pinBackgroundActive === true) wv.setAttribute('webpreferences', 'backgroundThrottling=no')
-  wv.className = 'chat-webview'
+  wv = createHubWebview({
+    role: 'pin',
+    id: p.id,
+    serviceId: svc.id,
+    partition: svc.partition,
+    className: 'chat-webview',
+    backgroundThrottling: state.cfg.pinBackgroundActive === true ? 'no' : ''
+  })
   // src назначает очередь предзагрузки (см. enqueueLoad) — не все MM-вьюхи сразу
   const stack = document.getElementById('chat-view-stack')
   if (stack) stack.appendChild(wv)
   state.pinViews[p.id] = wv
-  if (typeof trackGuestDocumentGeneration === 'function') trackGuestDocumentGeneration(wv)
   // A previously loaded view must be recognisable as ready by the exporter.
   // Reset on every navigation; dom-ready only describes the current document.
   wv.__chatHubDomReady = false
@@ -3414,25 +3733,24 @@ function ensurePinView(p) {
   // вернуть. Проверку ведёт один общий контроллер (cssProbeSweep): таймер не
   // создаётся на каждую вьюху, а после неудачи повтор редкий.
   if (typeof ensureCssProbe === 'function') ensureCssProbe()
-  enqueueLoad(wv, p.url, p.id === state.cfg.selectedPinId)
+  enqueueLoad(wv, p.url, p.id === state.cfg.selectedPinId
+    ? { reason: 'selected', priority: 'user' }
+    : { reason: 'auto' })
   return wv
 }
 
-// убрать webview чата из памяти (вытеснение LRU / чат удалён из избранного):
-// убивает процесс мессенджера, освобождая оперативку; при следующем открытии
-// чат загрузится заново (пара секунд)
+// убрать webview чата из памяти (вытеснение LRU / защита памяти / чат удалён
+// из избранного): общий путь уничтожения webview освобождает процесс
+// мессенджера; при следующем открытии чат загрузится заново (пара секунд)
 function destroyPinView(pid, v) {
+  const view = v || (state.pinViews || {})[pid]
   // Общий CSS-контроллер не принадлежит вьюхе: он сам пропускает отсоединённые.
-  try { delete v.__chatHubCssProbe } catch (e) {}
-  // выкидываем из очереди предзагрузки, если ещё ждёт
-  for (let i = preloadQueue.length - 1; i >= 0; i--) {
-    if (preloadQueue[i].wv === v) preloadQueue.splice(i, 1)
-  }
-  try { v.remove() } catch (e) {}
+  if (view) { try { delete view.__chatHubCssProbe } catch (e) {} }
+  destroyHubWebview(view)
   delete state.pinViews[pid]
   delete state.lastUsed[pid]
-  // Release the serial loader now; its settled guard rejects late callbacks.
-  if (v.__hubPreloadDone) v.__hubPreloadDone()
+  // Очередь продолжается уже без закрытой вьюхи.
+  if (!state.svcRetireDepth) pumpPreload()
 }
 
 // LRU: priority affects list order only, never memory residency. Service collectors
@@ -13756,10 +14074,9 @@ function mcpExportSourceRelease(pinId) {
   const view = views && typeof views === 'object' ? views[id] : null
   if (!view) return false
   delete views[id]
-  try { view.remove() } catch (e) {}
-  // Очередь предзагрузки держит ссылку на вьюху: без этого она загрузится уже
-  // после remove() и займёт слот серийного загрузчика.
-  try { if (typeof view.__hubPreloadDone === 'function') view.__hubPreloadDone() } catch (e) {}
+  // Общий путь уничтожения: снять из очереди, освободить загрузчик, убрать
+  // из DOM. Копия выгрузки не имеет собственного быстрого пути.
+  destroyHubWebview(view)
   return true
 }
 
@@ -13793,23 +14110,21 @@ function mcpExportSourceAcquire(pinId) {
   const services = state.cfg && Array.isArray(state.cfg.services) ? state.cfg.services : []
   const svc = pin ? services.find(item => item && item.id === pin.serviceId) : null
   if (!pin || !svc || typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return null
-  const view = document.createElement('webview')
+  // Копия-источник создаётся общей фабрикой: та же партиция, заглушение,
+  // поколение документа и роль export в метриках. Навигация сразу — очередь
+  // предзагрузки копии не нужна, двойной src дал бы лишнюю перезагрузку.
+  const view = createHubWebview({
+    role: 'export',
+    id: id,
+    serviceId: svc.id,
+    partition: svc.partition,
+    className: 'chat-webview',
+    src: String(pin.url || ''),
+    backgroundThrottling: (state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling) ? '' : 'no'
+  })
   if (!view) return null
-  if (typeof view.setAttribute === 'function') {
-    if (svc.partition) view.setAttribute('partition', svc.partition)
-    view.setAttribute('allowpopups', '')
-    // Копию читают в фоне, как сервисные вьюхи коллекторов: политика памяти
-    // пользователя (если он сам включил троттлинг) остаётся в силе.
-    if (!(state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling)) {
-      view.setAttribute('webpreferences', 'backgroundThrottling=no')
-    }
-    // Навигация сразу: копия одна на прогон, очередь предзагрузки ей не нужна,
-    // а двойной src (атрибут + очередь) дал бы лишнюю перезагрузку.
-    view.setAttribute('src', String(pin.url || ''))
-  }
   // Класс без active: копия прозрачна и не принимает клики, но остаётся
   // разложенной — виртуализованной ленте нужен реальный layout.
-  view.className = 'chat-webview'
   if (view.dataset) view.dataset.mcpExportSource = id
   const stack = typeof document.getElementById === 'function' ? document.getElementById('chat-view-stack') : null
   if (stack && typeof stack.appendChild === 'function') stack.appendChild(view)
@@ -13817,7 +14132,6 @@ function mcpExportSourceAcquire(pinId) {
     ? state.mcpExportViews : (state.mcpExportViews = {})
   views[id] = view
   // Гость копии — тот же профиль сервиса: сессия уже открыта, вход не нужен.
-  if (typeof trackGuestDocumentGeneration === 'function') trackGuestDocumentGeneration(view)
   return view
 }
 /* P2-03 end */
@@ -14978,7 +15292,7 @@ function buildSettings(sec) {
       <div class="form-row">
         <label><input type="checkbox" id="service-memory-guard"> Перезапускать вкладку мессенджера, если она заняла слишком много памяти</label>
       </div>
-      <p class="hint">Пороги: 1,5 ГиБ для одной вкладки мессенджера или 3 ГиБ для всего ChatHub. Видимый мессенджер не перезапускается. Фоновый может перезагружаться несколько секунд, а неотправленный черновик может быть потерян. Сборщик автоматически переподключится, и обновление избранного продолжится. Изменение вступит в силу после «Сохранить и перезапустить».</p>
+      <p class="hint">Пороги: 1,5 ГиБ для одной вкладки мессенджера или 3 ГиБ для всего ChatHub. Сначала закрываются неактивные представления избранного; если закрывать нечего, скрытая вкладка мессенджера перезапускается. Видимый мессенджер и открытый чат не заменяются. Фоновая вкладка может перезагружаться несколько секунд, а неотправленный черновик может быть потерян. Сборщик автоматически переподключится, и обновление избранного продолжится. Изменение вступит в силу после «Сохранить и перезапустить».</p>
 
       </section>
 

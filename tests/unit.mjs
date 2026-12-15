@@ -532,13 +532,16 @@ function startupSandbox(interactive = false) {
     lastUsed: {}, svcIcons: {}, lastMsgPreview: {}, lastMsgAt: {} }
   const noop = () => {}
   const ctx = sandbox(['init', 'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'buildSection', 'initialSvcUrl',
-    'renderChatList', 'syncChatSelection', 'enqueueLoad', 'pumpPreload', 'sameViewUrl', 'tgChatHash',
+    'renderChatList', 'syncChatSelection', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'sameViewUrl', 'tgChatHash',
+    'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview', 'muteMessengerAudio',
     'requestedUrlReached', 'waitForServiceLoad', 'settleTgDeepLink', 'openInServiceTab'], {
     state, document,
     window: { hub: { getConfig: async () => ({ services, pinned, selectedPinId: pinned[0].id }), saveConfig: async () => {} } },
     ensureKeys: noop, sortFavoritesByActivity: noop, buildTabs: noop, applyTheme: noop, applyLayout: noop,
     applyBadgeVisibility: noop, applyFavouriteDensity: noop, refreshTabIcons: noop, refreshUnreadPresentation: noop, initListSplitter: noop,
     badgeColor: () => '#000', captureSvcIcon: noop, updateSvcBar: noop,
+    initServiceOpenListener: noop, scheduleUnreadPolling: noop, wireYdxHide: noop,
+    eventFastpathAttach: noop, eventFastpathDisarm: noop, trackGuestDocumentGeneration: noop, ensureCssProbe: noop,
     makeChatRow: () => new Element('div'), applyFavFilter: noop, trimPinViews: noop,
     ensurePinView: () => assert.fail('startup must not preload pin views'),
     selectChat: () => assert.fail('startup must not auto-select a chat'),
@@ -547,6 +550,7 @@ function startupSandbox(interactive = false) {
     setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id },
     clearTimeout(id) { timers.delete(id) }
   })
+  vm.runInContext('const UNREAD_POLL_BASE_MS = 5000', ctx)
   if (SRC.includes('async function tgSearchResolve(')) {
     ctx.tgSearchBusy = false
     ctx.tgBusyAt = 0
@@ -557,7 +561,7 @@ function startupSandbox(interactive = false) {
       vm.runInContext(extractFunction(name), ctx)
     }
   }
-  vm.runInContext('const preloadQueue = []; let preloadBusy = false', ctx)
+  vm.runInContext(SRC.slice(SRC.indexOf('const preloadQueue = []'), SRC.indexOf('function enqueueLoad(')), ctx)
   return { ctx, state, services, loads, createdViews, timers, intervals, readRefreshes,
     queueSize: () => vm.runInContext('preloadQueue.length', ctx),
     queueUrls: () => vm.runInContext('preloadQueue.map(job => job.url)', ctx),
@@ -4289,6 +4293,16 @@ test('P2-03: активный источник читается из отдел�
     mcpExportViews: {}
   }
   const created = []
+  const documentStub = {
+    createElement(tag) {
+      const node = { tag, dataset: {}, attrs: {}, className: '', isConnected: true }
+      node.setAttribute = (key, value) => { node.attrs[key] = String(value) }
+      node.remove = () => { calls.removes.push('copy'); node.isConnected = false }
+      created.push(node)
+      return node
+    },
+    getElementById: id => id === 'chat-view-stack' ? { appendChild: node => appended.push(node) } : null
+  }
   const ctx = sandbox(
     ['mcpExportPlanPinIds', 'mcpExportDomService', 'mcpExportSourceAllowed', 'mcpExportSourceView',
       'mcpExportSourceAcquire', 'mcpExportSourceRelease', 'mcpExportSourceReleaseAll'],
@@ -4296,16 +4310,17 @@ test('P2-03: активный источник читается из отдел�
       state,
       mcpConfirmedPlan: { ok: true, pinIds: ['p1'] },
       normalizeMcpPinIds: ids => Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id) : [],
-      document: {
-        createElement(tag) {
-          const node = { tag, dataset: {}, attrs: {}, className: '', isConnected: true }
-          node.setAttribute = (key, value) => { node.attrs[key] = String(value) }
-          node.remove = () => { calls.removes.push('copy'); node.isConnected = false }
-          created.push(node)
-          return node
-        },
-        getElementById: id => id === 'chat-view-stack' ? { appendChild: node => appended.push(node) } : null
-      }
+      document: documentStub,
+      createHubWebview(options) {
+        const node = documentStub.createElement('webview')
+        node.__hubRole = options && options.role
+        node.__hubInstance = 'test:' + (options && options.id)
+        node.className = options && options.className
+        if (options && options.src) node.setAttribute('src', options.src)
+        if (options && options.partition) node.setAttribute('partition', options.partition)
+        return node
+      },
+      destroyHubWebview(view) { if (view) view.remove(); return true }
     }
   )
   const copy = ctx.mcpExportSourceAcquire('p1')
@@ -4344,6 +4359,10 @@ test('P2-03: источник вне подтверждённого плана �
     mcpExportViews: {}
   }
   const created = []
+  const documentStub = {
+    createElement(tag) { created.push(tag); return { dataset: {}, className: '', isConnected: true, setAttribute() {}, remove() {} } },
+    getElementById: () => null
+  }
   const ctx = sandbox(
     ['mcpExportPlanPinIds', 'mcpExportDomService', 'mcpExportSourceAllowed', 'mcpExportSourceView',
       'mcpExportSourceAcquire', 'mcpExportSourceRelease', 'mcpExportSourceReleaseAll'],
@@ -4351,10 +4370,16 @@ test('P2-03: источник вне подтверждённого плана �
       state,
       mcpConfirmedPlan: { ok: true, pinIds: ['p1'] },
       normalizeMcpPinIds: ids => Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id) : [],
-      document: {
-        createElement(tag) { created.push(tag); return { dataset: {}, className: '', isConnected: true, setAttribute() {}, remove() {} } },
-        getElementById: () => null
-      }
+      document: documentStub,
+      createHubWebview(options) {
+        const node = documentStub.createElement('webview')
+        node.__hubRole = options && options.role
+        node.__hubInstance = 'test:' + (options && options.id)
+        node.className = options && options.className
+        if (options && options.src) node.setAttribute('src', options.src)
+        return node
+      },
+      destroyHubWebview(view) { if (view) view.remove(); return true }
     }
   )
   assert.ok(ctx.mcpExportSourceAcquire('p1'))

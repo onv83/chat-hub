@@ -908,6 +908,7 @@ test('preload: каждый метод моста вызывает ровно с
     setThemeSource: ['theme:set-source', 'light'],
     isWinFocused: ['win:focused', undefined],
     getServiceMemoryMetrics: ['service-memory:metrics', undefined],
+    registerWebviewInstance: ['webview:register', { webContentsId: 1, role: 'pin', instance: 'pin:p1:1' }],
     mcpChooseDir: ['mcp:choose-dir', undefined],
     mcpOpenDir: ['mcp:open-dir', undefined],
     mcpConnectorStatus: ['mcp:connector-status', 'mm'],
@@ -941,7 +942,7 @@ test('preload: каждый метод моста вызывает ровно с
   assert.equal(exposed.key, 'hub')
   const hub = exposed.api
   // Дрейф в обе стороны: лишний метод моста и пропавший метод одинаково ломают UI.
-  assert.deepEqual(Object.keys(hub).sort(), [...Object.keys(expected), 'onMcpProgress'].sort())
+  assert.deepEqual(Object.keys(hub).sort(), [...Object.keys(expected), 'onMcpProgress', 'onOpenService'].sort())
   for (const [name, [channel, arg]] of Object.entries(expected)) {
     assert.equal(typeof hub[name], 'function', 'preload не отдаёт ' + name)
     hub[name](arg)
@@ -951,6 +952,7 @@ test('preload: каждый метод моста вызывает ровно с
     else assert.deepEqual(last.slice(1), [arg], name + ' передаёт аргумент как есть')
   }
   assert.equal(typeof hub.onMcpProgress, 'function')
+  assert.equal(typeof hub.onOpenService, 'function')
   assert.equal(invoked.length, Object.keys(expected).length)
 })
 
@@ -1001,8 +1003,8 @@ test('shell IPC: service-memory:metrics отдаёт санированный с
   // Метрик ещё нет — снимок обязан быть пустым, но правильной формы: без
   // порогов, cooldown и прочих внутренних полей, и без доверия аргументам.
   const empty = plain(f.invoke('service-memory:metrics', { pid: 1, url: 'https://evil.example/' }))
-  assert.deepEqual(empty, { services: [], totalMiB: 0 })
-  assert.deepEqual(Object.keys(empty).sort(), ['services', 'totalMiB'])
+  assert.deepEqual(empty, { instances: [], totalMiB: 0 })
+  assert.deepEqual(Object.keys(empty).sort(), ['instances', 'totalMiB'])
   const { error, value } = await f.callAs('service-memory:metrics', f.foreignEvent)
   assert.ok(error)
   assert.match(String(error.message), /Unauthorized IPC sender/)

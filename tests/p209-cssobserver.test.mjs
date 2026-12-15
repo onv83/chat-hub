@@ -279,7 +279,15 @@ test('P2-09 CSS probe: ensurePinView for many views creates one shared timer', (
     setInterval(fn) { const id = ++seq; intervals.set(id, fn); return id }, clearInterval() {},
     enqueueLoad() {},
     applyColumnTweaks() {},
-    captureSvcIcon() {}
+    captureSvcIcon() {},
+    // Фабрика webview в этом тесте не проверяется: важен один общий таймер
+    // CSS-наблюдателя на 20 представлений избранного.
+    createHubWebview(options) {
+      const view = new View()
+      view.__hubRole = options && options.role
+      view.__hubInstance = 'test:' + seq++
+      return view
+    }
   })
   for (const line of source.match(/^const CSS_PROBE_[A-Z_]+ = .*$/gm) || []) vm.runInContext(line, ctx)
   vm.runInContext(source.match(/^const cssProbeController = .*$/m)[0], ctx)

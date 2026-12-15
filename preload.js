@@ -10,6 +10,9 @@ contextBridge.exposeInMainWorld('hub', {
   isWinFocused: () => ipcRenderer.invoke('win:focused'),
   // санированный снимок памяти сервисов; аргументы не принимаются
   getServiceMemoryMetrics: () => ipcRenderer.invoke('service-memory:metrics'),
+  // роль и экземпляр уже привязанного гостя (service/pin/export) — только
+  // подсказка для выбора жертвы; main сам проверяет принадлежность и сессию
+  registerWebviewInstance: (payload) => ipcRenderer.invoke('webview:register', payload),
   // MCP-экспорт: пути и список чатов не передаются — main собирает manifest сам
   mcpChooseDir: () => ipcRenderer.invoke('mcp:choose-dir'),
   mcpOpenDir: () => ipcRenderer.invoke('mcp:open-dir'),
