@@ -18,7 +18,7 @@ function pin(overrides = {}) {
   return {
     id: 'p1',
     serviceId: 'mm',
-    url: 'https://im.astralinux.ru/team/channels/general',
+    url: 'https://mattermost.example.com/team/channels/general',
     title: 'Общий канал',
     annotation: 'Рабочий чат',
     mcpProject: '14544',
@@ -53,7 +53,7 @@ test('Таблица: нумерация, русские имена сервис
   ], { exportedAt: EXPORTED_AT })
   const rows = dataRows(markdown)
   assert.equal(rows.length, 4)
-  assert.equal(rows[0], '| 1 | Mattermost | Общий канал | https://im.astralinux.ru/team/channels/general | Рабочий чат | 14544 | да |')
+  assert.equal(rows[0], '| 1 | Mattermost | Общий канал | https://mattermost.example.com/team/channels/general | Рабочий чат | 14544 | да |')
   assert.equal(rows[1], '| 2 | MAX | MAX чат | https://web.max.ru/777 |  |  |  |')
   assert.equal(rows[2], '| 3 | Telegram | Telegram | https://web.telegram.org/k/#1 | Рабочий чат | 14544 | да |')
   assert.equal(rows[3], '| 4 | Яндекс Телемост | Телемост | https://telemost.yandex.ru/j/1 | Рабочий чат | 14544 | да |')
@@ -74,11 +74,11 @@ test('Экранирование: разделитель таблицы и пе�
 
 test('Отсутствующие поля пина дают пустые ячейки и не подставляют чужие ключи', () => {
   const markdown = favorites.renderFavoritesMarkdown([
-    { id: 'p1', serviceId: 'mm', url: 'https://im.astralinux.ru/team/channels/a' },
+    { id: 'p1', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/a' },
     { id: 'p2', serviceId: 'max', url: 'https://web.max.ru/1', title: '  ', annotation: null, mcpProject: undefined, priority: 'yes' }
   ], { exportedAt: EXPORTED_AT })
   const rows = dataRows(markdown)
-  assert.equal(rows[0], '| 1 | Mattermost |  | https://im.astralinux.ru/team/channels/a |  |  |  |')
+  assert.equal(rows[0], '| 1 | Mattermost |  | https://mattermost.example.com/team/channels/a |  |  |  |')
   assert.equal(rows[1], '| 2 | MAX |  | https://web.max.ru/1 |  |  |  |')
 })
 

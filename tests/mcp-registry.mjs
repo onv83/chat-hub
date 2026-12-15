@@ -81,7 +81,7 @@ test('seed: mm, max и ydx находят настоящие exe, неизвес
   assert.equal(path.win32.isAbsolute(mm.command), true)
   assert.equal(mm.command.endsWith(path.win32.join('astra-mattermost-dc-mcp', '.venv', 'Scripts', MM_EXE)), true)
   assert.deepEqual(mm.args, [])
-  assert.equal(mm.env.MMCHAT_BASE_URL, 'https://im.astralinux.ru')
+  assert.equal(mm.env.MMCHAT_BASE_URL, 'https://mattermost.example.com')
   assert.equal(mm.env.MMCHAT_READ_ONLY, 'true')
   assert.equal(mm.env.MMCHAT_FAVORITES_FILE.endsWith(path.win32.join('ChatHub', 'config.json')), true)
   assert.deepEqual(mm.desiredTools, ['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel', 'mmchat_history_range', 'mmchat_day_summary'])
@@ -433,7 +433,7 @@ test('seed: явный chatHubConfig попадает в MMCHAT_FAVORITES_FILE',
   assert.ok(candidate)
   assert.equal(candidate.env.MMCHAT_FAVORITES_FILE, path.win32.resolve(chatHubConfig))
   // Остальные env-переменные коннектора не меняются.
-  assert.equal(candidate.env.MMCHAT_BASE_URL, 'https://im.astralinux.ru')
+  assert.equal(candidate.env.MMCHAT_BASE_URL, 'https://mattermost.example.com')
   assert.equal(candidate.env.MMCHAT_READ_ONLY, 'true')
 })
 

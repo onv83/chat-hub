@@ -100,7 +100,7 @@ test('only the local shell may embed configured guests and it cannot navigate aw
   assert.equal(localNavigation.prevented, false)
 
   const allowedGuest = event(), allowedPrefs = { preload: 'C:/evil.js', nodeIntegration: true, partition: 'persist:other' }
-  f.shell.emit('will-attach-webview', allowedGuest, allowedPrefs, { src: 'https://im.astralinux.ru/', partition: 'persist:mm' })
+  f.shell.emit('will-attach-webview', allowedGuest, allowedPrefs, { src: 'https://mattermost.example.com/', partition: 'persist:mm' })
   assert.equal(allowedGuest.prevented, false)
   assert.equal(allowedPrefs.preload, undefined)
   assert.equal(allowedPrefs.nodeIntegration, false)
@@ -109,6 +109,6 @@ test('only the local shell may embed configured guests and it cannot navigate aw
   const foreignWindow = new f.Contents('window', 'https://evil.example/')
   f.emit('web-contents-created', {}, foreignWindow)
   const blockedGuest = event(), blockedPrefs = {}
-  foreignWindow.emit('will-attach-webview', blockedGuest, blockedPrefs, { src: 'https://im.astralinux.ru/', partition: 'persist:mm' })
+  foreignWindow.emit('will-attach-webview', blockedGuest, blockedPrefs, { src: 'https://mattermost.example.com/', partition: 'persist:mm' })
   assert.equal(blockedGuest.prevented, true)
 })

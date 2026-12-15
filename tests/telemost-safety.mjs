@@ -105,25 +105,25 @@ test('window-open log records only origins, never URL query or fragment', () => 
   assert.doesNotMatch(line, /token=|code=|fragment|private/);
 });
 
-function routingFixture(from = 'https://im.astralinux.ru/astralinux/channels/example') {
+function routingFixture(from = 'https://mattermost.example.com/astralinux/channels/example') {
   const app = new EventEmitter(); app.getPath = () => '';
   let handler, loaded = [], external = [];
   const contents = new EventEmitter();
   Object.assign(contents, { getURL: () => from, setWindowOpenHandler(fn) { handler = fn }, loadURL(url) { loaded.push(url) } });
   const code = main.slice(main.indexOf('const SERVICE_HOSTS'), main.indexOf('// Запасной барьер'));
   vm.runInNewContext(code, { app, URL, path: { join: () => '' }, fs: { appendFileSync() {} },
-    config: { services: [{ id: 'mm', url: 'https://im.astralinux.ru' }] },
+    config: { services: [{ id: 'mm', url: 'https://mattermost.example.com' }] },
     shell: { openExternal(url) { external.push(url) } }, setImmediate: fn => fn() });
   app.emit('web-contents-created', {}, contents);
   return { handler, loaded, external };
 }
 test('chat links use the external browser while only messenger hosts stay in their webview', () => {
   const f = routingFixture();
-  assert.equal(f.handler({ url: 'https://jira.astralinux.ru/browse/PROJECT-1' }).action, 'deny');
-  assert.equal(f.handler({ url: 'https://life.astralinux.ru/pages/viewpage.action?pageId=1' }).action, 'deny');
-  assert.deepEqual(f.external, ['https://jira.astralinux.ru/browse/PROJECT-1', 'https://life.astralinux.ru/pages/viewpage.action?pageId=1']);
-  assert.equal(f.handler({ url: 'https://im.astralinux.ru/astralinux/channels/other' }).action, 'deny');
-  assert.deepEqual(f.loaded, ['https://im.astralinux.ru/astralinux/channels/other']);
+  assert.equal(f.handler({ url: 'https://jira.example.com/browse/PROJECT-1' }).action, 'deny');
+  assert.equal(f.handler({ url: 'https://life.example.com/pages/viewpage.action?pageId=1' }).action, 'deny');
+  assert.deepEqual(f.external, ['https://jira.example.com/browse/PROJECT-1', 'https://life.example.com/pages/viewpage.action?pageId=1']);
+  assert.equal(f.handler({ url: 'https://mattermost.example.com/astralinux/channels/other' }).action, 'deny');
+  assert.deepEqual(f.loaded, ['https://mattermost.example.com/astralinux/channels/other']);
 });
 
 function webviewHardeningFixture() {
@@ -137,7 +137,7 @@ function webviewHardeningFixture() {
   const code = main.slice(main.indexOf('const SERVICE_HOSTS'), main.indexOf('// Запасной барьер'));
   const context = {
     app, URL, path: { join: () => '' }, fs: { appendFileSync() {} },
-    config: { services: [{ id: 'mm', url: 'https://im.astralinux.ru', partition: 'persist:mm' }] },
+    config: { services: [{ id: 'mm', url: 'https://mattermost.example.com', partition: 'persist:mm' }] },
     shellContents,
     isShellDocumentUrl: raw => raw === 'file:///app/index.html',
     isConfiguredGuestAttachment: params => {
@@ -154,7 +154,7 @@ test('guest webviews reject unsafe URLs and receive locked-down preferences', ()
   const f = webviewHardeningFixture();
   const prefs = { nodeIntegration: true, nodeIntegrationInWorker: true, contextIsolation: false, sandbox: false, webSecurity: false, allowRunningInsecureContent: true, preload: 'C:/evil.js' };
   let blocked = false;
-  f.host.emit('will-attach-webview', { preventDefault() { blocked = true } }, prefs, { src: 'https://im.astralinux.ru/astralinux/channels/example', partition: 'persist:mm' });
+  f.host.emit('will-attach-webview', { preventDefault() { blocked = true } }, prefs, { src: 'https://mattermost.example.com/astralinux/channels/example', partition: 'persist:mm' });
   assert.equal(blocked, false);
   assert.equal(prefs.nodeIntegration, false);
   assert.equal(prefs.nodeIntegrationInWorker, false);
@@ -163,7 +163,7 @@ test('guest webviews reject unsafe URLs and receive locked-down preferences', ()
   assert.equal(prefs.webSecurity, true);
   assert.equal(prefs.allowRunningInsecureContent, false);
   assert.equal(prefs.preload, undefined);
-  for (const unsafe of ['file:///C:/Windows/win.ini', 'javascript:alert(1)', 'http://im.astralinux.ru/']) {
+  for (const unsafe of ['file:///C:/Windows/win.ini', 'javascript:alert(1)', 'http://mattermost.example.com/']) {
     let denied = false;
     f.host.emit('will-attach-webview', { preventDefault() { denied = true } }, {}, { src: unsafe, partition: 'persist:mm' });
     assert.equal(denied, true, unsafe);
@@ -172,7 +172,7 @@ test('guest webviews reject unsafe URLs and receive locked-down preferences', ()
 test('unknown auth redirects are blocked until a bounded explicit grant', () => {
   const f = webviewHardeningFixture();
   f.host.getType = () => 'webview'
-  f.host.getURL = () => 'https://im.astralinux.ru/astralinux';
+  f.host.getURL = () => 'https://mattermost.example.com/astralinux';
   let blocked = false;
   f.host.emit('will-redirect', { preventDefault() { blocked = true } }, 'https://login.example.test/auth', false, true);
   assert.equal(blocked, true);
@@ -193,7 +193,7 @@ test('initial configured-service redirect can receive an explicit grant before f
   const f = webviewHardeningFixture();
   f.host.getType = () => 'webview'
   f.host.getURL = () => 'about:blank'
-  f.host.emit('did-start-navigation', {}, 'https://im.astralinux.ru/astralinux', false, true)
+  f.host.emit('did-start-navigation', {}, 'https://mattermost.example.com/astralinux', false, true)
   let blocked = false
   f.host.emit('will-redirect', { preventDefault() { blocked = true } }, 'https://login.example.test/auth', false, true)
   assert.equal(blocked, true)

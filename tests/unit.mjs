@@ -111,7 +111,7 @@ test('return-to-origin controls are shared by every messenger and pin without Te
 
 test('return-to-origin waits for a reload finish and rejects failed navigation', async () => {
   const ctx = sandbox(['sameViewUrl', 'waitForViewReload', 'reloadOriginalView'], { URL, setTimeout, clearTimeout })
-  const origin = 'https://im.astralinux.ru/astralinux/channels/general'
+  const origin = 'https://mattermost.example.com/astralinux/channels/general'
   const reloads = []
   const reloadEvents = new Map()
   const alreadyOpen = {
@@ -136,7 +136,7 @@ test('return-to-origin waits for a reload finish and rejects failed navigation',
   const navigation = new Promise(resolve => { finish = resolve })
   const loads = [], navigationEvents = new Map()
   const newTarget = {
-    getURL() { return 'https://im.astralinux.ru/astralinux/channels/other' },
+    getURL() { return 'https://mattermost.example.com/astralinux/channels/other' },
     addEventListener(name, fn) { navigationEvents.set(name, fn) },
     removeEventListener(name, fn) { if (navigationEvents.get(name) === fn) navigationEvents.delete(name) },
     loadURL(url) { loads.push(url); return navigation }
@@ -150,7 +150,7 @@ test('return-to-origin waits for a reload finish and rejects failed navigation',
   assert.equal(await pending, true)
   assert.deepEqual(loads, [origin])
 
-  let current = 'https://im.astralinux.ru/astralinux/channels/other'
+  let current = 'https://mattermost.example.com/astralinux/channels/other'
   const rejected = { getURL() { return current }, loadURL() { current = origin; return Promise.reject(new Error('blocked')) } }
   assert.equal(await ctx.reloadOriginalView(rejected, origin), false)
 })
@@ -161,10 +161,10 @@ test('return-to-origin needs a main-frame load finish and has a deadline for a n
     setTimeout(fn) { queueMicrotask(fn); return 1 },
     clearTimeout() {}
   })
-  const origin = 'https://im.astralinux.ru/astralinux/channels/general'
+  const origin = 'https://mattermost.example.com/astralinux/channels/general'
   const events = new Map()
   const stalled = {
-    getURL() { return 'https://im.astralinux.ru/astralinux/channels/other' },
+    getURL() { return 'https://mattermost.example.com/astralinux/channels/other' },
     addEventListener(name, fn) { events.set(name, fn) },
     removeEventListener(name, fn) { if (events.get(name) === fn) events.delete(name) },
     loadURL() { return new Promise(() => {}) }
@@ -219,9 +219,9 @@ test('return-to-origin actions use the saved service and pinned-chat URLs', asyn
   }
   const state = { svcViews: { mm: view('service') }, pinViews: { p1: view('pin') } }
   const ctx = sandbox(['sameViewUrl', 'waitForViewReload', 'reloadOriginalView', 'returnServiceToOrigin', 'returnPinToOrigin'], { URL, setTimeout, clearTimeout, state, toast: message => notices.push(message) })
-  assert.equal(await ctx.returnServiceToOrigin({ id: 'mm', url: 'https://im.astralinux.ru/astralinux' }), true)
+  assert.equal(await ctx.returnServiceToOrigin({ id: 'mm', url: 'https://mattermost.example.com/astralinux' }), true)
   assert.equal(await ctx.returnPinToOrigin({ id: 'p1', url: 'https://web.telegram.org/k/#chat' }), true)
-  assert.deepEqual(calls, [['service', 'https://im.astralinux.ru/astralinux'], ['pin', 'https://web.telegram.org/k/#chat']])
+  assert.deepEqual(calls, [['service', 'https://mattermost.example.com/astralinux'], ['pin', 'https://web.telegram.org/k/#chat']])
   assert.equal(notices.length, 2)
 })
 
@@ -2106,9 +2106,9 @@ test('tgPidSafe: пустые аргументы → false', () => {
 const pm = sandbox(['pinMatches'], { URL })
 
 test('pinMatches: MM — совпадение по origin/team/kind/slug', () => {
-  const svc = { id: 'mm', url: 'https://im.astralinux.ru' }
-  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://im.astralinux.ru/astralinux/channels/abc' }, svc, 'https://im.astralinux.ru/astralinux/channels/abc', ''), true)
-  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://im.astralinux.ru/astralinux/channels/abc' }, svc, 'https://im.astralinux.ru/astralinux/channels/xyz', ''), false)
+  const svc = { id: 'mm', url: 'https://mattermost.example.com' }
+  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://mattermost.example.com/astralinux/channels/abc' }, svc, 'https://mattermost.example.com/astralinux/channels/abc', ''), true)
+  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://mattermost.example.com/astralinux/channels/abc' }, svc, 'https://mattermost.example.com/astralinux/channels/xyz', ''), false)
 })
 
 test('pinMatches: TG — совпадение по hash', () => {
@@ -2198,9 +2198,9 @@ test('shouldAutoRenameTitle: не-TG сервис переименовывает
   const ydx = 'https://telemost.yandex.ru/chats/x'
   // пользовательские имена не трогаем
   assert.equal(c.shouldAutoRenameTitle('ydx', 'Astra Linux', ydx), false)
-  assert.equal(c.shouldAutoRenameTitle('mm', 'Мой канал', 'https://im.astralinux.ru/astralinux/channels/x'), false)
+  assert.equal(c.shouldAutoRenameTitle('mm', 'Мой канал', 'https://mattermost.example.com/astralinux/channels/x'), false)
   assert.equal(c.shouldAutoRenameTitle('max', 'Рабочий чат', 'https://web.max.ru/1'), false)
-  assert.equal(c.shouldAutoRenameTitle('mm', 'Любое', 'https://im.astralinux.ru/astralinux/channels/x'), false)
+  assert.equal(c.shouldAutoRenameTitle('mm', 'Любое', 'https://mattermost.example.com/astralinux/channels/x'), false)
   // пустое и мусорные заголовки мессенджеров — переименовываем
   for (const generic of ['', '   ', 'telegram web', 'mattermost', 'telemost', 'яндекс чат', 'веб-версия max', 'max', 'чат', 'чаты', 'новый чат', 'messenger', 'dialogs', 'Mattermost', ' ЧАТЫ ']) {
     assert.equal(c.shouldAutoRenameTitle('ydx', generic, ydx), true, 'generic: ' + JSON.stringify(generic))
@@ -6251,12 +6251,12 @@ function multiPinBadgeFixture() {
   const tabs = [], presentations = [], polls = [], reads = [], saved = []
   const services = [
     { id: 'tg', name: 'Telegram', url: 'https://web.telegram.org/k/', partition: 'persist:tg' },
-    { id: 'mm', name: 'Mattermost', url: 'https://im.astralinux.ru/', partition: 'persist:mm' }
+    { id: 'mm', name: 'Mattermost', url: 'https://mattermost.example.com/', partition: 'persist:mm' }
   ]
   const pins = [
     { id: 'pin-a', serviceId: 'tg', title: 'Первый', url: 'https://web.telegram.org/k/#1' },
     { id: 'pin-b', serviceId: 'tg', title: 'Второй', url: 'https://web.telegram.org/k/#2' },
-    { id: 'pin-mm', serviceId: 'mm', title: 'Канал MM', url: 'https://im.astralinux.ru/team/channels/x' }
+    { id: 'pin-mm', serviceId: 'mm', title: 'Канал MM', url: 'https://mattermost.example.com/team/channels/x' }
   ]
   const state = {
     cfg: { pinned: pins, services, selectedPinId: '', activity: {} },

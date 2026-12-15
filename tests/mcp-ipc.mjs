@@ -21,7 +21,7 @@ const preloadSource = fs.readFileSync(path.join(root, 'preload.js'), 'utf8')
 const scratch = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'hermes/cache/scratch')
 fs.mkdirSync(scratch, { recursive: true })
 
-const MM_URL = 'https://im.astralinux.ru/team/channels/general'
+const MM_URL = 'https://mattermost.example.com/team/channels/general'
 const MAX_URL = 'https://web.max.ru/777'
 // объекты из vm-контекста имеют чужие прототипы; для strict deepEqual
 // сравниваем их приведёнными к обычному JSON
@@ -224,7 +224,7 @@ function fixture(t, options = {}) {
 
 const basePinned = [
   { id: 'p1', serviceId: 'mm', url: MM_URL, title: 'Общий канал', mcpProject: '14544, 15999' },
-  { id: 'p2', serviceId: 'mm', url: 'https://im.astralinux.ru/team/channels/other', title: 'Без проекта', mcpProject: '' },
+  { id: 'p2', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/other', title: 'Без проекта', mcpProject: '' },
   { id: 'p3', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: '<bad>' }
 ]
 
@@ -310,7 +310,7 @@ test('mcpExport: без пинов с проектом возвращает NO_P
       mcpExportDir: path.join(scratch, 'mcp-ipc-out'),
       services: [],
       pinned: [
-        { id: 'p2', serviceId: 'mm', url: 'https://im.astralinux.ru/team/channels/other', title: 'Без проекта', mcpProject: '' },
+        { id: 'p2', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/other', title: 'Без проекта', mcpProject: '' },
         { id: 'p3', serviceId: 'max', url: MAX_URL, title: 'MAX', mcpProject: '<bad>' }
       ]
     }
