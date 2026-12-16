@@ -2,7 +2,10 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+  <!-- P3-01: base-uri и object-src запрещены явно: подмена базового адреса и
+       плагины (<object>/<embed>) оболочке не нужны. style-src по-прежнему
+       разрешает inline-стили — их использует рендерер. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; object-src 'none'">
   <title>ChatHub</title>
   <link rel="stylesheet" href="styles.css">
 </head>

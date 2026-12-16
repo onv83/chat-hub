@@ -48,6 +48,9 @@ function fixture(t, initial, backup, faults = {}) {
   }
   const ctx = vm.createContext({ require: n => n === 'electron' ? electron : n === 'fs' ? new Proxy(fs, { get: (o, k) => k === 'promises' ? asyncFs : (faults[k] || o[k]) }) : n === 'path' ? path : n === 'url' ? { pathToFileURL } : n === 'os' ? require('os') : n === 'crypto' ? require('crypto') : n === 'child_process' ? childProcessStub : n === './guest-notification-policy' ? require('../guest-notification-policy') : (() => { throw Error(n) })(), process: { env: {}, pid: process.pid, platform: process.platform }, console: { error: (...a) => notices.push(a), warn: (...a) => notices.push(a) }, __dirname: root, setTimeout, clearTimeout })
   vm.runInContext(source, ctx)
+  // P3-01: isShellSender требует членства в коллекции shell-окон. Фикстура
+  // регистрирует свой webContents так же, как это делает createWindow.
+  vm.runInContext('shellContents', ctx).add(shellSender)
   return { target, dir, notices, faults, ctx, windows, timers, shellSender, shellFrame, get: () => handlers.get('config:get')({ sender: shellSender, senderFrame: shellFrame }), save: cfg => handlers.get('config:save')({ sender: shellSender, senderFrame: shellFrame }, cfg), invoke: (name, event, ...args) => handlers.get(name)(event, ...args) }
 }
 const good = JSON.stringify({ services: [], pinned: [], future: { nested: ['keep'] } })

@@ -110,6 +110,9 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
     clearTimeout() {}
   })
   vm.runInContext(source, ctx)
+  // P3-01: isShellSender проверяет членство в коллекции shell-окон: фикстура
+  // регистрирует свой webContents так же, как это делает createWindow.
+  vm.runInContext('shellContents', ctx).add(shellSender)
   const event = () => ({ sender: shellSender, senderFrame: shellFrame })
   return {
     target, dir, notices, faults, ctx, windows, timers, shellSender, shellFrame,

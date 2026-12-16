@@ -371,6 +371,11 @@ test('FAV-MENTIONS (f): валидация принимает только boole
   const ctx = { console }
   vm.createContext(ctx)
   vm.runInContext(extractArrowConst(MAIN_SRC, 'configObject'), ctx)
+  // P3-01: validateConfig ограничивает размеры документа — пределы и обход
+  // вынесены в отдельные функции и тоже подгружаются из main.js.
+  vm.runInContext(extractConstObject(MAIN_SRC, 'CONFIG_LIMITS'), ctx)
+  vm.runInContext(extractFunction(MAIN_SRC, 'configDocumentFits'), ctx)
+  vm.runInContext(extractFunction(MAIN_SRC, 'configTextLength'), ctx)
   vm.runInContext(extractFunction(MAIN_SRC, 'validateConfig'), ctx)
   assert.equal(ctx.validateConfig({ favoritesMentionBadge: true }).favoritesMentionBadge, true)
   assert.equal(ctx.validateConfig({ favoritesMentionBadge: false }).favoritesMentionBadge, false)

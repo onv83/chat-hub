@@ -50,11 +50,15 @@ function fixture(t, initial) {
     session: { defaultSession, fromPartition }
   }
   const imports = []
-  vm.runInNewContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), {
+  const ctx = vm.createContext({
     require(n) { imports.push(n); return n === 'electron' ? electron : n === 'child_process' ? childProcessStub : require(n) },
     process: { env: {}, pid: process.pid, platform: process.platform }, __dirname: root,
     console, setTimeout, clearTimeout, setImmediate, URL
   })
+  vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), ctx)
+  // P3-01: isShellSender проверяет членство в коллекции shell-окон: фикстура
+  // регистрирует свой webContents так же, как это делает createWindow.
+  vm.runInContext('shellContents', ctx).add(shellSender)
   ready()
   return { sessions, steps, defaultSession, unrelated, fromPartition, imports,
     get: () => handlers.get('config:get')({ sender: shellSender, senderFrame: shellFrame }), save: cfg => handlers.get('config:save')({ sender: shellSender, senderFrame: shellFrame }, structuredClone(cfg)) }

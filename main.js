@@ -155,21 +155,89 @@ let configTempSequence = 0
 let configWriteBlocked = false
 const configNotices = new Set()
 const configObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+// P3-01: пределы размеров конфигурации. Документ приходит и из файла (миграция
+// старой версии), и из IPC, поэтому границы общие: без них рендерер мог
+// прислать патч произвольного размера и получить его на диск. Значения взяты с
+// запасом к реальным: 4 сервиса, до 500 пинов (столько же принимает выгрузка),
+// activity — история по каждому пину. Таблица только для чтения в рантайме.
+const CONFIG_LIMITS = {
+  services: 32,           // записей в services
+  pinned: 500,            // записей в pinned
+  id: 200,                // символов в id сервиса/пина и в имени ключа
+  url: 4096,              // символов в url
+  label: 200,             // символов в name/title
+  partition: 200,         // символов в partition
+  proxy: 2048,            // символов в proxy
+  pinKey: 512,            // символов в key пина
+  cssMaps: 64,            // ключей в columnCss
+  cssValue: 100000,       // символов в одном CSS-правиле
+  zoomMaps: 64,           // ключей в zoom
+  activityMaps: 64,       // карт в activity
+  activityEntries: 5000,  // записей в одной карте activity
+  activityText: 4096,     // символов в строковом значении activity
+  configKeys: 256,        // верхнеуровневых ключей
+  nodes: 50000,           // узлов во всём документе
+  depth: 10,              // вложенность
+  bytes: 2 * 1024 * 1024  // символов в JSON-документе
+}
+
+// Итеративный обход вместо рекурсии: специально собранный документ не должен
+// уронить main переполнением стека. Циклы (structured clone их допускает)
+// считаются один раз.
+function configDocumentFits(value) {
+  const seen = new Set()
+  const stack = [{ node: value, depth: 0 }]
+  let nodes = 0
+  while (stack.length) {
+    const current = stack.pop()
+    nodes += 1
+    if (nodes > CONFIG_LIMITS.nodes) return false
+    if (current.depth > CONFIG_LIMITS.depth) return false
+    const node = current.node
+    if (node === null || typeof node !== 'object') continue
+    if (seen.has(node)) continue
+    seen.add(node)
+    for (const key of Object.keys(node)) {
+      if (key.length > CONFIG_LIMITS.id) return false
+      stack.push({ node: node[key], depth: current.depth + 1 })
+    }
+  }
+  return true
+}
+
+// Размер документа в символах. JSON.stringify здесь же отсекает циклы и
+// BigInt: такой документ не сериализуется, значит и на диск не попадёт.
+function configTextLength(value) {
+  try {
+    const text = JSON.stringify(value)
+    return typeof text === 'string' ? text.length : Infinity
+  } catch { return Infinity }
+}
+
 function validateConfig(value) {
   const invalid = () => { throw new Error('Некорректный формат настроек; сохранение отменено.') }
   if (!configObject(value)) invalid()
+  if (!configDocumentFits(value) || configTextLength(value) > CONFIG_LIMITS.bytes) invalid()
+  if (Object.keys(value).length > CONFIG_LIMITS.configKeys) invalid()
   for (const key of ['services', 'pinned']) {
     if (!(key in value)) continue
-    if (!Array.isArray(value[key])) invalid()
+    const limit = key === 'services' ? CONFIG_LIMITS.services : CONFIG_LIMITS.pinned
+    if (!Array.isArray(value[key]) || value[key].length > limit) invalid()
     const ids = new Set()
     for (const item of value[key]) {
-      if (!configObject(item) || typeof item.id !== 'string' || !item.id || ids.has(item.id)) invalid()
+      if (!configObject(item) || typeof item.id !== 'string' || !item.id || item.id.length > CONFIG_LIMITS.id || ids.has(item.id)) invalid()
       ids.add(item.id)
       const required = key === 'services' ? ['url'] : ['serviceId', 'url']
-      for (const field of required) if (typeof item[field] !== 'string' || !item[field]) invalid()
-      for (const field of ['name', 'title', 'partition', 'proxy', 'key']) {
-        if (field in item && typeof item[field] !== 'string') invalid()
+      for (const field of required) {
+        if (typeof item[field] !== 'string' || !item[field] || item[field].length > CONFIG_LIMITS.url) invalid()
       }
+      for (const field of ['name', 'title']) {
+        if (field in item && (typeof item[field] !== 'string' || item[field].length > CONFIG_LIMITS.label)) invalid()
+      }
+      if ('partition' in item && (typeof item.partition !== 'string' || item.partition.length > CONFIG_LIMITS.partition)) invalid()
+      if ('proxy' in item && (typeof item.proxy !== 'string' || item.proxy.length > CONFIG_LIMITS.proxy)) invalid()
+      if ('key' in item && (typeof item.key !== 'string' || item.key.length > CONFIG_LIMITS.pinKey)) invalid()
       // Необязательные локальные поля пина (комментарий, проект MCP, провенанс
       // названия) в старых сборках могли сохраниться как null. Отсутствие
       // допустимо, поэтому null нормализуем — удаляем ключ, а не отвергаем весь
@@ -192,8 +260,32 @@ function validateConfig(value) {
   for (const key of ['columnCss', 'zoom', 'activity']) {
     if (key in value && !configObject(value[key])) invalid()
   }
-  if (value.columnCss && Object.values(value.columnCss).some(v => typeof v !== 'string')) invalid()
-  if (value.zoom && Object.values(value.zoom).some(v => !Number.isFinite(v) || v <= 0)) invalid()
+  if (value.columnCss) {
+    const rules = Object.values(value.columnCss)
+    if (rules.length > CONFIG_LIMITS.cssMaps) invalid()
+    for (const rule of rules) {
+      if (typeof rule !== 'string' || rule.length > CONFIG_LIMITS.cssValue) invalid()
+    }
+  }
+  if (value.zoom) {
+    const levels = Object.values(value.zoom)
+    if (levels.length > CONFIG_LIMITS.zoomMaps) invalid()
+    if (levels.some(v => !Number.isFinite(v) || v <= 0)) invalid()
+  }
+  // activity — карты «pinId → значение» и служебные разделы сервисов. Границы
+  // на число карт, записей и длину текста: иначе один патч мог раздуть файл.
+  if (value.activity) {
+    const maps = Object.values(value.activity)
+    if (maps.length > CONFIG_LIMITS.activityMaps) invalid()
+    for (const map of maps) {
+      if (!configObject(map)) continue
+      const entries = Object.values(map)
+      if (entries.length > CONFIG_LIMITS.activityEntries) invalid()
+      for (const item of entries) {
+        if (typeof item === 'string' && item.length > CONFIG_LIMITS.activityText) invalid()
+      }
+    }
+  }
   if ('favAvatarSize' in value && !['large', 'medium', 'small'].includes(value.favAvatarSize)) invalid()
   if ('favPreviewVisible' in value && typeof value.favPreviewVisible !== 'boolean') invalid()
   if ('favPreviewLines' in value && ![1, 2].includes(value.favPreviewLines)) invalid()
@@ -202,6 +294,12 @@ function validateConfig(value) {
   if ('favCommentPlacement' in value && !['inline', 'right'].includes(value.favCommentPlacement)) invalid()
   if ('favoritesMentionBadge' in value && typeof value.favoritesMentionBadge !== 'boolean') invalid()
   if ('activityTextCache' in value && typeof value.activityTextCache !== 'boolean') invalid()
+  // actResetN — одноразовые флаги миграций рендерера. Старые сборки могли
+  // записать 0/1 вместо boolean: такое значение принимаем, чтобы не объявить
+  // исправный конфиг повреждённым; IPC пишет только boolean.
+  for (const key of ['actReset1', 'actReset2', 'actReset3', 'actReset4', 'actReset5', 'actReset6']) {
+    if (key in value && typeof value[key] !== 'boolean' && value[key] !== 0 && value[key] !== 1) invalid()
+  }
   if ('serviceMemorySaver' in value && typeof value.serviceMemorySaver !== 'boolean') invalid()
   if ('serviceBackgroundThrottling' in value && typeof value.serviceBackgroundThrottling !== 'boolean') invalid()
   if ('serviceIdleUnload' in value && typeof value.serviceIdleUnload !== 'boolean') invalid()
@@ -219,7 +317,41 @@ function validateConfig(value) {
     }
     if ('maximized' in value.windowState && typeof value.windowState.maximized !== 'boolean') invalid()
   }
-  return value // Unknown keys are intentionally retained, including nested fields.
+  // P3-01: неизвестные ключи сохраняются ТОЛЬКО при загрузке файла — это
+  // миграция конфигурации старой (и задел под новую) версии. IPC-патч идёт
+  // через configIpcPatch и такого права не имеет.
+  return value
+}
+
+// P3-01: единственные верхнеуровневые разделы, которые рендерер может прислать
+// в config:save. Патч собирается из текущего config, поэтому отброшенный ключ
+// не теряет уже сохранённое значение — миграционные данные остаются в файле.
+const CONFIG_IPC_KEYS = new Set([
+  'actReset1', 'actReset2', 'actReset3', 'actReset4', 'actReset5', 'actReset6',
+  'activity', 'activityTextCache', 'badgeVisible', 'columnCss', 'cssDefaultsVersion',
+  'favAvatarSize', 'favBadgeAlways', 'favCommentPlacement', 'favCommentStyle',
+  'favCommentVisible', 'favoritesMentionBadge', 'favPreviewLines', 'favPreviewVisible',
+  'layout', 'listWidth', 'maxLiveViews', 'mcpExportAll', 'mcpExportChatMessageLimit',
+  'mcpExportDepthDays', 'mcpExportDir', 'mcpTgPeerReadyMs', 'pinBackgroundActive',
+  'pinned', 'priorityPollingCount', 'priorityPollingEnabled', 'selectedPinId',
+  'serviceBackgroundThrottling', 'serviceIdleUnload', 'serviceMemoryGuard',
+  'serviceMemorySaver', 'services', 'sidebarWidth', 'svcBadgeVisible', 'svcNameVisible',
+  'tabIcons', 'theme', 'zoom'
+])
+
+// Разделение миграции и IPC: известные разделы копируются, неизвестные
+// отбрасываются до валидации и слияния. Патч без единого известного ключа —
+// ошибка формата, а не молчаливый no-op: рендерер и main разошлись.
+function configIpcPatch(value) {
+  const invalid = () => { throw new Error('Некорректный формат настроек; сохранение отменено.') }
+  if (!configObject(value)) invalid()
+  if (!configDocumentFits(value) || configTextLength(value) > CONFIG_LIMITS.bytes) invalid()
+  const patch = {}
+  for (const key of Object.keys(value)) {
+    if (CONFIG_IPC_KEYS.has(key)) patch[key] = value[key]
+  }
+  if (!Object.keys(patch).length) invalid()
+  return validateConfig(patch)
 }
 
 // P2-01: карты активности с ключом pinId. Сервисные карты (svcTabTotals,
@@ -503,7 +635,12 @@ function isShellSender(event) {
     const sender = event && event.sender
     const frame = event && event.senderFrame
     const shellUrl = pathToFileURL(path.join(__dirname, 'index.html')).href
+    // P3-01: окно должно быть именно окном оболочки, созданным createWindow.
+    // Совпадения URL и типа мало: чужой BrowserWindow с той же страницей
+    // (например, открытый из внешнего кода) получает IPC только если он в
+    // коллекции shell-окон.
     return sender?.getType?.() === 'window' &&
+      shellContents.has(sender) &&
       sender.getURL?.() === shellUrl &&
       sender.mainFrame === frame &&
       frame?.url === shellUrl
@@ -519,7 +656,11 @@ ipcMain.handle('config:get', event => {
 })
 ipcMain.handle('config:save', async (event, cfg) => {
   requireShellSender(event)
-  try { validateConfig(cfg) } catch {
+  // P3-01: IPC принимает только известные разделы (configIpcPatch). Патч
+  // рендерера — это изменённые верхнеуровневые ключи, а не весь конфиг:
+  // неизвестные поля не попадают ни в валидацию, ни в файл.
+  let patch
+  try { patch = configIpcPatch(cfg) } catch {
     const message = 'Некорректный формат настроек; сохранение отменено.'
     reportConfigProblem(message)
     throw new Error(message)
@@ -528,7 +669,7 @@ ipcMain.handle('config:save', async (event, cfg) => {
   // next собирается в очереди по актуальному config: параллельные сохранения
   // не должны затирать более свежие подтверждённые поля.
   try {
-    return await enqueueConfigChange(current => ({ ...current, ...cfg, windowState: current.windowState || null }))
+    return await enqueueConfigChange(current => ({ ...current, ...patch, windowState: current.windowState || null }))
   } catch (error) {
     throw error instanceof Error ? error : new Error('Не удалось сохранить настройки.')
   }
@@ -1101,6 +1242,12 @@ function mcpChatMessageLimitValue(explicit) {
 // возвращает только ревизию. Ревизия — короткий хеш подтверждённых настроек,
 // поэтому формат config.json не меняется.
 const MCP_EXPORT_REQUEST_KEYS = new Set(['mode', 'pinId', 'pinIds', 'chatMessageLimit', 'revision'])
+// P3-01: режимы запуска, которые main принимает явно. Любое другое значение
+// (включая режимы плана 'all'/'projects') — ошибка запроса, а не обычная ветка:
+// опечатка в режиме не должна превращаться в выгрузку всего охвата.
+const MCP_EXPORT_MODES = new Set(['one-tg', 'pins'])
+const MCP_EXPORT_PIN_IDS_MAX = 500
+const MCP_EXPORT_ID_MAX = 200
 
 function mcpExportRevision(settings) {
   return crypto.createHash('sha256').update(JSON.stringify(settings)).digest('hex').slice(0, 12)
@@ -1130,10 +1277,14 @@ function mcpExportRequest(value) {
   for (const key of MCP_EXPORT_REQUEST_KEYS) {
     if (Object.prototype.hasOwnProperty.call(value, key)) request[key] = value[key]
   }
-  if ('mode' in request && !['one-tg', 'pins'].includes(request.mode)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
-  if ('pinId' in request && (typeof request.pinId !== 'string' || !request.pinId.trim())) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
-  if ('pinIds' in request && !Array.isArray(request.pinIds)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
-  if ('revision' in request && typeof request.revision !== 'string') return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  if ('mode' in request && !MCP_EXPORT_MODES.has(request.mode)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  if ('pinId' in request && (typeof request.pinId !== 'string' || !request.pinId.trim() || request.pinId.length > MCP_EXPORT_ID_MAX)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  if ('pinIds' in request) {
+    const ids = request.pinIds
+    if (!Array.isArray(ids) || ids.length > MCP_EXPORT_PIN_IDS_MAX) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+    if (ids.some(id => typeof id !== 'string' || !id.trim() || id.length > MCP_EXPORT_ID_MAX)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  }
+  if ('revision' in request && (typeof request.revision !== 'string' || request.revision.length > 64)) return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
   return { ok: true, request: Object.keys(request).length ? request : null }
 }
 
@@ -1141,6 +1292,10 @@ function mcpExportRequest(value) {
 // Ошибка плана не превращается в пустой успешный план — renderer увидит код.
 function mcpExportPlan(request) {
   const confirmed = mcpExportConfirmedParams()
+  // P3-01: неизвестный режим не идёт обычной веткой — план сразу отказывает.
+  if (request && request.mode !== undefined && !MCP_EXPORT_MODES.has(request.mode)) {
+    return { ok: false, code: 'EXPORT_REQUEST_INVALID', ...confirmed }
+  }
   const pinsMode = !!request && request.mode === 'pins'
   const counts = { mm: 0, max: 0, tg: 0, ydx: 0 }
   let chats = []
@@ -2576,8 +2731,13 @@ function qaVisibleTgManifest(request, exportDir, cutoffMs, runId) {
 
 ipcMain.handle('mcp:qa-tg-plan', (event, request) => {
   requireShellSender(event)
+  // P3-01: план QA принимает только явный режим one-tg с pinId. Прежний код
+  // передавал запрос как есть, и любой другой набор полей молча шёл обычной
+  // веткой QA-плана.
+  const parsed = mcpExportRequest(request)
+  if (!parsed.ok || !parsed.request || parsed.request.mode !== 'one-tg') return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
   if (mcpExportState || mcpExportActive) return { ok: false, code: 'QA_SCOPE_BUSY' }
-  const checked = qaVisibleTgManifest(request, '', Date.now(), 'qa-preview')
+  const checked = qaVisibleTgManifest(parsed.request, '', Date.now(), 'qa-preview')
   if (!checked.ok) return { ok: false, code: checked.code }
   const chats = checked.manifest.chats
   return { ok: true, total: chats.length, counts: Object.fromEntries(['mm', 'max', 'ydx', 'tg'].map(s => [s, chats.filter(c => c.service === s).length])) }
@@ -2676,6 +2836,11 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
   const parsedRequest = mcpExportRequest(qaScope)
   if (!parsedRequest.ok) return { ok: false, code: parsedRequest.code }
   const exportRequest = parsedRequest.request
+  // P3-01: разбор уже отклонил чужой mode; здесь дополнительная страховка для
+  // внутренних вызовов — неизвестный режим не должен доходить до ветвления.
+  if (exportRequest && exportRequest.mode !== undefined && !MCP_EXPORT_MODES.has(exportRequest.mode)) {
+    return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
+  }
   const qaRequest = exportRequest && exportRequest.mode === 'one-tg' ? exportRequest : null
   if (process.env.CHATHUB_DEV_DATA) {
     const norm = p => path.resolve(p).toLowerCase()
@@ -3213,6 +3378,10 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      // P3-01: оболочка тоже в песочнице. preload использует только
+      // contextBridge и ipcRenderer, Node в рендерере оболочки не нужен;
+      // гостям sandbox задаётся отдельно в will-attach-webview.
+      sandbox: true,
       webviewTag: true
     }
   })

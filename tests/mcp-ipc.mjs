@@ -235,7 +235,9 @@ function fixture(t, options = {}) {
       assert.ok(handler, 'канал config:save не зарегистрирован')
       return handler(shellEvent, cfg)
     },
-    openWindow: () => { const win = new FakeWindow(); win.webContents.mainFrame.url = shellUrl; return win },
+    // Второе окно оболочки: в жизни его создаёт createWindow, поэтому фикстура
+    // регистрирует webContents в той же коллекции, что и main (P3-01).
+    openWindow: () => { const win = new FakeWindow(); win.webContents.mainFrame.url = shellUrl; vm.runInContext('shellContents', context).add(win.webContents); return win },
     manifestDir: () => path.join(tmpDir, 'chathub-mcp-export'),
     bridgePath: () => path.join(appDir, 'mcp-export', 'bridge', 'main.js'),
     closeChild(child, stdout, stderr) {
