@@ -41,7 +41,7 @@ async function ensureElectronRuntime() {
 const launcherPath = await ensureBrandedLauncher({ resolveElectron: () => ensureElectronRuntime() })
 
 const appFiles = [
-  'package.json', 'main.js', 'preload.js', 'app-delivery-check.js', 'renderer.js', 'styles.css', 'index.html',
+  'package.json', 'main.js', 'preload.js', 'app-delivery-check.js', 'renderer.js', 'renderer-core', 'styles.css', 'index.html',
   'guest-notification-policy.js', 'mcp-export', 'build', 'LICENSE', 'NOTICE', 'README.md'
 ]
 
