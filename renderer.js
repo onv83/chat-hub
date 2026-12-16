@@ -7597,10 +7597,19 @@ function __chatHubApplyCss(css) {
 /* Телемост: глобальный рельс Яндекса слева. Его класс — _GlobalBarRoot_b9z08_5
    (плюс .yamb-global-bar), поэтому прежний селектор [class^="GlobalBarRoot"]
    не совпадал. insertCSS в этом Electron до гостя не доходит, поэтому правило
-   применяется тем же inline-механизмом __chatHubApplyCss, что и columnCss. */
+   применяется тем же inline-механизмом __chatHubApplyCss, что и columnCss.
+
+   Второе правило — точечное скрытие промо самого веб-клиента Телемоста (это
+   не реклама ChatHub): онбординг-поповер Orb с кнопкой «Попробую», кнопка
+   промо в глобальном баре и промо-блок на домашней странице. Скрываются
+   только эти собственные промо-элементы клиента; полезные подсказки
+   интерфейса не трогаем, поэтому никаких широких [class*=popover]. */
 function ydxHideCssFor(serviceId) {
   return serviceId === 'ydx'
-    ? '[class*="GlobalBarRoot"], .yamb-global-bar { display: none !important; }'
+    ? [
+      '[class*="GlobalBarRoot"], .yamb-global-bar { display: none !important; }',
+      '.Orb-OnboardingPopover, .promozavr-anchor-more-button, .yamb-home-hub-page__promo { display: none !important; }'
+    ].join('\n')
     : ''
 }
 

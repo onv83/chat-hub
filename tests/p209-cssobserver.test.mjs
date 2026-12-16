@@ -406,3 +406,27 @@ test('P2-09 Telemost pin view: dom-ready и did-finish-load дают одну ц
   await h.ctx.applyColumnTweaks(h.view, h.pin)
   assert.equal(h.calls.length, 2, 'new generation applies again')
 })
+
+test('P2-09 Telemost: скрываются только промо самого клиента, без широких правил', () => {
+  const h = ydxHarness()
+  const css = h.ctx.ydxHideCssFor('ydx')
+  const promo = ['.Orb-OnboardingPopover', '.promozavr-anchor-more-button', '.yamb-home-hub-page__promo']
+  for (const selector of promo) assert.ok(css.includes(selector), 'нет селектора ' + selector)
+  // Каждое промо-правило гасит только display и только с !important.
+  for (const chunk of css.split('}')) {
+    if (!promo.some(selector => chunk.includes(selector))) continue
+    assert.match(chunk, /display:\s*none\s*!important/, 'нет display:none !important в ' + chunk.trim())
+  }
+  // Существующее скрытие рельса не сломано.
+  assert.ok(css.includes('[class*="GlobalBarRoot"]'), 'рельс GlobalBarRoot на месте')
+  assert.ok(css.includes('.yamb-global-bar'), 'рельс yamb-global-bar на месте')
+  // Никаких широких правил: иначе скрылись бы и полезные подсказки клиента.
+  assert.doesNotMatch(css, /\[\s*class\s*[*^$|~]?=\s*["']?[^\]]*popover/i)
+  assert.doesNotMatch(css, /:has\(/i)
+  // Другие сервисы возвращают прежнее пустое значение — без этих правил.
+  for (const id of ['tg', 'mm', 'max', 'unknown']) {
+    const other = h.ctx.ydxHideCssFor(id)
+    assert.equal(other, '', id)
+    for (const selector of promo) assert.ok(!other.includes(selector), id + ': ' + selector)
+  }
+})
