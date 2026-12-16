@@ -19,6 +19,7 @@ import {
   ydxFavoriteChats,
   ydxFavoriteChatsDuplicateTitle,
   ydxFiftyPages,
+  ydxItem,
   ydxPageDepthStop,
   ydxPageOne,
   ydxPageThreeMessages,
@@ -596,12 +597,22 @@ test('ydx: две страницы по next_cursor собираются в од
   ])
 })
 
-test('ydx: остановка по глубине не запрашивает следующую страницу и даёт full', async () => {
-  const { ctx, calls } = ydxCtx(ydxFavoriteChats, [ydxPageDepthStop, ydxPageTwo])
+test('ydx: глубина фильтрует старые сообщения и не выдаёт full без доказанного EOF', async () => {
+  // Вторая страница — заведомо старше окна: порядок страниц не гарантирован,
+  // поэтому адаптер дочитывает курсор, но старые записи не попадают в окно.
+  const olderPage = {
+    items: [ydxItem({ id: 205, text: 'совсем старое', created_at: '2026-10-01T00:00:00Z' })],
+    next_cursor: null
+  }
+  const { ctx, calls } = ydxCtx(ydxFavoriteChats, [ydxPageDepthStop, olderPage])
   const result = await adapter('ydx')(ydxChat(), ctx)
   assert.deepEqual(result.messages.map(message => message.messageId), ['301'])
-  assert.equal(result.coverage, 'full')
-  assert.equal(calls.filter(call => call.args && call.args.cursor).length, 0, 'за глубиной листать не нужно')
+  // Порядок страниц/сообщений не гарантирован: «достаточно старая страница» не
+  // доказывает конец истории, поэтому пагинация идёт по курсору, а покрытие
+  // остаётся неполным.
+  assert.equal(result.coverage, 'truncated')
+  assert.match(result.reason, /конец истории/)
+  assert.equal(calls.filter(call => call.args && call.args.cursor).length, 1, 'курсор дочитывается до конца')
 })
 
 test('ydx: отсутствие точного title даёт CHAT_NOT_FOUND', async () => {

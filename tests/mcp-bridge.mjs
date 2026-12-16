@@ -927,7 +927,20 @@ test('YANDEX-ADAPTER: причина усечения доезжает до от
   assert.equal(report.truncated, true)
   const content = fs.readFileSync(report.files[0].path, 'utf8')
   assert.equal(content.includes('прочитанное до сбоя'), true, 'уже прочитанное осталось в файле')
-  assert.ok(content.startsWith('---\nproject: "14544"\nexported_at: "2026-11-23T12:00:00+07:00"\nexported_at_timezone: "Asia/Novosibirsk"\ndepth_days: 3\npartial: true\nincomplete: [ydx]\nsources:\n'))
+  // Первая строка — маркер владельца (P2: владелец файла внутри MD, не в имени).
+  const markerLines = content.split('\n').map(line => line.replace(/\r$/, '')).filter(line => !line.startsWith('# chathub-export-owner-v1:'))
+  assert.deepEqual(markerLines.slice(0, 10), [
+    '---',
+    'project: "14544"',
+    'exported_at: "2026-11-23T12:00:00+07:00"',
+    'exported_at_timezone: "Asia/Novosibirsk"',
+    'depth_days: 3',
+    'partial: true',
+    'incomplete: [ydx]',
+    'sources:',
+    '  - service: ydx',
+    '    title: "Портал-Юг"'
+  ])
 })
 
 // --- M7: режим --probe (проверка соединения без выгрузки) ---
@@ -1689,10 +1702,12 @@ test('prefetched: dayOnly проходит мост без потерь и пе�
   assert.equal(report.chats[0].status, 'ok')
   assert.equal(report.chats[0].count, 2)
   const content = fs.readFileSync(report.files[0].path, 'utf8')
-  // dayOnly доезжает до markdown: у дня только дата, у обычного — дата и время.
+  // dayOnly — известный день без часа: это не доказанный момент времени,
+  // поэтому диапазон строится только по точным датам, а день печатается датой.
   assert.ok(content.includes('| 2026-11-19 | Иван | день из меты |'))
   assert.ok(content.includes('| 2026-11-21 10:15 +07:00 | Иван | время из меты |'))
-  assert.ok(content.includes('Диапазон: 2026-11-19 00:00 +07:00 — 2026-11-21 10:15 +07:00'))
+  assert.ok(content.includes('Диапазон: 2026-11-21 10:15 +07:00 — 2026-11-21 10:15 +07:00'))
+  assert.equal(report.chats[0].undated, 1, 'dayOnly не считается доказанным временем')
 })
 
 test('prefetched: CLI не поднимает коннектор для сервиса, собранного в окне', async t => {
@@ -1855,7 +1870,7 @@ test('ШОВ: prefetched реальной формы (дата-время, dayOn
   const report = await runExport(manifest(dir, [collected]), { adapters: {}, now })
   assert.equal(report.chats[0].status, 'ok')
   assert.equal(report.chats[0].count, 3, 'все три сообщения доехали до отчёта')
-  assert.equal(report.chats[0].undated, 1, 'сообщение без даты посчитано отдельно')
+  assert.equal(report.chats[0].undated, 2, 'dayOnly и сообщение без даты посчитаны отдельно')
   assert.equal(report.files.length, 1)
 
   const content = fs.readFileSync(report.files[0].path, 'utf8')

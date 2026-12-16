@@ -948,3 +948,75 @@ test('R2/D1: секция без дат печатает Диапазон: — �
   assert.ok(row)
   assert.equal(row.startsWith('| — | Иван | Без времени | m1 |'), true)
 })
+// --- Модули окна/лимита/целостности: поведение и покрытие ---
+
+test('chat-limit: разбор, порядок источников и «самые новые N»', () => {
+  const { isValidChatMessageLimit, parseChatMessageLimit, resolveChatMessageLimit, applyChatMessageLimit } = core('chat-limit')
+  assert.equal(isValidChatMessageLimit(1), true)
+  assert.equal(isValidChatMessageLimit(10000), true)
+  assert.equal(isValidChatMessageLimit(0), false)
+  assert.equal(isValidChatMessageLimit(10001), false)
+  assert.equal(parseChatMessageLimit(' 250 '), 250)
+  assert.equal(parseChatMessageLimit('1e3'), null)
+  assert.equal(parseChatMessageLimit('0'), null)
+  assert.equal(resolveChatMessageLimit(undefined, null, '', '300', 200), 300)
+  assert.equal(resolveChatMessageLimit('bogus', undefined), 200)
+  const messages = [
+    { messageId: 'a', timestamp: '2026-11-22T10:00:00+07:00' },
+    { messageId: 'b', timestamp: '2026-11-22T11:00:00+07:00' },
+    { messageId: 'c', timestamp: null }
+  ]
+  const result = applyChatMessageLimit(messages, 2)
+  // undated — самый старый кандидат: при лимите отбрасывается первым.
+  assert.deepEqual(result.messages.map(message => message.messageId), ['a', 'b'])
+  assert.equal(result.limited, true)
+  assert.equal(result.omitted, 1)
+})
+
+test('message-order: дедуп по id, хронология и undated-хвост', () => {
+  const { buildChatWindow } = core('message-order')
+  const entries = [
+    { message: { messageId: 'b', timestamp: '2026-11-22T11:00:00+07:00' }, time: Date.parse('2026-11-22T11:00:00+07:00') },
+    { message: { messageId: 'a', timestamp: '2026-11-22T10:00:00+07:00' }, time: Date.parse('2026-11-22T10:00:00+07:00') },
+    { message: { messageId: 'b', timestamp: '2026-11-22T11:00:00+07:00' }, time: Date.parse('2026-11-22T11:00:00+07:00') },
+    { message: { messageId: 'u', timestamp: null }, time: NaN }
+  ]
+  const window = buildChatWindow(entries, 200)
+  assert.deepEqual(window.messages.map(message => message.messageId), ['a', 'b', 'u'])
+  assert.equal(window.duplicates, 1)
+  assert.equal(window.undated, 1)
+  assert.deepEqual(window.datedMessages.map(message => message.messageId), ['a', 'b'])
+})
+
+test('export-integrity: совпадение окна и файла, потеря строки даёт коды', () => {
+  const { verifyFileIntegrity, INTEGRITY_CODES } = core('export-integrity')
+  const header = [
+    '## Mattermost · Канал',
+    '| Время | Автор | Текст и ссылки | Message ID |',
+    '|---|---|---|---|'
+  ]
+  const sections = [section({
+    messages: [
+      { messageId: 'm1', timestamp: '2026-11-22T10:00:00+07:00', text: 'раз', author: 'Иван', links: [] },
+      { messageId: 'm2', timestamp: '2026-11-22T11:00:00+07:00', text: 'два', author: 'Иван', links: [] }
+    ]
+  })]
+  const good = [...header,
+    '| 2026-11-22 10:00 +07:00 | Иван | раз | m1 |',
+    '| 2026-11-22 11:00 +07:00 | Иван | два | m2 |'
+  ].join('\n')
+  const ok = verifyFileIntegrity({ text: good, sections })
+  assert.equal(ok.ok, true)
+  assert.deepEqual(ok.codes, [])
+  assert.equal(ok.counts.missing, 0)
+
+  const lost = [...header, '| 2026-11-22 10:00 +07:00 | Иван | раз | m1 |'].join('\n')
+  const bad = verifyFileIntegrity({ text: lost, sections })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.codes.includes('MISSING_IDS'), true)
+  assert.equal(bad.codes.includes('COUNT_MISMATCH'), true)
+  assert.equal(bad.codes.includes('NEWEST_MISSING'), true)
+  // Наружу в отчёт идут только коды и счётчики, без самих Message ID.
+  assert.equal(JSON.stringify({ ok: bad.ok, codes: bad.codes, counts: bad.counts }).includes('m2'), false)
+  assert.deepEqual(INTEGRITY_CODES.slice(0, 3), ['MISSING_IDS', 'EXTRA_IDS', 'DUPLICATE_IDS'])
+})

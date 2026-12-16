@@ -300,3 +300,25 @@ test('P2-05 secret: токен живёт в памяти до TTL и стира
   store.clear()
   assert.equal(store.get(), null)
 })
+test('P2-05: схема коннектора закрывает args/env и не пропускает секреты', () => {
+  const schema = require(path.join(root, 'mcp-export', 'bridge', 'connector-schema.js'))
+  assert.deepEqual(schema.validateServiceArgs('mm', []), [])
+  assert.throws(() => schema.validateServiceArgs('mm', ['--debug']), error => error.code === 'CONNECTOR_SCHEMA_INVALID')
+  assert.deepEqual(schema.validateServiceEnv('mm', {
+    MMCHAT_BASE_URL: 'https://mattermost.example.test',
+    MMCHAT_READ_ONLY: 'true',
+    MMCHAT_FAVORITES_FILE: 'C:/Users/test/favorites.json'
+  }), {
+    MMCHAT_BASE_URL: 'https://mattermost.example.test',
+    MMCHAT_READ_ONLY: 'true',
+    MMCHAT_FAVORITES_FILE: 'C:/Users/test/favorites.json'
+  })
+  // Управление загрузчиком процесса из реестра запрещено при любых настройках.
+  assert.throws(() => schema.validateServiceEnv('mm', { NODE_OPTIONS: '--require evil.js' }), error => error.code === 'CONNECTOR_SCHEMA_INVALID')
+  // Секрет не хранится в реестре: имя под секретным шаблоном отвергается.
+  assert.throws(() => schema.validateServiceEnv('mm', { MMCHAT_TOKEN: 'secret' }), error => error.code === 'CONNECTOR_SCHEMA_INVALID')
+  // Read-only Mattermost нельзя снять записью реестра.
+  assert.throws(() => schema.validateServiceEnv('mm', { MMCHAT_READ_ONLY: 'false' }), error => /MMCHAT_READ_ONLY/.test(error.message))
+  assert.equal(schema.isSecretEnvName('YANDEX_TELEMOST_OAUTH_TOKEN'), true)
+  assert.deepEqual(schema.allowedClientEnvKeys('ydx').sort(), ['APPDATA', 'HOME', 'USERPROFILE', 'YANDEX_TELEMOST_OAUTH_TOKEN'].sort())
+})

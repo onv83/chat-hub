@@ -74,12 +74,13 @@ export const ydxPageTwo = {
 }
 
 // Глубина: окно 7 дней от 2026-11-23T04:45:00Z, последнее сообщение старше.
+// Порядок страниц не гарантирован, поэтому курсор всё равно дочитывается.
 export const ydxPageDepthStop = {
   items: [
     ydxItem({ id: 301, text: 'внутри окна', created_at: '2026-11-22T12:00:00Z' }),
     ydxItem({ id: 302, text: 'старше окна', created_at: '2026-11-10T12:00:00Z' })
   ],
-  next_cursor: 'cursor-should-not-be-requested'
+  next_cursor: 'cursor-1'
 }
 
 // Два избранных чата с одинаковым названием — точный title неоднозначен.
