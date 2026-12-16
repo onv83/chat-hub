@@ -1465,58 +1465,6 @@ function readAuthenticodeSignature(filePath) {
   })
 }
 
-// M9-R2 D5: активный manifest помним на уровне модуля, чтобы снять его при выходе.
-let activeMcpManifestPath = ''
-
-// Ленивая уборка при каждом старте экспорта: manifest'ы старше часа.
-function sweepStaleMcpManifests() {
-  try {
-    const dir = path.join(os.tmpdir(), 'chathub-mcp-export')
-    const cutoff = Date.now() - 60 * 60 * 1000
-    for (const name of fs.readdirSync(dir)) {
-      if (!name.startsWith('chathub-manifest-') || !name.endsWith('.json')) continue
-      const file = path.join(dir, name)
-      try {
-        if (fs.statSync(file).mtimeMs < cutoff) fs.unlinkSync(file)
-      } catch {}
-    }
-  } catch {}
-}
-
-function forgetMcpManifest(file) {
-  if (activeMcpManifestPath === file) activeMcpManifestPath = ''
-}
-
-function cleanupActiveMcpManifest() {
-  const file = activeMcpManifestPath
-  activeMcpManifestPath = ''
-  if (!file) return
-  try { fs.unlinkSync(file) } catch {}
-}
-
-app.on('will-quit', cleanupActiveMcpManifest)
-app.on('before-quit', cleanupActiveMcpManifest)
-
-function writeMcpManifest(manifest) {
-  if (process.env.CHATHUB_DEV_DATA) {
-    const dir = fs.mkdtempSync(path.join("C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2", 'manifest', 'run-'))
-    const file = path.join(dir, 'chathub-manifest-' + process.pid + '-' + crypto.randomBytes(8).toString('hex') + '.json')
-    fs.writeFileSync(file, JSON.stringify(manifest), { encoding: 'utf8', flag: 'wx' })
-    return file
-  }
-  sweepStaleMcpManifests()
-  const dir = path.join(os.tmpdir(), 'chathub-mcp-export')
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const name = 'chathub-manifest-' + process.pid + '-' + crypto.randomBytes(8).toString('hex') + '.json'
-  const file = path.join(dir, name)
-  // 0600: в manifest названия чатов и номера проектов; chmod на Windows может
-  // не примениться, поэтому он в try/catch
-  fs.writeFileSync(file, JSON.stringify(manifest), { encoding: 'utf8', mode: 0o600 })
-  try { fs.chmodSync(file, 0o600) } catch {}
-  activeMcpManifestPath = file
-  return file
-}
-
 // MAX: запрос сбора в окно-оболочку. Только pinId/url/title — ничего лишнего
 // из manifest в renderer не уходит. windowStartMs — граница глубины (те же
 // depthDays из конфига, что у моста): по ней сборщик отмечает покрытие 'full',
@@ -1527,6 +1475,10 @@ function maxPrefetchedRequest(chats, options = {}) {
     schemaVersion: 2,
     scope: 'all_history',
     cutoffMs: Number.isSafeInteger(options.cutoffMs) ? options.cutoffMs : null,
+    // Нижняя граница окна глубины: те же depthDays, что у TG и моста. По ней
+    // сборщик отличает дошедшую до глубины ленту от просто последнего окна.
+    windowStartMs: Number.isSafeInteger(options.windowStartMs) ? options.windowStartMs
+      : (Number.isSafeInteger(options.cutoffMs) ? options.cutoffMs - mcpDepthDays() * 24 * 60 * 60 * 1000 : null),
     runId: typeof options.runId === 'string' ? options.runId : '',
     generation: typeof options.generation === 'string' ? options.generation : '',
     timeoutMs: 65000,

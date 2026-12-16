@@ -787,6 +787,10 @@ async function runExportBatch(manifest, options = {}) {
           if (Array.isArray(rawMessage.links) && (Object.getPrototypeOf(rawMessage.links) !== Array.prototype || Object.getOwnPropertySymbols(rawMessage.links).length || Object.values(Object.getOwnPropertyDescriptors(rawMessage.links)).some(desc => !Object.prototype.hasOwnProperty.call(desc, 'value')))) attestableShape = false
         }
         let value = timestampValue(message && message.timestamp)
+        // День без времени — это отсутствие надёжной метки и в legacy-окне:
+        // иначе dayOnly-сообщение сортировалось бы по полуночи и проверка
+        // порядка в файле справедливо ругалась бы (хвост undated допустим).
+        if (!isV2 && message && message.dayOnly === true) value = NaN
         if (isV2) {
           const raw = message && message.timestamp
           // Ten-digit epoch-like numbers may be seconds or milliseconds; do not
@@ -1079,14 +1083,17 @@ async function runExportBatch(manifest, options = {}) {
         broken: state.broken
       }
     } catch (error) {
-      const candidateCode = codeOf(error, 'adapter_error')
-      const code = ['EXPORT_CANCELLED', 'RUN_MISMATCH'].includes(candidateCode) ? candidateCode : ((chat.service === 'ydx' && candidateCode === 'MALFORMED_RESPONSE') || ['ADAPTER_INVALID', 'CHAT_TIMEOUT', 'REQUEST_TIMEOUT', 'CONNECTOR_EXIT', 'CONNECTOR_SPAWN', 'PROTOCOL_ERROR', 'CONNECTOR_MISSING', 'TOOL_NOT_ALLOWED', 'TIMEZONE_UNCONFIRMED'].includes(candidateCode) ? candidateCode : 'adapter_error')
+      // Код адаптера — метка, а не текст: codeOf оставляет только [A-Za-z0-9_],
+      // safeCode вычищает секреты из env. Закрытый whitelist здесь терял бы
+      // TOOL_ERROR/TOKEN_MISSING/CHAT_NOT_FOUND и превращал разные сбои в один
+      // adapter_error; произвольный текст кодом стать не может.
+      const code = safeCode(codeOf(error, 'adapter_error'), 'adapter_error')
       const failed = { pinId: chat.pinId, service: chat.service, status: 'error', code, coverage: null, count: 0, undated: 0, ...(isV2 ? { acquisition: code === 'EXPORT_CANCELLED' ? 'cancelled' : 'error', complete: false } : {}) }
       // P2-14: отсутствие настройки коннектора — не ошибка чтения источника:
       // код и сообщение называют именно коннектор сервиса.
       const errorEntry = code === 'CONNECTOR_MISSING'
         ? { code, message: 'коннектор не настроен: ' + safe(typeof chat.service === 'string' && chat.service ? chat.service : 'unknown') }
-        : { code, message: 'Не удалось собрать данные чата' }
+        : { code, message: safe(error && error.message ? error.message : 'Не удалось собрать данные чата') }
       return {
         chat: failed,
         projects,

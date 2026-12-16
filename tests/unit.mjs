@@ -331,7 +331,7 @@ test('MAX rounded and unsafe badge labels remain unknown rather than a verified 
         if (selector === 'span.name' || selector === 'h3.title') return { textContent: 'MAX room' }
         return null
       },
-      querySelectorAll(selector) { return selector === '.indicator' ? [{ textContent: badge }] : [] }
+      querySelectorAll(selector) { return selector === '.indicator' || selector === '.indicator, .counter' ? [{ textContent: badge }] : [] }
     }
     const ctx = sandbox(['__chatHubMaxUnread'], {
       document: { querySelectorAll(selector) { return selector === 'aside div.item' ? [row] : [] } },
@@ -1035,7 +1035,10 @@ test('Settings project typing stays local and blur persists a normalized mcpProj
 
   input.value = '  Портал   Юг  '
   input.oninput({ target: input })
-  assert.equal(f.pin.mcpProject, '  Портал   Юг  ')
+  // P2-02: набор живёт в локальном черновике; подтверждённый пин не мутирует
+  // до успешной записи config.json.
+  assert.equal(f.h.state.pinDrafts[f.pin.id].mcpProject, '  Портал   Юг  ')
+  assert.equal(f.pin.mcpProject, undefined, 'typing alone must not mutate the confirmed pin')
   assert.equal(writes.length, 0, 'typing alone must not persist')
 
   await input.onblur({ target: input })
@@ -1050,7 +1053,7 @@ test('Settings project typing stays local and blur persists a normalized mcpProj
 
   input.value = 'x'.repeat(100)
   input.oninput({ target: input })
-  assert.equal(f.pin.mcpProject.length, 80, 'input is capped at 80 characters')
+  assert.equal(f.h.state.pinDrafts[f.pin.id].mcpProject.length, 80, 'draft is capped at 80 characters')
   await input.onblur({ target: input })
   assert.equal(f.pin.mcpProject, 'x'.repeat(80))
   assert.equal(writes.at(-1).pinned.find(pin => pin.id === f.pin.id).mcpProject, 'x'.repeat(80))
@@ -3932,13 +3935,15 @@ test('журнал сеансов: mm/tg/ydx пишут unknown и не рису
   // MAX-состояние/маркеры не появляются.
   const pin = { id: 'synthetic', serviceId: 'tg', title: 'Synthetic room', url: 'https://fixture.invalid/-123' }
   const badges = []
-  const view = { isConnected: true, async executeJavaScript() { return JSON.stringify({ favs: [{ id: 'synthetic', found: true, count: 0, mentions: 0 }] }) } }
+  // Гость исполняет сериализованный экстрактор; стенд возвращает ровно его
+  // ответ — '{}' без favs, то есть неразобранное наблюдение «unknown».
+  const view = { isConnected: true, async executeJavaScript() { return '{}' } }
   const pollState = {
     cfg: { services: [{ id: 'tg' }], pinned: [pin], activity: {} },
     svcViews: { tg: view }, pinViews: {}, activePinId: '',
     pinAvatars: { synthetic: 'cached' }, unreadTotals: {}, unreadTotalsAt: {}, unreadBaseC: {}, unreadBaseM: {},
     prevUnread: {}, rankAct: {}, lastMsgAt: {}, lastMsgText: {}, lastMsgPreview: {}, liveAct: {}, svcTabTotals: {},
-    unreadDots: {}, serviceSessionLog: { mm: [], max: [], tg: [], ydx: [] }, serviceTimeFallbackLog: []
+    tgPeerOf: {}, unreadDots: {}, serviceSessionLog: { mm: [], max: [], tg: [], ydx: [] }, serviceTimeFallbackLog: []
   }
   const poll = sandbox(['pollUnreadService', 'unreadViewState', 'unreadGuestCall', 'tabBadgeTotal', 'unreadDeltaFor',
     'shouldBumpLiveAct', 'shouldMergeDomTime', 'restorePreviewAuthor', 'probeActivePinView', 'mergeActivePinViewMetadata',
@@ -3949,6 +3954,10 @@ test('журнал сеансов: mm/tg/ydx пишут unknown и не рису
     ...SESSION_JOURNAL_FUNCS], {
     Date: sessionClock(now), state: pollState, favoritesOf: () => [pin], svcViewFor: () => view,
     document: { querySelector: () => null }, updateBadge2: (...args) => badges.push(args), updateBadge() {},
+    // Швы сериализуемого экстрактора: без них построение гостевого скрипта
+    // падает до ответа, и журнал сеанса не проверяется вовсе.
+    __chatHubGrabAvatar: function () {}, __chatHubScanRows: async collect => collect(), __chatHubBoundedAvatar: async () => null,
+    formatMaxPreview: () => '',
     sortFavoritesByActivity() {}, scheduleActSave() {}, ...SESSION_JOURNAL_CONSTS
   })
   poll.UNREAD_EXTRACTORS = { tg: function () { return '{}' } }

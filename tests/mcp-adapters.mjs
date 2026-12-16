@@ -551,7 +551,10 @@ test('ydx: чат ищется по точному title, страница за�
     { toolName: 'favorite_chat_messages_list', args: { chat_id: YDX_CHAT_ID, limit: 50 } }
   ])
   assert.equal(result.messages.length, 3)
-  assert.equal(result.coverage, 'full')
+  // Контракт Телемоста не отличает конец истории от отсутствующего cursor:
+  // отсутствие next_cursor — не доказанная полнота.
+  assert.equal(result.coverage, 'truncated')
+  assert.match(result.reason, /конец истории/)
 })
 
 test('ydx: id становится messageId, автор — display_name, время — created_at', async () => {
@@ -590,7 +593,8 @@ test('ydx: две страницы по next_cursor собираются в од
   const { ctx, calls } = ydxCtx(ydxFavoriteChats, [ydxPageOne, ydxPageTwo])
   const result = await adapter('ydx')(ydxChat(), ctx)
   assert.deepEqual(result.messages.map(message => message.messageId), ['201', '202', '203', '204'])
-  assert.equal(result.coverage, 'full')
+  assert.equal(result.coverage, 'truncated')
+  assert.match(result.reason, /конец истории/)
   assert.deepEqual(calls.slice(1).map(call => call.args), [
     { chat_id: YDX_CHAT_ID, limit: 50 },
     { cursor: 'cursor-1' }

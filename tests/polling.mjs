@@ -687,6 +687,10 @@ test('active-chat fast probe does not starve normal metadata collection', async 
 
 test('MM hidden stale physical guest reloads once and next poll publishes current unread', async () => {
   const h = harness(['mm']); h.loadMM()
+  // Видимость панели: сервисная вкладка скрыта. Без панели код не имеет права
+  // перезагружать вьюху (видимость неизвестна), но этот сценарий — ровно
+  // «скрытая сервисная вкладка с зависшим гостем».
+  h.ctx.document.querySelector = () => ({ classList: { contains: () => false } })
   const stuck = deferred()
   h.replies.mm = () => stuck.promise
   const first = h.ctx.mmLastPosts()

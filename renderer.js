@@ -3035,19 +3035,20 @@ function makeChatRow(p, labels) {
       await queueConfigSave(async () => {
         const live = state.cfg.pinned.find(item => item.id === pinId)
         if (!live) throw new Error('Favourite no longer exists')
-        const hadAnnotation = Object.prototype.hasOwnProperty.call(live, 'annotation')
-        const previous = live.annotation
+        // Кандидат собирается в очереди и не мутирует подтверждённый cfg до
+        // успеха: иначе параллельная полная запись (тема, порядок, любой
+        // saveConfig) успела бы снять снимок с несохранённого комментария и
+        // после отказа восстановила бы его на диске.
+        const candidate = cloneConfigForSave(state.cfg)
+        const target = candidate.pinned.find(item => item.id === pinId)
+        if (!target) throw new Error('Favourite no longer exists')
+        if (next) target.annotation = next
+        else delete target.annotation
+        const rawSave = window.hub.saveConfig
+        await rawSave(candidate)
+        state.confirmedCfg = cloneConfigForSave(candidate)
         if (next) live.annotation = next
         else delete live.annotation
-        const rawSave = window.hub.saveConfig
-        try {
-          await rawSave(cloneConfigForSave(state.cfg))
-          state.confirmedCfg = cloneConfigForSave(state.cfg)
-        } catch (error) {
-          if (hadAnnotation) live.annotation = previous
-          else delete live.annotation
-          throw error
-        }
       })
     } catch (error) {
       delete pending[pinId]
@@ -3101,18 +3102,17 @@ function makeChatRow(p, labels) {
       await queueConfigSave(async () => {
         const live = state.cfg.pinned.find(item => item.id === pinId)
         if (!live) throw new Error('Favourite no longer exists')
-        const had = Object.prototype.hasOwnProperty.call(live, 'mcpProject')
-        const previous = live.mcpProject
+        // Тот же принцип, что и у комментария: не мутируем подтверждённый cfg
+        // до успешной записи.
+        const candidate = cloneConfigForSave(state.cfg)
+        const target = candidate.pinned.find(item => item.id === pinId)
+        if (!target) throw new Error('Favourite no longer exists')
+        if (next) target.mcpProject = next
+        else delete target.mcpProject
+        await window.hub.saveConfig(candidate)
+        state.confirmedCfg = cloneConfigForSave(candidate)
         if (next) live.mcpProject = next
         else delete live.mcpProject
-        try {
-          await window.hub.saveConfig(cloneConfigForSave(state.cfg))
-          state.confirmedCfg = cloneConfigForSave(state.cfg)
-        } catch (error) {
-          if (had) live.mcpProject = previous
-          else delete live.mcpProject
-          throw error
-        }
       })
     } catch (error) {
       delete pending[key]
@@ -4613,10 +4613,17 @@ function probeGuestLoginState(view, serviceId) {
 
 function unreadGuestCall(view, key, operation) {
   const entry = unreadViewState(view)
+  // Токен прошлого поколения документа не владеет ключом: его результат всё
+  // равно отбрасывается сверкой epoch. Иначе физический вызов, зависший на
+  // прежнем документе (навигация не всегда его завершает), навсегда блокировал
+  // бы повторный опрос того же ключа. Вызовы других ключей не освобождаются:
+  // одиночность физической операции на вьюху остаётся.
+  const previous = entry.pending.get(key)
+  if (previous && typeof previous.epoch === 'number' && previous.epoch !== entry.epoch) entry.pending.delete(key)
   if (entry.pending.has(key) || (state.cfg.priorityPollingEnabled === true && entry.pending.size > 0)) {
     return Promise.reject(new Error('Unread guest still busy'))
   }
-  const token = { startedAt: Date.now() }
+  const token = { startedAt: Date.now(), epoch: entry.epoch }
   const epoch = entry.epoch
   entry.pending.set(key, token)
   return Promise.resolve().then(operation).then(value => {
@@ -6501,6 +6508,12 @@ async function pollUnreadService(svc, job, optionalIds, options) {
             })()`
           ) }))
           const r = JSON.parse(out)
+          // TG-состояние фиксируется по ЛЮБОМУ разобранному ответу сервисной
+          // вкладки, включая ответ без favs: это «unknown», а не отсутствие
+          // наблюдения. Иначе битый ответ не попадал бы в общий журнал.
+          if (svc.id === 'tg' && cand === state.svcViews[svc.id]) {
+            tgSessionObs = { state: sessionObservation(r) }
+          }
           if (!r || !Array.isArray(r.favs)) throw new Error('Invalid unread response')
           // Пока гость исполнял скрипт, документ мог смениться (переход на
           // вход/другой адрес). Результат прежнего документа не применяем.
@@ -6522,12 +6535,6 @@ async function pollUnreadService(svc, job, optionalIds, options) {
           // MAX: состояние сессии читаем только с сервисной вкладки (полный
           // список). Пин-вьюха одного чата для решения о разлогине не годится.
           if (svc.id === 'max' && r.session && cand === state.svcViews[svc.id]) maxSessionObs = r.session
-          // TG: состояние сессии читаем только с сервисной вкладки (полный
-          // список). Пин-вьюха одного чата для решения о разлогине не годится:
-          // в ней остаётся отрисованная ранее лента/строки.
-          if (svc.id === 'tg' && cand === state.svcViews[svc.id]) {
-            tgSessionObs = { state: r.auth === true ? 'auth' : 'ok' }
-          }
           // TG: запоминаем сопоставление пин → числовой peer-id (после первого
           // нахождения по названию дальше матчуем по pid быстро и однозначно)
           if (svc.id === 'tg' && r && r.favs) {
@@ -9816,17 +9823,53 @@ async function __chatHubCollectMaxHistory(requestJson) {
       return { record, unsupported }
     } catch (e) { return { record: null, unsupported: true } }
   }
+  // DOM-диагностика чтения перед отправкой в отчёт: только известные поля,
+  // короткие списки и усечённые однострочные тексты. Это редактирование
+  // (redaction) текстовых сэмплов, а не их выбрасывание: без diag нельзя
+  // отличить «капсул нет» от «капсула есть, но другой текст».
+  function sanitizeMaxDiag(value) {
+    try {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+      const num = v => Number.isFinite(v) ? v : 0
+      const text = (v, max) => String(v == null ? '' : v)
+        .replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+      const list = (v, limit, max) => Array.isArray(v) ? v.slice(0, limit).map(x => text(x, max)).filter(Boolean) : []
+      const nodes = (v, limit) => Array.isArray(v) ? v.slice(0, limit).map(n => ({
+        tag: text(n && n.tag, 20), cls: text(n && n.cls, 120), text: text(n && n.text, 80)
+      })) : undefined
+      const out = {
+        roots: num(value.roots),
+        capsuleCount: num(value.capsuleCount),
+        capsuleSamples: list(value.capsuleSamples, 5, 80),
+        separatorCount: num(value.separatorCount),
+        separatorSamples: list(value.separatorSamples, 5, 80),
+        wrapperCount: num(value.wrapperCount),
+        metaCount: num(value.metaCount),
+        metaSamples: list(value.metaSamples, 3, 80),
+        historyClasses: list(value.historyClasses, 20, 120)
+      }
+      if (value.docCapsules && typeof value.docCapsules === 'object') {
+        out.docCapsules = { total: num(value.docCapsules.total), texts: list(value.docCapsules.texts, 5, 80) }
+      }
+      if (Array.isArray(value.dateLikeNodes)) out.dateLikeNodes = nodes(value.dateLikeNodes, 8)
+      if (Array.isArray(value.firstChildren)) out.firstChildren = nodes(value.firstChildren, 25)
+      if (Array.isArray(value.metaWithDate)) out.metaWithDate = list(value.metaWithDate, 5, 80)
+      return out
+    } catch (e) { return undefined }
+  }
   const call = (fn, ...args) => {
     if (!runCurrent()) return Promise.resolve(__chatHubMaxTimeout('fenced'))
     if (fn === __chatHubMaxReadWindow) {
       // Filter inside the guest before its result crosses back into the shell.
-      // Diagnostics are deliberately discarded: DOM samples can contain text.
-      const script = '(function __chatHubMaxReadWindow(cutoff){try{const read=(' + fn.toString() + '), stamp=(' + __chatHubMaxStamp.toString() + '), normalize=(' + normalizeMaxObservation.toString() + ');' +
-        'const raw=JSON.parse(read(false));if(!raw||raw.ok!==true)return JSON.stringify({ok:false,code:raw&&raw.code==="HISTORY_EMPTY"?"HISTORY_EMPTY":"MALFORMED_DOM"});' +
+      // diag едет только с первым MAX-чатом и только после redaction текстов.
+      const withDiag = args[0] === true
+      const script = '(function __chatHubMaxReadWindow(cutoff,withDiag){try{const read=(' + fn.toString() + '), stamp=(' + __chatHubMaxStamp.toString() + '), normalize=(' + normalizeMaxObservation.toString() + '), diagOf=(' + sanitizeMaxDiag.toString() + ');' +
+        'const raw=JSON.parse(read(withDiag));const diag=withDiag&&raw&&typeof raw.diag==="object"&&!Array.isArray(raw.diag)?diagOf(raw.diag):undefined;' +
+        'if(!raw||raw.ok!==true)return JSON.stringify(diag?{ok:false,code:raw&&raw.code==="HISTORY_EMPTY"?"HISTORY_EMPTY":"MALFORMED_DOM",diag}:{ok:false,code:raw&&raw.code==="HISTORY_EMPTY"?"HISTORY_EMPTY":"MALFORMED_DOM"});' +
         'let excluded=0,unsupported=false;const messages=[];for(const item of Array.isArray(raw.messages)?raw.messages:[]){' +
         'const n=normalize(item);if(n.unsupported)unsupported=true;if(!n.record)continue;const v=n.record;const s=stamp(v.date,v.time,v.dayOnly);const ms=s?Date.parse(s):NaN;' +
         'if(Number.isFinite(ms)&&ms>cutoff){excluded++;continue}messages.push(v)}' +
-        'return JSON.stringify({ok:true,messages,excludedAfterCutoff:excluded,unsupportedFields:unsupported})}catch(e){return JSON.stringify({ok:false,code:"MALFORMED_DOM"})}})(' + JSON.stringify(request.cutoffMs) + ')'
+        'return JSON.stringify(diag?{ok:true,messages,excludedAfterCutoff:excluded,unsupportedFields:unsupported,diag}:{ok:true,messages,excludedAfterCutoff:excluded,unsupportedFields:unsupported})}catch(e){return JSON.stringify({ok:false,code:"MALFORMED_DOM"})}})(' + JSON.stringify(request.cutoffMs) + ',' + JSON.stringify(withDiag) + ')'
       return wv.executeJavaScript(script)
     }
     return wv.executeJavaScript('(' + fn.toString() + ')(' + args.map(arg => JSON.stringify(arg)).join(', ') + ')')
@@ -14507,6 +14550,23 @@ function renderMcpSettings(host) {
   })
   const dirRow = mcpEl('div', { class: 'mcp-row' }, [dirLabel, dirInput, chooseBtn, openBtn, dirStatus])
 
+  // Глубина выгрузки: граница окна depthDays (main превращает её в
+  // windowStartMs для MAX/Телемоста). Значение — целое 1..30, живёт в конфиге.
+  const depth = normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays)
+  const depthLabel = mcpEl('label', { class: 'mcp-label', text: 'Глубина выгрузки', attrs: { for: 'mcp-depth' } })
+  const depthInput = mcpEl('input', {
+    id: 'mcp-depth',
+    class: 'mcp-range',
+    type: 'range',
+    min: '1',
+    max: '30',
+    step: '1',
+    value: String(depth),
+    attrs: { 'aria-valuetext': mcpDepthText(depth) }
+  })
+  const depthValue = mcpEl('span', { id: 'mcp-depth-label', class: 'mcp-depth-label', text: mcpDepthText(depth), attrs: { 'aria-live': 'polite' } })
+  const depthRow = mcpEl('div', { class: 'mcp-row mcp-depth' }, [depthLabel, depthInput, depthValue])
+
   const historyNote = mcpEl('div', { text: 'Цель — вся доступная история до начала запуска. Проектные MD сохраняются частями по чатам с общим номером запуска. Ограничения источников могут сократить выгрузку; проверяйте отчёт.' })
 
   // Бегунок лимита сообщений на чат: значение живёт в конфиге рядом с
@@ -14619,7 +14679,7 @@ function renderMcpSettings(host) {
 
   host.appendChild(mcpEl('fieldset', { class: 'setting-group mcp-settings', dataset: { settingGroup: 'mcp' } }, [
     mcpEl('legend', { text: 'Выгрузка в Markdown' }),
-    dirRow, historyNote, chatLimit.row, cards, exportAllRow, runRow, planLine, report, progressBlock
+    dirRow, depthRow, historyNote, chatLimit.row, cards, exportAllRow, runRow, planLine, report, progressBlock
   ]))
 }
 
@@ -14772,6 +14832,8 @@ function initMcpSettings(sec) {
   const dirInput = root.querySelector('#mcp-export-dir')
   const chooseBtn = root.querySelector('#mcp-choose-dir')
   const openBtn = root.querySelector('#mcp-open-dir')
+  const depthInput = root.querySelector('#mcp-depth')
+  const depthLabel = root.querySelector('#mcp-depth-label')
   const runBtn = root.querySelector('#mcp-export-run')
   const runHint = root.querySelector('#mcp-run-hint')
   const dirStatus = root.querySelector('#mcp-dir-status')
@@ -14789,6 +14851,22 @@ function initMcpSettings(sec) {
     openBtn.disabled = !(state.cfg && typeof state.cfg.mcpExportDir === 'string' && state.cfg.mcpExportDir.trim())
   }
   syncOpenDir()
+
+  // Ползунок пишет только целое число дней; сохранение идёт через общий фасад.
+  if (depthInput) {
+    const depth = normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays)
+    depthInput.value = String(depth)
+    if (depthLabel) depthLabel.textContent = mcpDepthText(depth)
+    if (typeof depthInput.setAttribute === 'function') depthInput.setAttribute('aria-valuetext', mcpDepthText(depth))
+    depthInput.oninput = () => {
+      const value = normalizeMcpDepth(depthInput.value)
+      depthInput.value = String(value)
+      state.cfg.mcpExportDepthDays = value
+      if (depthLabel) depthLabel.textContent = mcpDepthText(value)
+      if (typeof depthInput.setAttribute === 'function') depthInput.setAttribute('aria-valuetext', mcpDepthText(value))
+      saveConfig(state.cfg).catch(() => {})
+    }
+  }
 
   // Пересборка панели не трогает подписку запуска: она живёт в модульной
   // переменной и снимается только по завершении выгрузки.
@@ -16184,10 +16262,16 @@ function renderPinRows(host) {
       commitQueues[p.id] = run.then(() => {}, () => {})
       return run
     }
-    titleInput.oninput = e => { pinDraft.title = String(e.target.value); seqOf().title++; redrawList() }
-    commentInput.oninput = e => { pinDraft.annotation = String(e.target.value).slice(0, 80); seqOf().annotation++; redrawList() }
+    // Черновик строки может быть очищен предыдущим успешным коммитом: объект
+    // pinDraft остаётся живым в замыкании, поэтому перед записью возвращаем его
+    // в карту state.pinDrafts. Иначе новый ввод после сохранения не доходил бы
+    // до списка чатов и до повторной проверки «изменилось ли».
+    const keepDraft = () => { drafts[p.id] = pinDraft }
+    titleInput.oninput = e => { keepDraft(); pinDraft.title = String(e.target.value); seqOf().title++; redrawList() }
+    commentInput.oninput = e => { keepDraft(); pinDraft.annotation = String(e.target.value).slice(0, 80); seqOf().annotation++; redrawList() }
     // Пустой ввод сразу убирает черновик: в config.json не должно появиться mcpProject: "".
     projectInput.oninput = e => {
+      keepDraft()
       pinDraft.mcpProject = String(e.target.value).slice(0, 80)
       seqOf().mcpProject++
       redrawList()

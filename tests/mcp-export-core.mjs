@@ -164,7 +164,8 @@ test('Манифест содержит только привязанные ча
     chatId: 'team/general',
     title: 'Общий',
     url: 'https://mm.example.test/team/channels/general',
-    projects: ['14544', '15955']
+    projects: ['14544', '15955'],
+    mcpProject: '14544, 15955'
   }])
   assert.equal(result.skipped.length, 1)
   assert.equal(result.skipped[0].pinId, 'bad')
@@ -845,7 +846,8 @@ test('R1: MAX с отрицательным числовым id принимае
     chatId: '-1001234567890',
     title: 'Группа',
     url: 'https://web.max.ru/-1001234567890',
-    projects: ['15955']
+    projects: ['15955'],
+    mcpProject: '15955'
   }])
 })
 
@@ -875,7 +877,8 @@ test('YANDEX-ADAPTER: пин Яндекса с проектом попадает
     chatId: null,
     title: 'Портал-Юг',
     url: 'https://telemost.yandex.ru/chats/0%2F11%2Faaaaaaaa-1111-4111-8111-111111111111',
-    projects: ['14544']
+    projects: ['14544'],
+    mcpProject: '14544'
   }])
 })
 
