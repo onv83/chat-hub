@@ -5,9 +5,9 @@
 // Стенды больше не вырезают реализации из текста renderer.js: они читают те же
 // файлы, которые подключает index.html, и исполняют их в своём контексте.
 // Порядок фиксирован: сначала контракт лимита (на него опирается панель), затем
-// вердикт, избранное и планировщик опроса. Имена функций/констант остаются
-// глобальными, как в браузере, поэтому извлечённые из renderer.js обёртки
-// работают без правок.
+// вердикт, избранное, планировщик опроса и управление webview. Имена
+// функций/констант остаются глобальными, как в браузере, поэтому извлечённые
+// из renderer.js обёртки работают без правок.
 
 const fs = require('node:fs')
 const path = require('node:path')
@@ -15,7 +15,7 @@ const vm = require('node:vm')
 
 const ROOT = path.resolve(__dirname, '..')
 const CORE_DIR = path.join(ROOT, 'renderer-core')
-const CORE_FILES = Object.freeze(['message-limit.js', 'report-verdict.js', 'favorites.js', 'scheduler.js'])
+const CORE_FILES = Object.freeze(['message-limit.js', 'report-verdict.js', 'favorites.js', 'scheduler.js', 'webview-lifecycle.js'])
 // P2-16: гостевые экстракторы и их статические помощники вынесены из
 // renderer.js. Стенды, которые вырезают функции по имени из текста, читают
 // реальный core-файл; index.html подключает его до renderer.js в том же
@@ -67,7 +67,22 @@ function loadRendererCore(ctx, names = CORE_FILES) {
   for (const name of names) vm.runInContext(coreSource(name), ctx)
 }
 
+// Состояние очереди предзагрузки остаётся в renderer.js: это общие лексические
+// имена (preloadQueue / preloadBusy / PRELOAD_REASON_USER), которые читают и
+// обёртки, и core. Стенды объявляют их из реального текста renderer.js, чтобы
+// не дублировать значения и не разойтись с приложением.
+function queueStateSource(rendererPath = path.join(ROOT, 'renderer.js')) {
+  const src = fs.readFileSync(rendererPath, 'utf8')
+  const lines = [/^const preloadQueue = \[\]\s*$/m, /^let preloadBusy = false\s*$/m, /^const PRELOAD_REASON_USER = .*$/m].map(re => {
+    const match = re.exec(src)
+    if (!match) throw new Error('renderer.js: не найдено состояние очереди предзагрузки')
+    return match[0].trim()
+  })
+  return lines.join('\n')
+}
+
 module.exports = {
   ROOT, CORE_DIR, CORE_FILES, GUEST_FILE,
-  coreSource, coreSourceAll, guestSource, guestFunctionSources, rendererSourceWithGuests, loadRendererCore
+  coreSource, coreSourceAll, guestSource, guestFunctionSources, rendererSourceWithGuests, loadRendererCore,
+  queueStateSource
 }

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import rendererCore from './renderer-core.cjs'
-const { rendererSourceWithGuests } = rendererCore
+const { rendererSourceWithGuests, loadRendererCore, queueStateSource } = rendererCore
 const source = rendererSourceWithGuests()
 function fn(name) {
   const start = source.search(new RegExp('^(?:async )?function ' + name + '\\(', 'm'))
@@ -13,8 +13,18 @@ function fn(name) {
   return source.slice(start, end + 2)
 }
 function context(names, extra = {}) {
-  const ctx = vm.createContext({ console, ...extra })
-  for (const name of names) vm.runInContext(fn(name), ctx)
+  const ctx = vm.createContext({ console })
+  // Реальные core-файлы до заглушек стенда: обёртки renderer.js вызывают
+  // ChatHubWebviewLifecycle, а заглушки теста важнее определений core.
+  loadRendererCore(ctx)
+  Object.assign(ctx, extra)
+  for (const name of names) {
+    let definition = null
+    try { definition = fn(name) } catch (e) { definition = null }
+    if (definition) { vm.runInContext(definition, ctx); continue }
+    // Функция могла переехать в core — тогда её даёт загрузчик выше.
+    assert.equal(typeof ctx[name], 'function', 'функция не найдена: ' + name)
+  }
   return ctx
 }
 function clock() {
@@ -165,6 +175,7 @@ function watchdogContext(pinBackgroundActive = false) {
   const state = { cfg: { services: ['mm', 'tg', 'max', 'ydx'].map(id => ({ id, partition: 'fixture' })), pinned: [{ id: 'p', serviceId: 'tg', url: 'https://synthetic.invalid/p' }], columnCss: { tg: '.fixture{}' }, selectedPinId: 'p', pinBackgroundActive }, activePinId: 'p', pinViews: {}, lastUsed: {}, svcViews: { tg: {} } }
   let calls = 0, physical = 0, peak = 0, syncError = false
   const ctx = context(['ensurePinView', 'destroyPinView', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob',
+    'preloadStatsState', 'preloadReasonStats', 'recordPreloadWait', 'preloadQueueStats',
     'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview', 'muteMessengerAudio',
     'cssProbeEntry', 'cssProbeDue', 'cssProbeRetryDelay', 'cssProbeFailed', 'cssProbeSweep', 'ensureCssProbe'], {
     ...time, state,
@@ -182,7 +193,8 @@ function watchdogContext(pinBackgroundActive = false) {
   })
   for (const line of source.match(/^const CSS_PROBE_[A-Z_]+ = .*$/gm) || []) vm.runInContext(line, ctx)
   vm.runInContext(source.match(/^const cssProbeController = .*$/m)[0], ctx)
-  vm.runInContext(source.slice(source.indexOf('const preloadQueue = []'), source.indexOf('function enqueueLoad(')), ctx)
+  // Состояние очереди — объявления из реального renderer.js.
+  vm.runInContext(queueStateSource(), ctx)
   const pin = { id: 'p', serviceId: 'tg', url: 'https://synthetic.invalid/p' }
   const view = ctx.ensurePinView(pin)
   // Один общий таймер: тик дергает его колбэк, а не отдельный __hubTimer вьюхи.
@@ -293,9 +305,11 @@ test('CSS watchdog: 100 create/destroy cycles release timers; late settlements c
 function queueContext() {
   const time = clock()
   const state = { pinViews: {}, lastUsed: {} }
-  const ctx = context(['enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'destroyPinView', 'trimPinViews', 'destroyHubWebview'], { ...time, state, eventFastpathDisarm() {} })
+  const ctx = context(['enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'preloadStatsState', 'preloadReasonStats',
+    'recordPreloadWait', 'preloadQueueStats', 'destroyPinView', 'trimPinViews', 'destroyHubWebview'], { ...time, state, eventFastpathDisarm() {} })
   vm.runInContext(source.match(/^function maxLiveViews\(\).*$/m)[0], ctx)
-  vm.runInContext(source.slice(source.indexOf('const preloadQueue = []'), source.indexOf('function enqueueLoad(')), ctx)
+  // Состояние очереди — объявления из реального renderer.js.
+  vm.runInContext(queueStateSource(), ctx)
   const add = id => {
     const view = new EventNode()
     state.pinViews[id] = view; state.lastUsed[id] = 1

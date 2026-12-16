@@ -390,6 +390,9 @@ function pollHarness(serviceId, replies, options = {}) {
   const ctx = vm.createContext(sandbox)
   for (const name of Object.keys(SESSION_CONSTS)) ctx[name] = SESSION_CONSTS[name]
   for (const name of JOURNAL_FUNCS) vm.runInContext(extractFunction(name), ctx)
+  // Проверка partition — реальный renderer-core/webview-lifecycle.js: обёртка
+  // guestSessionMatches из renderer.js вызывает его глобальное имя.
+  rendererCore.loadRendererCore(ctx, ['webview-lifecycle.js'])
   for (const name of DOCUMENT_FUNCS) vm.runInContext(extractFunction(name), ctx)
   // Полная цепочка: в набор подаётся настоящий экстрактор сервиса и его
   // помощники (а не заглушка), поэтому гостевая программа собирается так же,

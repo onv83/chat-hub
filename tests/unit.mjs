@@ -13,7 +13,7 @@ import './lifecycle.mjs'
 import './polling.mjs'
 import './virtualized.mjs'
 
-const { loadRendererCore, rendererSourceWithGuests, guestSource } = rendererCore
+const { loadRendererCore, rendererSourceWithGuests, guestSource, queueStateSource } = rendererCore
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SRC = rendererSourceWithGuests()
@@ -92,6 +92,7 @@ test('renderer-core: index.html подключает общие файлы до 
     'renderer-core/report-verdict.js',
     'renderer-core/favorites.js',
     'renderer-core/scheduler.js',
+    'renderer-core/webview-lifecycle.js',
     'renderer-core/guest-scripts.js',
     'renderer.js'
   ], 'core-файлы идут до renderer.js, CSP не требует inline-послаблений')
@@ -124,6 +125,21 @@ test('renderer-core: index.html подключает общие файлы до 
   assert.equal(ctx.ChatHubReportVerdict.mcpReportVerdict, ctx.mcpReportVerdict)
   assert.equal(ctx.ChatHubFavorites.sortFavoritesOrder, ctx.sortFavoritesOrder)
   assert.equal(ctx.ChatHubScheduler.unreadPollPlan, ctx.unreadPollPlan)
+  // Управление webview — пространство имён core: глобальные имена прежних
+  // функций дают тонкие обёртки renderer.js, новые помощники вызываются
+  // квалифицированно и в глобальную область не попадают.
+  const lifecycle = ctx.ChatHubWebviewLifecycle
+  for (const name of [
+    'hubViewRole', 'nextHubViewInstance', 'guestSessionMatches', 'mcpCollectionActive',
+    'guardMetricInstances', 'guardMemoryFor', 'guardForeignPressure', 'sameViewUrl',
+    'preloadJobPlan', 'preloadJobAdjustment', 'insertPreloadJob',
+    'preloadQueueRemoveView', 'preloadQueueRemoveViews',
+    'preloadStatsState', 'preloadReasonStats', 'recordPreloadWait', 'preloadQueueStats'
+  ]) {
+    assert.equal(typeof lifecycle[name], 'function', 'функция renderer-core/webview-lifecycle.js: ' + name)
+  }
+  assert.equal(ctx.nextHubViewInstance, undefined, 'реестр экземпляров не засоряет глобальную область')
+  assert.equal(ctx.preloadQueueStats, undefined, 'метрики очереди доступны через обёртку renderer.js')
   // UI-диапазон уже мостового, но целиком лежит внутри него.
   assert.equal(ctx.UI_CHAT_MESSAGE_LIMIT.min, 10)
   assert.equal(ctx.UI_CHAT_MESSAGE_LIMIT.max, 1000)
@@ -621,6 +637,7 @@ function startupSandbox(interactive = false) {
   const ctx = sandbox(['init', 'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'buildSection', 'initialSvcUrl',
     'initServiceOpenListener', 'openConfiguredServiceUrl', 'muteMessengerAudio',
     'renderChatList', 'syncChatSelection', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'sameViewUrl', 'tgChatHash',
+    'preloadStatsState', 'preloadReasonStats', 'recordPreloadWait', 'preloadQueueStats',
     'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview',
     'retireServiceView', 'recreateServiceView', 'replaceServiceView', 'mcpCollectionActive', 'muteMessengerAudio',
     'requestedUrlReached', 'waitForServiceLoad', 'settleTgDeepLink', 'openInServiceTab',
@@ -654,7 +671,8 @@ function startupSandbox(interactive = false) {
       vm.runInContext(extractFunction(name), ctx)
     }
   }
-  vm.runInContext(SRC.slice(SRC.indexOf('const preloadQueue = []'), SRC.indexOf('function enqueueLoad(')), ctx)
+  // Состояние очереди — объявления из реального renderer.js (см. queueStateSource).
+  vm.runInContext(queueStateSource(), ctx)
   return { ctx, state, services, loads, createdViews, timers, intervals, readRefreshes,
     // Таймеры вне цепочки повторов CSS Телемоста: собственные ожидания очереди
     // загрузки не должны переживать завершение. Цепочка повторов — штатная

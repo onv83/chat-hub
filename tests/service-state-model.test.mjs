@@ -557,6 +557,9 @@ function pollHarness(serviceId, replies, options = {}) {
   const ctx = vm.createContext(sandbox)
   vm.runInContext(CONSTS, ctx)
   for (const name of JOURNAL_FUNCS) vm.runInContext(extractFunction(name), ctx)
+  // Проверка partition — реальный renderer-core/webview-lifecycle.js: обёртка
+  // guestSessionMatches из renderer.js вызывает его глобальное имя.
+  loadRendererCore(ctx, ['webview-lifecycle.js'])
   for (const name of DOCUMENT_FUNCS) vm.runInContext(extractFunction(name), ctx)
   // Отметки достоверного счётчика — реальный renderer-core/scheduler.js.
   loadRendererCore(ctx, ['scheduler.js'])

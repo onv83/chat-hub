@@ -105,6 +105,9 @@ function harness(ids = ['mm', 'max']) {
     mergeActivePinViewMetadata() {},
     __chatHubGrabAvatar: function () {}, formatMaxPreview: function () {}, tgSearchResolve: async () => null,
     UNREAD_EXTRACTORS: Object.fromEntries(ids.map(id => [id, function () {}])) })
+  // Проверка partition — реальный renderer-core/webview-lifecycle.js;
+  // извлечённая ниже обёртка guestSessionMatches вызывает его глобально.
+  loadRendererCore(ctx, ['webview-lifecycle.js'])
   for (const name of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','recoverStaleMmGuest','priorityPins','slowBatch','recoverPriorityGuest','pollUnread','pollUnreadService','refreshUnreadPresentation','refreshSelectedUnread','queueSelectedUnread','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','mmTabCounts','mmLastPosts','fmtChatWhen','mergeLastMessageTime','restorePreviewAuthor','configuredServiceOf','serviceOriginOf','isUrlOnServiceOrigin','guestDocumentUrl','guestDocumentKind','guestSessionMatches','guestDocumentState','guestDocumentUnchanged','trackGuestDocumentGeneration','guestLoginHost','probeGuestLoginState']) {
     if (name.startsWith('mm')) continue
     vm.runInContext(extract(name), ctx)

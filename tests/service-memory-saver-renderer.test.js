@@ -11,7 +11,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 
 const ROOT = path.resolve(__dirname, '..')
-const { rendererSourceWithGuests } = require('./renderer-core.cjs')
+const { rendererSourceWithGuests, loadRendererCore } = require('./renderer-core.cjs')
 const SOURCE = rendererSourceWithGuests()
 
 function extractFunction(name) {
@@ -451,6 +451,9 @@ function createEnv(options = {}) {
   })
 
   for (const name of CORE_CONSTS) vm.runInContext(extractConst(name), ctx)
+  // Чистая часть управления webview — реальный renderer-core/webview-lifecycle.js:
+  // извлечённые ниже обёртки renderer.js вызывают её глобальные имена.
+  loadRendererCore(ctx, ['webview-lifecycle.js'])
   if (SOURCE.includes('async function tgSearchResolve(')) {
     vm.runInContext('let tgSearchBusy = false\nlet tgBusyAt = 0', ctx)
   }

@@ -9,7 +9,11 @@
    Гостевые экстракторы и их статические помощники живут в
    renderer-core/guest-scripts.js (P2-16): файл подключается в index.html до
    этого скрипта, имена остаются глобальными, а .toString() отдаёт тот же
-   текст, что раньше уезжал в executeJavaScript. */
+   текст, что раньше уезжал в executeJavaScript.
+
+   Чистая часть управления webview (реестр экземпляров, проверка partition,
+   очередь предзагрузки и её метрики) — renderer-core/webview-lifecycle.js
+   (P2-16): здесь остаются DOM, window.hub и таймеры. */
 
 const state = {
   cfg: null,
@@ -1028,31 +1032,19 @@ function serviceIdleWatch() {
 // Активный сбор (MCP-выгрузка) читает живые документы: менять их под ним
 // нельзя — ни представления избранного, ни вкладки-сборщики.
 function mcpCollectionActive() {
-  try {
-    return !!(typeof mcpExportRun !== 'undefined' && mcpExportRun && mcpExportRun.running)
-  } catch (e) { return false }
+  return ChatHubWebviewLifecycle.mcpCollectionActive()
 }
 
 // Снимок main: массив экземпляров с ролью и токеном. Старый ответ без
 // instances не используется — без роли нельзя безопасно выбрать жертву.
 function guardMetricInstances(metrics) {
-  if (!metrics || typeof metrics !== 'object') return []
-  return Array.isArray(metrics.instances) ? metrics.instances : []
+  return ChatHubWebviewLifecycle.guardMetricInstances(metrics)
 }
 
 // Память конкретного экземпляра (id сервиса + роль + токен). Один экземпляр —
 // одна запись; несколько записей одного токена берут максимум, не сумму.
 function guardMemoryFor(entries, serviceId, role, instance) {
-  if (!instance) return null
-  let best = null
-  for (const entry of entries) {
-    if (!entry || typeof entry !== 'object') continue
-    if (entry.id !== serviceId || entry.role !== role || entry.instance !== instance) continue
-    const mem = Number(entry.memoryMiB)
-    if (!Number.isFinite(mem) || mem <= 0) continue
-    best = best === null ? mem : Math.max(best, mem)
-  }
-  return best
+  return ChatHubWebviewLifecycle.guardMemoryFor(entries, serviceId, role, instance)
 }
 
 // Первый кандидат защиты — неактивное представление избранного. Активный чат,
@@ -1109,13 +1101,7 @@ function guardServiceCandidate(entries, total, now) {
 // не меньше сервисного кандидата, перезапуск сборщика ничего не докажет —
 // лучше подождать следующего снимка, чем жертвовать сборщиком по догадке.
 function guardForeignPressure(entries, candidateMemoryMiB) {
-  const floor = Math.max(SERVICE_MEMORY_GUARD_SINGLE_MIB, Number(candidateMemoryMiB) || 0)
-  return entries.some(entry => {
-    if (!entry || typeof entry !== 'object') return false
-    if (entry.role === 'service' || entry.role === 'pin') return false
-    const mem = Number(entry.memoryMiB)
-    return Number.isFinite(mem) && mem >= floor
-  })
+  return ChatHubWebviewLifecycle.guardForeignPressure(entries, candidateMemoryMiB)
 }
 
 // Защита памяти: сначала вытесняем неактивное представление избранного —
@@ -1169,10 +1155,12 @@ function serviceMemoryGuardWatch() {
    выгрузки) создаются и уничтожаются одним путём. Так одинаковы партиция,
    заглушение звука, учёт поколения документа, снятие очереди и событийный
    быстрый путь; у каждого экземпляра есть роль и неизменяемый токен, по
-   которому метрики main связываются именно с этой вьюхой. */
+   которому метрики main связываются именно с этой вьюхой.
+   Реестр экземпляров, роль и снятие из очереди считает
+   renderer-core/webview-lifecycle.js: здесь остаются element, атрибуты,
+   window.hub и события. */
 function nextHubViewInstance(role, id) {
-  state.hubViewSeq = (Number(state.hubViewSeq) || 0) + 1
-  return String(role || 'view') + ':' + String(id || '') + ':' + state.hubViewSeq
+  return ChatHubWebviewLifecycle.nextHubViewInstance(role, id)
 }
 
 // Регистрация роли/экземпляра в main. getWebContentsId() доступен только
@@ -1207,7 +1195,7 @@ function registerHubWebviewInstance(view) {
 
 function createHubWebview(options) {
   const opts = options && typeof options === 'object' ? options : {}
-  const role = opts.role === 'pin' || opts.role === 'export' ? opts.role : 'service'
+  const role = ChatHubWebviewLifecycle.hubViewRole(opts.role)
   const wv = document.createElement('webview')
   wv.setAttribute('partition', opts.partition)
   wv.setAttribute('allowpopups', '')
@@ -1239,9 +1227,8 @@ function createHubWebview(options) {
 // владельца (svcViews / pinViews / mcpExportViews) удаляет вызывающий.
 function destroyHubWebview(view) {
   if (!view) return false
-  for (let i = preloadQueue.length - 1; i >= 0; i--) {
-    if (preloadQueue[i].wv === view) preloadQueue.splice(i, 1)
-  }
+  // Снять задания закрытой вьюхи: очередь продолжается без неё.
+  ChatHubWebviewLifecycle.preloadQueueRemoveView(view)
   try { if (typeof view.__hubPreloadDone === 'function') view.__hubPreloadDone() } catch (e) {}
   if (view.__hubFastpathServiceId && typeof eventFastpathDisarm === 'function') {
     try { eventFastpathDisarm(view.__hubFastpathServiceId) } catch (e) {}
@@ -3245,82 +3232,35 @@ function currentPinFor(svcId) {
 // источники грузим по очереди: dom-ready, ошибка загрузки или 8 c → следующий.
 // Явное открытие пользователем имеет приоритет над фоновой предзагрузкой;
 // ожидание каждого задания измеряется (preloadQueueStats).
+// Массив и флаг занятости остаются здесь: их читают selfcheck и стенды.
+// Приоритеты, вставку и счётчики считает renderer-core/webview-lifecycle.js.
 const preloadQueue = []
 let preloadBusy = false
 const PRELOAD_REASON_USER = 'user'
 
+// Тонкие обёртки: имена и сигнатуры прежние, расчёт — в core.
 function preloadStatsState() {
-  let stats = state.preloadStats
-  if (!stats || typeof stats !== 'object') {
-    stats = state.preloadStats = {
-      enqueued: 0, started: 0, done: 0, failed: 0, timedOut: 0, dropped: 0,
-      waitCount: 0, waitTotalMs: 0, waitMaxMs: 0, lastWaitMs: 0, byReason: {}
-    }
-  }
-  if (!stats.byReason || typeof stats.byReason !== 'object') stats.byReason = {}
-  return stats
+  return ChatHubWebviewLifecycle.preloadStatsState()
 }
 
 function preloadReasonStats(reason) {
-  const stats = preloadStatsState()
-  const key = String(reason || 'auto').slice(0, 24)
-  if (!stats.byReason[key]) stats.byReason[key] = { enqueued: 0, waitCount: 0, waitTotalMs: 0, waitMaxMs: 0, lastWaitMs: 0 }
-  return stats.byReason[key]
+  return ChatHubWebviewLifecycle.preloadReasonStats(reason)
 }
 
 function recordPreloadWait(job, now) {
-  const stats = preloadStatsState()
-  const wait = Math.max(0, Number(now) - (Number(job && job.enqueuedAt) || Number(now)))
-  stats.waitCount += 1
-  stats.waitTotalMs += wait
-  stats.waitMaxMs = Math.max(stats.waitMaxMs, wait)
-  stats.lastWaitMs = wait
-  const byReason = preloadReasonStats(job && job.reason)
-  byReason.waitCount += 1
-  byReason.waitTotalMs += wait
-  byReason.waitMaxMs = Math.max(byReason.waitMaxMs, wait)
-  byReason.lastWaitMs = wait
-  job.waitMs = wait
+  return ChatHubWebviewLifecycle.recordPreloadWait(job, now)
 }
 
 // Наблюдаемые метрики очереди: глубина, исходы загрузок и ожидание по причинам.
 function preloadQueueStats() {
-  const stats = preloadStatsState()
-  const byReason = {}
-  for (const key of Object.keys(stats.byReason)) {
-    const item = stats.byReason[key] || {}
-    const count = Number(item.waitCount) || 0
-    byReason[key] = {
-      enqueued: Number(item.enqueued) || 0,
-      waitCount: count,
-      waitAvgMs: count ? Math.round((Number(item.waitTotalMs) || 0) / count) : 0,
-      waitMaxMs: Number(item.waitMaxMs) || 0,
-      lastWaitMs: Number(item.lastWaitMs) || 0
-    }
-  }
-  const waitCount = Number(stats.waitCount) || 0
-  return {
-    depth: preloadQueue.length,
-    busy: preloadBusy,
-    enqueued: Number(stats.enqueued) || 0,
-    started: Number(stats.started) || 0,
-    done: Number(stats.done) || 0,
-    failed: Number(stats.failed) || 0,
-    timedOut: Number(stats.timedOut) || 0,
-    dropped: Number(stats.dropped) || 0,
-    waitCount,
-    waitAvgMs: waitCount ? Math.round((Number(stats.waitTotalMs) || 0) / waitCount) : 0,
-    waitMaxMs: Number(stats.waitMaxMs) || 0,
-    lastWaitMs: Number(stats.lastWaitMs) || 0,
-    byReason
-  }
+  return ChatHubWebviewLifecycle.preloadQueueStats()
 }
 
 function enqueueLoad(wv, url, opts) {
   if (!wv || !url) return
-  const options = typeof opts === 'boolean' ? { front: opts, reason: opts ? PRELOAD_REASON_USER : 'auto' } : (opts || {})
-  const reason = String(options.reason || (options.front ? PRELOAD_REASON_USER : 'auto')).slice(0, 24)
-  const priority = options.priority === 'user' || options.priority === 0 || reason === PRELOAD_REASON_USER || options.front ? 0 : 1
+  const plan = ChatHubWebviewLifecycle.preloadJobPlan(opts, PRELOAD_REASON_USER)
+  const reason = plan.reason
+  const priority = plan.priority
   if (wv.dataset.loadedSrc === url) return
   if (wv.dataset.loadedSrc) {
     try { wv.loadURL(url) } catch (e) {}
@@ -3333,21 +3273,21 @@ function enqueueLoad(wv, url, opts) {
   const i = preloadQueue.findIndex(j => j.wv === wv)
   if (i >= 0) {
     const job = preloadQueue[i]
-    if (priority < job.priority || job.reason !== reason) {
-      const previousReason = job.reason
+    const adjustment = ChatHubWebviewLifecycle.preloadJobAdjustment(job, { url, priority, reason })
+    if (adjustment.action === 'promote') {
       preloadQueue.splice(i, 1)
       job.url = url
       job.reason = reason
       job.priority = priority
       // Задание уже учтено при постановке: переносим его в полосу новой
       // причины, чтобы сумма по причинам совпадала с общим числом.
-      if (previousReason !== reason) {
-        const previous = preloadReasonStats(previousReason)
+      if (adjustment.previousReason !== reason) {
+        const previous = preloadReasonStats(adjustment.previousReason)
         previous.enqueued = Math.max(0, (Number(previous.enqueued) || 0) - 1)
         preloadReasonStats(reason).enqueued += 1
       }
       insertPreloadJob(job)
-    } else if (job.url !== url) {
+    } else if (adjustment.action === 'retarget') {
       job.url = url
     }
     return
@@ -3363,10 +3303,7 @@ function enqueueLoad(wv, url, opts) {
 // Стабильная вставка: пользовательские задания идут перед фоновыми, внутри
 // полосы сохраняется порядок постановки.
 function insertPreloadJob(job) {
-  if (job.priority > 0) { preloadQueue.push(job); return }
-  let i = 0
-  while (i < preloadQueue.length && preloadQueue[i].priority === 0) i++
-  preloadQueue.splice(i, 0, job)
+  return ChatHubWebviewLifecycle.insertPreloadJob(job)
 }
 
 function pumpPreload() {
@@ -3616,9 +3553,7 @@ function trimPinViews(keepId = state.activePinId) {
   // Cancel the whole batch before destroying the current loader: its completion
   // pumps the queue synchronously, which must not navigate another victim.
   const views = new Set(victims.map(([, v]) => v))
-  for (let i = preloadQueue.length - 1; i >= 0; i--) {
-    if (views.has(preloadQueue[i].wv)) preloadQueue.splice(i, 1)
-  }
+  ChatHubWebviewLifecycle.preloadQueueRemoveViews(views)
   for (const [pid, v] of victims) destroyPinView(pid, v)
 }
 
@@ -3978,10 +3913,10 @@ async function settleTgDeepLink(wv, target) {
   if (!(await waitForServiceLoad(wv, 5000))) return false
   return requestedUrlReached({ id: 'tg' }, wv, target)
 }
+// Сравнение адресов документа — renderer-core/webview-lifecycle.js: очередь и
+// ожидание навигации используют одно правило (нормализованный href).
 function sameViewUrl(current, target) {
-  try { return new URL(String(current)).href === new URL(String(target)).href } catch {
-    return String(current || '') === String(target || '')
-  }
+  return ChatHubWebviewLifecycle.sameViewUrl(current, target)
 }
 function waitForViewReload(wv, start, expectedUrl) {
   const begin = typeof start === 'function' ? start : () => wv.reload()
@@ -4383,13 +4318,10 @@ function guestDocumentKind(view, serviceId) {
 }
 
 // Сессия раздела: partition webview обязан совпадать с partition сервиса.
-// Макет без getAttribute (тесты) сессию не подменяет — проверка пропускается.
+// Расчёт — в renderer-core/webview-lifecycle.js; макет без getAttribute
+// (тесты) сессию не подменяет — проверка пропускается.
 function guestSessionMatches(view, serviceId) {
-  const svc = configuredServiceOf(serviceId)
-  if (!svc) return false
-  if (typeof svc.partition !== 'string' || !svc.partition) return true
-  if (!view || typeof view.getAttribute !== 'function') return true
-  return String(view.getAttribute('partition') || '') === svc.partition
+  return ChatHubWebviewLifecycle.guestSessionMatches(view, serviceId)
 }
 
 function guestDocumentState(view) {
