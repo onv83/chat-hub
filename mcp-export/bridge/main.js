@@ -5,7 +5,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { writeFileAtomic, describeWriteError } = require('../core/write')
 const { fileName, renderProjectFile } = require('../core/markdown')
-const { fileNameFromTitle } = require('../core/naming')
+const { fileNameFromTitle, isSafeFileName } = require('../core/naming')
 const { classifyCoverage, classifyAcquisition } = require('../core/coverage')
 const { dedupeMessages } = require('../core/dedupe')
 const { resolveChatMessageLimit, isValidChatMessageLimit, parseChatMessageLimit } = require('../core/chat-limit')
@@ -205,6 +205,20 @@ function pinText(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+// P3-05: имя файла чата планируется тем же генератором, что и при записи, и
+// проверяется до сбора. Отказ проверки пути после прочитанной истории — потеря
+// работы, поэтому непригодное имя отсекает чат сразу.
+function planChatFileName(chat, date, build) {
+  const nameFromTitle = typeof build === 'function' ? build : fileNameFromTitle
+  const name = nameFromTitle(chat && chat.title != null ? chat.title : '', date, {
+    pinId: chat && chat.pinId,
+    service: chat && chat.service,
+    mcpProject: pinText(chat && chat.mcpProject),
+    annotation: pinText(chat && chat.annotation)
+  })
+  return { name, safe: isSafeFileName(name) }
+}
+
 function pinMeta(chat) {
   const meta = {}
   const project = pinText(chat && chat.mcpProject)
@@ -387,6 +401,9 @@ async function runExportBatch(manifest, options = {}) {
     ? options.registry
     : { version: 1, connectors: {} }
   const writeFile = typeof options.writeFile === 'function' ? options.writeFile : writeFileAtomic
+  // P3-05: генератор имени — та же точка для планирования до сбора и для записи;
+  // подмена допустима только целиком, чтобы проверялось именно записанное имя.
+  const nameFromTitle = typeof options.nameFromTitle === 'function' ? options.nameFromTitle : fileNameFromTitle
   const logSink = typeof options.log === 'function' ? options.log : () => {}
   // DEV progress must not place titles, identities or connector stderr in logs.
   const log = process.env.CHATHUB_DEV_DATA ? entry => {
@@ -1229,10 +1246,58 @@ async function runExportBatch(manifest, options = {}) {
     for (const index of indices) chatResults[index] = await processChat(index)
   }
 
+  // P3-05: имя файла v2 считается и проверяется до первого чтения источника.
+  // Строгая проверка компонента пути на границе записи остаётся, но отказ по
+  // обычной пунктуации («Итоги.. за неделю») не должен стоить собранной истории.
+  const plannedChatNames = new Map()
+  const rejectedByPlan = new Set()
+  if (isV2) {
+    manifest.chats.forEach((chat, index) => {
+      if (!chat || typeof chat !== 'object') return
+      let planned = null
+      try {
+        planned = planChatFileName(chat, now, nameFromTitle)
+      } catch {
+        planned = null
+      }
+      const pin = chat.pinId
+      const identified = (typeof pin === 'string' || typeof pin === 'number') && String(pin).trim() !== '' && typeof chat.service === 'string' && !!chat.service
+      if (planned && planned.safe) {
+        // Имя запоминается по тому же ключу, по которому его возьмёт запись:
+        // проверено ровно то имя, что попадёт в файл.
+        if (identified) plannedChatNames.set('chat:' + JSON.stringify([chat.service, String(pin)]), planned.name)
+        return
+      }
+      // Непригодное имя: адаптер не вызывается, чат попадает в отчёт ошибкой
+      // с тем же кодом, что дала бы граница записи.
+      const failed = {
+        pinId: pin === undefined ? null : pin,
+        title: chat.title || '',
+        service: chat.service,
+        status: 'error',
+        code: 'EXPORT_NAME_INVALID',
+        coverage: null,
+        count: 0,
+        undated: 0,
+        acquisition: 'error',
+        complete: false
+      }
+      chatResults[index] = {
+        chat: failed,
+        projects: projectList(chat),
+        record: failed,
+        error: { code: 'EXPORT_NAME_INVALID', message: 'Имя файла чата не прошло проверку пути; сбор не начинался' }
+      }
+      rejectedByPlan.add(index)
+      log({ event: 'chat_failed', service: chat.service, pinId: chat.pinId, code: 'EXPORT_NAME_INVALID' })
+    })
+  }
+
   try {
     const mmIndices = []
     const otherIndices = []
     manifest.chats.forEach((chat, index) => {
+      if (rejectedByPlan.has(index)) return
       if (chat && chat.service === 'mm' && !isPrefetched(chat)) mmIndices.push(index)
       else otherIndices.push(index)
     })
@@ -1502,12 +1567,12 @@ async function runExportBatch(manifest, options = {}) {
       const projectLabel = pinInfo ? pinText(pinInfo.mcpProject) : ''
       const annotation = pinInfo ? pinText(pinInfo.annotation) : ''
       const baseName = perChat
-        ? fileNameFromTitle(chatTitle, now, {
+        ? (plannedChatNames.get(key) || nameFromTitle(chatTitle, now, {
             pinId: JSON.parse(project.slice(5))[1],
             service: onlyService,
             mcpProject: projectLabel,
             annotation
-          })
+          }))
         : fileName(project, now, onlyService)
       // Номера части в имени больше нет: повтор разводится -2, -3, как в дедупе.
       const preferredName = baseName

@@ -8,31 +8,51 @@
 // (15006, 15887 → 15006_15887); ничего не выбрасывается и не сортируется.
 // Комментарий (annotation) идёт после названия чата.
 // Windows запрещает <>:"/\|?* и управляющие символы, поэтому заменяем их на '-',
-// схлопываем пробелы. База (имя без .md и без суффикса -N) не длиннее 120
-// символов: сначала режется комментарий, затем название чата; список проектов
-// не режется, а при экстремальной длине сокращается по целым элементам с
-// многоточием, сохраняя первый проект. Коллизии разводим суффиксом -2, -3.
+// схлопываем пробелы. Серия точек — тот же путь, но на уровень выше: «..» в
+// названии чата, метке проекта или комментарии сжимается до одной точки, иначе
+// имя проходит генератор, а отказ приходит уже на записи, после сбора данных.
+// База (имя без .md и без суффикса -N) не длиннее 120 символов: сначала режется
+// комментарий, затем название чата; список проектов не режется, а при
+// экстремальной длине сокращается по целым элементам с многоточием, сохраняя
+// первый проект. Коллизии разводим суффиксом -2, -3.
 
+const path = require('node:path')
 const { localDateStamp } = require('./markdown')
 
 const FORBIDDEN = /[<>:"/\\|?*\u0000-\u001F]/g
+// Последовательность из двух и более точек внутри сегмента.
+const DOT_RUN = /\.{2,}/g
 const MAX_BASE = 120
 const MAX_TITLE = 80
 const ELLIPSIS = '…'
 const SERVICES = { mm: 'Mattermost', tg: 'Telegram', max: 'MAX', ydx: 'Yandex' }
 
-// Один сегмент имени: запрещённые символы → '-', пробелы схлопнуты, края из
-// точек/пробелов/дефисов убраны. Длина здесь не режется — бюджет общий.
+// Один сегмент имени: запрещённые символы → '-', пробелы схлопнуты, серия
+// внутренних точек сжата до одной, края из точек/пробелов/дефисов убраны.
+// Длина здесь не режется — бюджет общий.
 function cleanSegment(value) {
   return String(value === null || value === undefined ? '' : value)
     .replace(FORBIDDEN, '-')
     .replace(/\s+/g, ' ')
+    .replace(DOT_RUN, '.')
     .trim()
     .replace(/^[.\s-]+|[.\s-]+$/g, '')
 }
 
 function sanitizeTitle(title) {
-  return cleanSegment(title).slice(0, MAX_TITLE).trim()
+  // После обрезки по пределу хвост из точек/пробелов/дефисов снова убираем:
+  // срез мог прийтись ровно на такой символ.
+  return cleanSegment(title).slice(0, MAX_TITLE).replace(/[.\s-]+$/g, '')
+}
+
+// Итоговое имя проверяется тем же контрактом, что и на границе записи
+// (write.js, validateName): простое относительное имя без разделителей
+// каталогов и без «..». Проверка нужна до сбора данных, поэтому живёт рядом с
+// генератором, но строгую проверку при записи не заменяет.
+function isSafeFileName(name) {
+  if (typeof name !== 'string' || name.length === 0) return false
+  if (name.includes('/') || name.includes('\\') || name.includes('..')) return false
+  return !path.isAbsolute(name) && !path.win32.isAbsolute(name) && !path.posix.isAbsolute(name)
 }
 
 // Список проектов пина: запятая — единственный разделитель, порядок исходный.
@@ -83,7 +103,7 @@ function fileNameFromTitle(title, date, options) {
   const tokens = projectTokens(settings.mcpProject)
   let projects = tokens.join('_')
   let comment = cleanSegment(settings.annotation)
-  let heading = sanitizeTitle(title) || ('chat-' + String(pinId))
+  let heading = sanitizeTitle(title) || cleanSegment('chat-' + String(pinId)) || 'chat-data'
   const compose = (projectList, chatTitle, chatComment) => joinSegments([serviceName, projectList, chatTitle, chatComment])
 
   // 1) комментарий — первым под нож; нулевой остаток убирает сегмент целиком.
@@ -113,9 +133,15 @@ function fileNameFromTitle(title, date, options) {
       name = base + '_' + stamp + '-' + index + '.md'
       index += 1
     }
-    used.add(name)
   }
+  // Генератор не отдаёт имя, которое всё равно отвергнет граница записи:
+  // явный отказ здесь лучше «успешного» сбора, после которого файл некуда
+  // записать. В обычном пути сюда не попадают — сегменты уже очищены.
+  if (!isSafeFileName(name)) {
+    throw new Error('EXPORT_NAME_INVALID: сгенерированное имя не прошло проверку пути')
+  }
+  if (used) used.add(name)
   return name
 }
 
-module.exports = { fileNameFromTitle, sanitizeTitle, projectTokens, MAX_BASE }
+module.exports = { fileNameFromTitle, sanitizeTitle, projectTokens, isSafeFileName, MAX_BASE }
