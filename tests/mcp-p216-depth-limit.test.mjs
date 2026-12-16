@@ -94,7 +94,11 @@ function runBridge(dir, messages, options = {}) {
         status: 'ok',
         messages,
         acquisition: 'complete',
-        coverage: 'full'
+        coverage: 'full',
+        // Настоящий MM-адаптер сам останавливается, как только в окне больше
+        // пользовательского лимита, и ставит limited. Тест может включить этот
+        // флаг, чтобы проверить omitted при adapterLimited.
+        ...(options.adapterLimited ? { limited: true } : {})
       })
     },
     trustedSourceVerifiers: { mm: completeVerifier },
@@ -162,6 +166,7 @@ test('P2-16 мост: без обрезания окно остаётся пол
   const chat = report.chats[0]
   assert.equal(chat.count, 2)
   assert.equal(chat.depth.clipped, false)
+  assert.equal('omitted' in chat, false, 'без ограничения лимитом поля omitted нет')
   assert.equal(chat.complete, true, 'всё, что есть, внутри окна — полнота подтверждена')
   assert.equal(report.complete, true)
   assert.equal(verdict.mcpReportVerdict(report).state, 'verified')
@@ -224,4 +229,45 @@ test('P2-16 мост: лимит режет уже отфильтрованно�
   assert.equal(result.state, 'depth')
   assert.equal(result.text.includes('Выгружено полностью'), false)
   assert.match(result.text, /лимит 2/)
+})
+
+// Живая приёмка MM: 382 сообщения в окне глубины, лимит 50. Адаптер сам
+// останавливается на превышении лимита и ставит limited — раньше из-за этого
+// omitted пропадал, и отчёт молчал о 332 отсечённых сообщениях.
+test('P2-16 мост: omitted есть и при adapterLimited (MM 382 в окне, лимит 50)', async t => {
+  const dir = tempDir(t)
+  const boundary = CUTOFF_MS - 3 * DAY_MS
+  const messages = []
+  for (let index = 0; index < 382; index += 1) {
+    messages.push(messageFor('m' + index, boundary + 60000 * (index + 1), 'сообщение №' + String(index).padStart(3, '0')))
+  }
+  const report = await runBridge(dir, messages, { manifest: { chatMessageLimit: 50 }, adapterLimited: true })
+  const chat = report.chats[0]
+  assert.equal(chat.status, 'ok')
+  assert.equal(chat.count, 50, 'в файле ровно лимит')
+  assert.equal(chat.limited, true)
+  assert.equal(chat.messageLimit, 50)
+  assert.equal(chat.omitted, 332, '382 в окне − 50 сохранённых: отсечено лимитом')
+  assert.equal(chat.code, 'CHAT_MESSAGE_LIMIT')
+  const content = fs.readFileSync(report.files[0].path, 'utf8')
+  assert.equal(content.includes('сообщение №000'), false, 'самые старые отброшены лимитом')
+  assert.equal(content.includes('сообщение №331'), false)
+  assert.equal(content.includes('сообщение №332'), true, 'сохранены самые новые 50')
+  assert.equal(content.includes('сообщение №381'), true)
+})
+
+test('P2-16 мост: adapterLimited без превышения окна даёт omitted 0, а не пропуск поля', async t => {
+  const dir = tempDir(t)
+  const boundary = CUTOFF_MS - 3 * DAY_MS
+  // Адаптер вернул ровно 50 сообщений и сам сообщил об ограничении: мосту
+  // отбрасывать нечего, но контракт отчёта обязан нести число.
+  const messages = []
+  for (let index = 0; index < 50; index += 1) {
+    messages.push(messageFor('e' + index, boundary + 60000 * (index + 1), 'сообщение №' + String(index).padStart(3, '0')))
+  }
+  const report = await runBridge(dir, messages, { manifest: { chatMessageLimit: 50 }, adapterLimited: true })
+  const chat = report.chats[0]
+  assert.equal(chat.count, 50)
+  assert.equal(chat.limited, true)
+  assert.equal(chat.omitted, 0, 'мост ничего не отбрасывал — честный ноль, а не отсутствие поля')
 })

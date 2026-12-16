@@ -11515,7 +11515,7 @@ function mcpPlanBlockedReason(plan) {
 }
 
 // Человеческая строка подтверждённого плана: каталог, режим, счётчики,
-// лимит и ревизия. Пользователь видит ровно то, что применит main.
+// глубина, лимит и ревизия. Пользователь видит ровно то, что применит main.
 function mcpPlanSummaryText(plan) {
   if (!plan || typeof plan !== 'object' || plan.ok !== true) return ''
   const dir = typeof plan.dir === 'string' && plan.dir.trim() ? plan.dir.trim() : 'каталог не выбран'
@@ -11525,9 +11525,10 @@ function mcpPlanSummaryText(plan) {
     const value = Number.isSafeInteger(counts[service]) ? counts[service] : 0
     return mcpServiceName(service) + ' ' + value
   })
+  const depth = Number.isInteger(plan.depthDays) ? ' · глубина ' + plan.depthDays + ' дн.' : ''
   const limit = Number.isSafeInteger(plan.limit) ? plan.limit : 0
   const revision = typeof plan.revision === 'string' && plan.revision ? plan.revision : '—'
-  return 'План: ' + dir + ' · ' + mode + ' · ' + parts.join(', ') + ' · лимит ' + limit + ' · ревизия ' + revision
+  return 'План: ' + dir + ' · ' + mode + ' · ' + parts.join(', ') + depth + ' · лимит ' + limit + ' · ревизия ' + revision
 }
 
 function mcpPlanHintText(plan) {
@@ -11588,6 +11589,20 @@ function mcpApplyConfirmedPlan(plan) {
     if (limitLabel) limitLabel.textContent = String(plan.limit)
     const limitStatus = mcpPanelNode('mcp-chat-message-limit-status')
     if (limitStatus) limitStatus.textContent = ''
+  }
+  // Глубина — тоже подтверждённый main параметр: именно её значение входит в
+  // ревизию. Пока пользователь тянет ползунок, живое значение не перебиваем —
+  // после отпускания onchange перечитает подтверждённый план.
+  const depthInput = mcpPanelNode('mcp-depth')
+  const depthDragging = !!(depthInput && typeof document !== 'undefined' && document && document.activeElement === depthInput)
+  if (Number.isInteger(plan.depthDays) && !depthDragging) {
+    if (state && state.cfg) state.cfg.mcpExportDepthDays = plan.depthDays
+    if (depthInput) {
+      depthInput.value = String(plan.depthDays)
+      if (typeof depthInput.setAttribute === 'function') depthInput.setAttribute('aria-valuetext', mcpDepthText(plan.depthDays))
+    }
+    const depthLabel = mcpPanelNode('mcp-depth-label')
+    if (depthLabel) depthLabel.textContent = mcpDepthText(plan.depthDays)
   }
   const planLine = mcpPanelNode('mcp-plan')
   if (planLine) planLine.textContent = mcpPlanSummaryText(plan)

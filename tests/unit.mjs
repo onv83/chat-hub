@@ -8372,20 +8372,26 @@ test('MCP: смена лимита ползунком обновляет стр�
 
 test('MCP: смена глубины ползунком перечитывает план main и обновляет строку', async () => {
   let confirmedRevision = 'rev-7'
+  let confirmedDepth = 7
   const panel = mcpPanel({
     mcpExportDir: 'C:\\out',
     mcpExportDepthDays: 7,
     pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }]
   }, {
-    saveConfig: async cfgToSave => { confirmedRevision = 'rev-' + cfgToSave.mcpExportDepthDays },
-    mcpExportPlan: async () => p102Plan({ revision: confirmedRevision })
+    saveConfig: async cfgToSave => { confirmedRevision = 'rev-' + cfgToSave.mcpExportDepthDays; confirmedDepth = cfgToSave.mcpExportDepthDays },
+    mcpExportPlan: async () => p102Plan({ revision: confirmedRevision, depthDays: confirmedDepth })
   })
   await settle()
   assert.match(panel.byId('mcp-plan').textContent, /ревизия rev-7/)
+  assert.match(panel.byId('mcp-plan').textContent, /глубина 7 дн\./, 'строка плана называет подтверждённую глубину')
   const slider = panel.byId('mcp-depth')
   slider.value = '14'
   slider.oninput()
   slider.onchange()
   await settle(14)
-  assert.match(panel.byId('mcp-plan').textContent, /ревизия rev-14/, 'план перечитан после смены глубины')
+  const planText = panel.byId('mcp-plan').textContent
+  assert.match(planText, /ревизия rev-14/, 'план перечитан после смены глубины')
+  assert.match(planText, /глубина 14 дн\./, 'строка плана показывает подтверждённую глубину, а не прежнюю')
+  assert.equal(panel.byId('mcp-depth').value, '14', 'ползунок остаётся на подтверждённом значении')
+  assert.equal(panel.state.cfg.mcpExportDepthDays, 14)
 })

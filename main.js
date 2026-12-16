@@ -1293,6 +1293,13 @@ function mcpExportConfirmedParams() {
   const dir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
   const exportAll = config.mcpExportAll === true
   const limit = mcpChatMessageLimitValue(undefined)
+  // Глубина — такой же влияющий параметр запуска, как каталог и лимит: она
+  // задаёт окно, из которого берутся сообщения. В отпечаток идёт именно число
+  // дней, а не абсолютный windowStartMs: граница окна отсчитывается от cutoff
+  // каждого запуска (Date.now), поэтому хеш абсолютного значения менялся бы
+  // сам по себе и любой план становился бы устаревшим через миллисекунду.
+  // Окно однозначно задаётся глубиной: windowStartMs = cutoffMs − depthDays·сутки.
+  const depthDays = mcpDepthDays()
   const pins = (Array.isArray(config.pinned) ? config.pinned : []).map(pin => pin && ({
     id: String(pin.id || ''),
     serviceId: String(pin.serviceId || ''),
@@ -1301,7 +1308,7 @@ function mcpExportConfirmedParams() {
     mcpProject: typeof pin.mcpProject === 'string' ? pin.mcpProject : '',
     annotation: typeof pin.annotation === 'string' ? pin.annotation : ''
   }))
-  return { dir, exportAll, limit, revision: mcpExportRevision({ dir, exportAll, limit, pins }) }
+  return { dir, exportAll, limit, depthDays, revision: mcpExportRevision({ dir, exportAll, limit, depthDays, pins }) }
 }
 
 // Единственный разбор запроса renderer'а: известные поля копируются, всё
@@ -1380,6 +1387,10 @@ function mcpExportPlan(request) {
     exportAll: confirmed.exportAll,
     mode: pinsMode ? 'pins' : (confirmed.exportAll ? 'all' : 'projects'),
     limit: confirmed.limit,
+    // Глубина подтверждённого плана: по ней построена ревизия, её видит строка
+    // плана в UI. Абсолютная граница окна у каждого запуска своя (cutoffMs), в
+    // план её не выдаём — иначе строка плана «плыла» бы на каждом чтении.
+    depthDays: confirmed.depthDays,
     revision: confirmed.revision,
     counts,
     total,

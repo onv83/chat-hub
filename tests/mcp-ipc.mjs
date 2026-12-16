@@ -593,6 +593,35 @@ test('mcpExport: устаревшая ревизия и чужой лимит о
   assert.equal(f.spawns.length, 0, 'ни один запрос не дошёл до моста')
 })
 
+test('mcpExport: глубина входит в ревизию плана, смена 7→1 отклоняет старый запуск', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-depth-rev')
+  const f = fixture(t, { config: exportConfig(exportDir, { mcpExportDepthDays: 7 }) })
+  const plan7 = await f.invoke('mcp:export-plan')
+  assert.equal(plan7.depthDays, 7, 'план называет подтверждённую глубину')
+  assert.match(plan7.revision, /^[0-9a-f]{12}$/)
+  // Одинаковые параметры — одинаковая ревизия: отпечаток не зависит от времени.
+  const again7 = await f.invoke('mcp:export-plan')
+  assert.equal(again7.revision, plan7.revision)
+  // Глубина 7 → 1 день меняет окно выгрузки, значит и ревизию плана.
+  await f.saveConfig({ mcpExportDepthDays: 1 })
+  const plan1 = await f.invoke('mcp:export-plan')
+  assert.equal(plan1.depthDays, 1)
+  assert.notEqual(plan1.revision, plan7.revision, 'смена глубины даёт новую ревизию')
+  assert.equal(f.config.mcpExportDepthDays, 1, 'глубина сохранена в конфиг main')
+  // План, снятый до смены глубины, больше не запускается.
+  const stale = await f.invoke('mcp:export', { revision: plan7.revision })
+  assert.equal(stale.ok, false)
+  assert.equal(stale.code, 'EXPORT_PLAN_STALE')
+  assert.equal(stale.plan.depthDays, 1, 'отказ несёт подтверждённую глубину')
+  assert.equal(stale.plan.revision, plan1.revision)
+  assert.equal(f.spawns.length, 0, 'устаревшая ревизия не дошла до моста')
+  // Лимит — такой же влияющий параметр запуска: он тоже обязан менять отпечаток.
+  await f.saveConfig({ mcpExportChatMessageLimit: 100 })
+  const planLimit = await f.invoke('mcp:export-plan')
+  assert.equal(planLimit.limit, 100)
+  assert.notEqual(planLimit.revision, plan1.revision, 'лимит входит в отпечаток плана')
+})
+
 test('mcpExport: повторный вызов при активном экспорте даёт EXPORT_BUSY и не плодит процессы', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-busy')) })
   const pending = f.invoke('mcp:export')

@@ -1136,7 +1136,13 @@ async function runExportBatch(manifest, options = {}) {
         coverage: isV2 ? 'truncated' : coverage,
         count,
         undated: undatedCount,
-        ...(chatLimited ? { limited: true, messageLimit: chatLimit, ...(chatWindow.limited && !adapterLimited && chatWindow.omitted > 0 ? { omitted: chatWindow.omitted } : {}) } : {}),
+        // Лимит — это всегда число отсечённых сообщений, независимо от того,
+        // кто остановился: мост (окно больше N) или сам адаптер (result.limited).
+        // Раньше omitted прятался при adapterLimited, и MM-выгрузка «382 в окне,
+        // лимит 50» не сообщала о 332 отброшенных. Значение берётся из окна
+        // после дедупа: если адаптер сам вернул ровно N и флаг ограничения, мост
+        // ничего не отбрасывал — omitted 0, но поле остаётся.
+        ...(chatLimited ? { limited: true, messageLimit: chatLimit, omitted: chatWindow.omitted } : {}),
         ...(isV2 ? {
           ...acquisition,
           depthDays,
