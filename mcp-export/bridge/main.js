@@ -29,6 +29,14 @@ const DAY_MS = 24 * 60 * 60 * 1000
 // чтобы окно не стало внезапно бесконечным.
 const DEFAULT_DEPTH_DAYS = 7
 
+// Автоматическая DEV-приёмка: CHATHUB_DEV_DATA переносит профиль, но запуск
+// непроверенного коннектора и его подмену разрешает только явный
+// CHATHUB_DEV_EXPORT_OK=1. В прод-режиме флаг не действует — отпечаток и
+// привязка записи (P2-05) обязательны, иначе CONNECTOR_UNTRUSTED.
+function devAcceptanceMode() {
+  return !!process.env.CHATHUB_DEV_DATA && process.env.CHATHUB_DEV_EXPORT_OK === '1'
+}
+
 // Глубина окна из manifest: только целое 1..30 (assertManifest уже проверил
 // явное значение); отсутствие даёт дефолт.
 function depthDaysOf(manifest) {
@@ -474,24 +482,37 @@ async function runExportBatch(manifest, options = {}) {
   // служебная пометка о лимите не дописывалась в manifest.
   const notes = Array.isArray(manifest.maxNotes) ? manifest.maxNotes.slice() : []
 
+  // Причины пропуска P2-05 в DEV-приёмке: их видно и в логе моста, и в
+  // отчёте — успешная выгрузка не должна выглядеть проверенной.
+  const devTrustSkips = []
+  function noteDevTrustSkip(service, code) {
+    if (devTrustSkips.some(item => item.service === service)) return
+    const reason = typeof code === 'string' && code ? code : 'CONNECTOR_UNTRUSTED'
+    devTrustSkips.push({ service, code: reason })
+    log({ event: 'connector_trust_bypassed', service, code: reason })
+  }
+
   function createConnectorClient(service) {
     const entry = registry.connectors[service]
     if (!entry) throw makeError('CONNECTOR_MISSING', `нет коннектора для сервиса ${service}`)
-    const limitedMm = !!process.env.CHATHUB_DEV_DATA && service === 'mm'
     // P2-05: production-клиент поднимается только у записи с проверенным
-    // отпечатком. Внедрённый createClient — тестовый шов, процесса не запускает.
-    if (!limitedMm && typeof options.createClient !== 'function') {
+    // отпечатком. Исключение одно — явная DEV-приёмка (CHATHUB_DEV_EXPORT_OK=1):
+    // она пропускает проверку, но причина попадает в лог и в отчёт.
+    // Внедрённый createClient — тестовый шов, процесса не запускает.
+    if (typeof options.createClient !== 'function') {
       const trust = verifyEntryTrust(entry, service)
-      if (!trust.ok) throw makeError(trust.code, trust.message)
+      if (!trust.ok) {
+        if (!devAcceptanceMode()) throw makeError(trust.code, trust.message)
+        noteDevTrustSkip(service, trust.code)
+      }
     }
     const prepared = connectorEnv(service, entry, ydxToken)
     if (!prepared.ok) throw makeError(prepared.code, prepared.message)
-    const command = limitedMm ? path.join(path.dirname(entry.command), 'python.exe') : entry.command
-    const args = limitedMm ? ['-u', path.join(__dirname, 'mm-dev-limited.py')] : entry.args
-    if (limitedMm && !fs.existsSync(command)) throw makeError('CONNECTOR_SPAWN', 'DEV Mattermost Python unavailable')
+    // DEV-приёмка работает тем же коннектором, что и прод: отдельного
+    // stdio-обёртчика (mm-dev-limited.py) больше нет.
     const client = clientFactory({
-      command,
-      args,
+      command: entry.command,
+      args: entry.args,
       env: prepared.env,
       timeoutMs,
       onStderr: stderrLogger(service, log, safe)
@@ -547,8 +568,6 @@ async function runExportBatch(manifest, options = {}) {
   function context(chat, clientOverride, state) {
     const service = chat.service
     const entry = registry.connectors[service]
-    // This method exists only in the DEV-scoped stdio wrapper, never the shared server.
-    const devPageTool = !!process.env.CHATHUB_DEV_DATA && service === 'mm' && !!entry
     // The per-chat client can be replaced after a transport-level failure
     // (8 MiB stdout overflow, request timeout, connector exit). Adapters that
     // never reconnect keep using the original reference.
@@ -575,7 +594,7 @@ async function runExportBatch(manifest, options = {}) {
       ...(isV2 ? { schemaVersion: 2, scope: 'all_history', cutoffMs: manifest.cutoffMs, runId: manifest.runId, signal: options.signal } : {}),
       tools: entry && Array.isArray(entry.tools) ? entry.tools.slice() : [],
       hasTool(toolName) {
-        return !!(devPageTool && toolName === 'mmchat_history_page') || !!(entry && Array.isArray(entry.tools) && entry.tools.includes(toolName))
+        return !!(entry && Array.isArray(entry.tools) && entry.tools.includes(toolName))
       },
       getTimezone() {
         return getMattermostTimezone(clientOverride, state)
@@ -604,7 +623,7 @@ async function runExportBatch(manifest, options = {}) {
       async request(toolName, args) {
         if (isV2 && options.signal && options.signal.aborted) throw makeError('EXPORT_CANCELLED', 'выгрузка отменена')
         if (!entry) throw makeError('CONNECTOR_MISSING', `нет коннектора для сервиса ${service}`)
-        if (!(devPageTool && toolName === 'mmchat_history_page') && (!Array.isArray(entry.tools) || !entry.tools.includes(toolName))) {
+        if (!Array.isArray(entry.tools) || !entry.tools.includes(toolName)) {
           throw makeError('TOOL_NOT_ALLOWED', `инструмент не разрешён: ${toolName}`)
         }
         // Один MCP-клиент поддерживает несколько ожидающих JSON-RPC id. Для MM
@@ -1777,6 +1796,9 @@ async function runExportBatch(manifest, options = {}) {
     if (chats.some(chat => chat && chat.code === TG_EMPTY_DEACTIVATED_CODE)) {
       notes.push(TG_EMPTY_DEACTIVATED_CODE + ': ' + TG_EMPTY_NOTE)
     }
+    for (const skip of devTrustSkips) {
+      notes.push(`P2-05_DEV_TRUST_BYPASS: проверка подписи и отпечатка коннектора ${skip.service} пропущена явной DEV-приёмкой (CHATHUB_DEV_EXPORT_OK=1); исходная проверка: ${skip.code}.`)
+    }
     const report = buildReport({ exportedAt, files, chats, errors, notes, requiredNotes })
     if (isV2) {
       const complete = chats.length > 0 && errors.length === 0 && chats.every(chat => chat.status === 'ok' && chat.complete === true) && groups.size > 0 && fileOutcomes.length === groups.size && fileOutcomes.every(file => file.readback === 'verified')
@@ -1846,18 +1868,24 @@ async function probeMode(argv, deps = {}) {
   }
 
   // P2-05: сначала отпечаток установки, потом токен и запуск. Недоверенная
-  // запись не получает ни сервисных полномочий, ни процесса.
+  // запись не получает ни сервисных полномочий, ни процесса. Явная
+  // DEV-приёмка (CHATHUB_DEV_EXPORT_OK=1) — единственное исключение, и её
+  // причина печатается в ответе проверки.
+  let devTrustBypass = null
   const trust = verifyEntryTrust(entry, service)
   if (!trust.ok) {
-    const payload = {
-      ok: false,
-      service,
-      tools: [],
-      code: trust.code,
-      message: redact(trust.message, {})
+    if (!devAcceptanceMode()) {
+      const payload = {
+        ok: false,
+        service,
+        tools: [],
+        code: trust.code,
+        message: redact(trust.message, {})
+      }
+      write(payload)
+      return payload
     }
-    write(payload)
-    return payload
+    devTrustBypass = trust.code
   }
 
   // Яндекс проверяется только с токеном: без него коннектор не запускаем.
@@ -1916,6 +1944,7 @@ async function probeMode(argv, deps = {}) {
     tools: Array.isArray(verdict.tools) ? verdict.tools : []
   }
   if (verdict.identity !== undefined) payload.identity = verdict.identity
+  if (devTrustBypass) payload.trustSkipped = 'CHATHUB_DEV_EXPORT_OK'
   if (!payload.ok) {
     payload.code = safe(typeof verdict.code === 'string' && verdict.code ? verdict.code : 'PROBE_FAILED')
     if (typeof verdict.message === 'string' && verdict.message) payload.message = safe(verdict.message)
@@ -2056,23 +2085,25 @@ async function main(argv = [], deps = {}) {
     const clients = {}
     const makeClient = typeof deps.createClient === 'function' ? deps.createClient : createClient
     // P2-05: токен не изымается, пока не подтверждено доверие к ydx-записи.
-    const ydxTrusted = !services.has('ydx') || typeof deps.createClient === 'function' ||
+    // Явная DEV-приёмка — единственное исключение из этого правила.
+    const ydxTrusted = !services.has('ydx') || typeof deps.createClient === 'function' || devAcceptanceMode() ||
       (() => {
         const entry = registry.connectors.ydx
         return !!entry && verifyEntryTrust(entry, 'ydx').ok
       })()
     const ydxToken = services.has('ydx') && ydxTrusted ? takeYdxToken() : null
     for (const service of services) {
-      // DEV MM must be created by runExport's scoped wrapper, not the shared executable.
-      if (process.env.CHATHUB_DEV_DATA && service === 'mm') continue
       const entry = registry.connectors[service]
       if (!entry || typeof adapters[service] !== 'function') continue
       // P2-05: недоверенной записи не передаём ни env, ни процесс.
       if (typeof deps.createClient !== 'function') {
         const trust = verifyEntryTrust(entry, service)
         if (!trust.ok) {
-          log({ event: 'connector_untrusted', service, code: trust.code })
-          continue
+          if (!devAcceptanceMode()) {
+            log({ event: 'connector_untrusted', service, code: trust.code })
+            continue
+          }
+          log({ event: 'connector_trust_bypassed', service, code: trust.code })
         }
       }
       const prepared = connectorEnv(service, entry, ydxToken)

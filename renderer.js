@@ -11244,6 +11244,17 @@ async function mcpRefreshPlan(request = null) {
   return plan
 }
 
+// После записи параметра ползунком строка плана перечитывается у main: старое
+// подтверждённое значение лимита и прежняя ревизия больше не выдаются за
+// актуальные. Ошибка чтения не отменяет сохранение — остаётся прошлый план.
+function mcpRefreshPlanAfterSettings() {
+  try {
+    return Promise.resolve(mcpRefreshPlan()).catch(() => null)
+  } catch (error) {
+    return Promise.resolve(null)
+  }
+}
+
 // Сохранение пути/охвата: main подтверждает значения и возвращает план.
 // Старые сборки без канала сохраняют общий конфиг, но состояние меняется
 // только после успеха — оптимистичной записи нет.
@@ -12774,7 +12785,9 @@ function renderMcpSettings(host) {
     value: state.cfg && state.cfg.mcpExportChatMessageLimit,
     apply: value => { if (state.cfg) state.cfg.mcpExportChatMessageLimit = value },
     // Пока лимит подтверждается main, запуск и повтор стоят: значение ещё не
-    // стало частью подтверждённого плана.
+    // стало частью подтверждённого плана. Повторное чтение плана main после
+    // успешной записи возвращает в строку плана новый лимит и ревизию, а не
+    // прежнее подтверждённое значение.
     save: () => {
       mcpSettingsSaving = true
       if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
@@ -12784,10 +12797,14 @@ function renderMcpSettings(host) {
         if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
         throw error
       }
-      return Promise.resolve(result).finally(() => {
-        mcpSettingsSaving = false
-        if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
-      })
+      return Promise.resolve(result)
+        .then(value => mcpRefreshPlanAfterSettings()
+          .catch(() => null)
+          .then(() => value))
+        .finally(() => {
+          mcpSettingsSaving = false
+          if (typeof mcpSyncRunControls === 'function') mcpSyncRunControls()
+        })
     }
   })
 
@@ -13056,13 +13073,23 @@ function initMcpSettings(sec) {
     depthInput.value = String(depth)
     if (depthLabel) depthLabel.textContent = mcpDepthText(depth)
     if (typeof depthInput.setAttribute === 'function') depthInput.setAttribute('aria-valuetext', mcpDepthText(depth))
+    // Последняя запись глубины: план перечитывается только после её подтверждения,
+    // иначе ответ main придёт со старым значением и строка плана соврёт.
+    let depthSave = null
     depthInput.oninput = () => {
       const value = normalizeMcpDepth(depthInput.value)
       depthInput.value = String(value)
       state.cfg.mcpExportDepthDays = value
       if (depthLabel) depthLabel.textContent = mcpDepthText(value)
       if (typeof depthInput.setAttribute === 'function') depthInput.setAttribute('aria-valuetext', mcpDepthText(value))
-      saveConfig(state.cfg).catch(() => {})
+      depthSave = Promise.resolve(saveConfig(state.cfg))
+      depthSave.catch(() => {})
+    }
+    // Отпускание ползунка: главное — обновить строку плана подтверждённым
+    // значением main (глубина входит в отпечаток запуска).
+    depthInput.onchange = () => {
+      const pendingSave = depthSave || Promise.resolve(true)
+      pendingSave.then(() => mcpRefreshPlanAfterSettings(), () => mcpRefreshPlanAfterSettings())
     }
   }
 

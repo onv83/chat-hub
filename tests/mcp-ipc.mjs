@@ -56,7 +56,12 @@ function fixture(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(scratch, 'mcp-ipc-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const appDir = options.bridge === false ? fs.mkdtempSync(path.join(dir, 'app-')) : root
-  const profileDir = path.join(dir, 'profile')
+  // DEV-профиль (CHATHUB_DEV_DATA) переносит userData: конфиг и реестр живут
+  // в нём же, как в настоящем dev-запуске.
+  const devData = options.mainEnv && typeof options.mainEnv.CHATHUB_DEV_DATA === 'string'
+    ? options.mainEnv.CHATHUB_DEV_DATA
+    : ''
+  const profileDir = devData || path.join(dir, 'profile')
   const tmpDir = path.join(dir, 'tmp')
   fs.mkdirSync(profileDir, { recursive: true })
   fs.writeFileSync(path.join(profileDir, 'config.json'), JSON.stringify(options.config || { services: [], pinned: [] }))
@@ -95,6 +100,7 @@ function fixture(t, options = {}) {
     loadFile() {}
     setBounds() {}
     maximize() {}
+    setTitle(title) { this.title = String(title) }
     setOverlayIcon() {}
     isMaximized() { return false }
     getBounds() { return { x: 0, y: 0, width: 1000, height: 800 } }
@@ -161,6 +167,10 @@ function fixture(t, options = {}) {
       commandLine: { appendSwitch() {} },
       getPath: () => profileDir,
       getVersion: () => '0.3.5',
+      getName: () => 'ChatHub',
+      getAppPath: () => appDir,
+      setName() {},
+      setPath() {},
       getAppMetrics: () => [],
       on(name, fn) { appHandlers.set(name, [...(appHandlers.get(name) || []), fn]) },
       requestSingleInstanceLock: () => true,
@@ -195,7 +205,7 @@ function fixture(t, options = {}) {
       if (name === './mcp-export/bridge/registry') return registryStub
       return appRequire(name)
     },
-    process: { env: { ...(options.mainEnv || {}) }, pid: process.pid, platform: 'win32', execPath: process.execPath },
+    process: { env: { ...(options.mainEnv || {}) }, pid: process.pid, platform: 'win32', execPath: process.execPath, versions: process.versions },
     __dirname: appDir,
     __filename: path.join(appDir, 'main.js'),
     console: { error() {}, warn() {}, log() {} },
@@ -2093,4 +2103,93 @@ test('favorites:export: если каталог нельзя проверить 
     fs.realpathSync = original
   }
   assert.deepEqual(fs.readdirSync(exportDir), [], 'при отказе проверить запись не начинается')
+})
+
+// --- DEV-приёмка: явный CHATHUB_DEV_EXPORT_OK вместо удалённых QA-путей ---
+// Прод-защита не ослабляется: DEV-профиль без флага отвечает QA_DISABLED, а
+// флаг действует только вместе с CHATHUB_DEV_DATA и ведёт обычным прод-путём.
+
+function devProfile(t, prefix = 'mcp-dev-profile-') {
+  const dir = fs.mkdtempSync(path.join(scratch, prefix))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test('DEV без флага: экспорт, папка, коннекторы и «Избранное» отвечают QA_DISABLED', async t => {
+  const profile = devProfile(t)
+  const f = fixture(t, {
+    mainEnv: { CHATHUB_DEV_DATA: profile },
+    config: exportConfig(path.join(scratch, 'mcp-ipc-dev-off'))
+  })
+  const cases = [
+    ['mcp:export', undefined],
+    ['mcp:choose-dir', undefined],
+    ['mcp:open-dir', undefined],
+    ['favorites:export', undefined],
+    ['mcp:connector-install', 'mm'],
+    ['mcp:connector-connect', 'mm'],
+    ['mcp:probe', 'mm']
+  ]
+  for (const [channel, arg] of cases) {
+    const result = plain(await f.invoke(channel, arg))
+    assert.deepEqual(result, { ok: false, code: 'QA_DISABLED' }, channel)
+  }
+  assert.equal(f.spawns.length, 0, 'мост и коннекторы не запускаются')
+  assert.equal(f.dialogState.calls.length, 0, 'диалог выбора папки не открывается')
+  assert.equal(f.saveState.calls.length, 0, 'диалог сохранения избранного не открывается')
+  // План ничего не пишет и остаётся доступным панели.
+  const plan = plain(await f.invoke('mcp:export-plan'))
+  assert.equal(plan.ok, true)
+})
+
+test('CHATHUB_DEV_EXPORT_OK=1: DEV-выгрузка идёт прод-путём и пишет в каталог конфига', async t => {
+  const profile = devProfile(t)
+  const exportDir = fs.mkdtempSync(path.join(scratch, 'mcp-ipc-dev-on-'))
+  t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
+  const f = fixture(t, {
+    mainEnv: { CHATHUB_DEV_DATA: profile, CHATHUB_DEV_EXPORT_OK: '1' },
+    config: exportConfig(exportDir)
+  })
+  // Прод-путь запуска: каталог из подтверждённого конфига, без legacy QA-корня.
+  const pending = f.invoke('mcp:export')
+  await waitChildren(f, 1)
+  const child = f.children[0]
+  const manifest = sentManifest(child)
+  assert.equal(path.resolve(manifest.exportDir), path.resolve(exportDir), 'каталог берётся из конфига')
+  f.closeChild(child, JSON.stringify(report) + '\n')
+  const result = plain(await pending)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.files, report.files)
+
+  // Выбор папки снова живой: путь приходит из диалога и проходит проверку main.
+  const chosen = plain(await f.invoke('mcp:choose-dir'))
+  assert.equal(chosen.ok, true)
+  assert.equal(chosen.canceled, false)
+  assert.equal(path.resolve(chosen.path), path.resolve(path.join(f.dir, 'chosen')))
+
+  // «Избранное» пишется обычной записью (.prev/суффикс), без DEV-исключений.
+  const favorites = plain(await f.invoke('favorites:export'))
+  assert.equal(favorites.ok, true)
+  assert.equal(favorites.readback, 'verified')
+  assert.equal(path.dirname(path.resolve(favorites.path)), path.resolve(exportDir))
+})
+
+test('CHATHUB_DEV_EXPORT_OK без CHATHUB_DEV_DATA не включает DEV-режим', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-prod-flag')
+  const f = fixture(t, {
+    mainEnv: { CHATHUB_DEV_EXPORT_OK: '1' },
+    config: exportConfig(exportDir)
+  })
+  // QA-канал остаётся закрытым: флаг без DEV-профиля ничего не разрешает.
+  const qa = plain(await f.invoke('mcp:qa-tg-plan', { mode: 'one-tg', pinId: 'p1' }))
+  assert.equal(qa.ok, false)
+  assert.equal(qa.code, 'QA_SCOPE_BLOCKED')
+  // Обычная прод-выгрузка не изменилась: тот же путь, тот же каталог.
+  const pending = f.invoke('mcp:export')
+  await waitChildren(f, 1)
+  const manifest = sentManifest(f.children[0])
+  assert.equal(path.resolve(manifest.exportDir), path.resolve(exportDir))
+  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  const result = plain(await pending)
+  assert.equal(result.ok, true)
 })

@@ -2405,7 +2405,7 @@ const MCP_BRIDGE_ENV_KEYS = Object.freeze([
   'PATH', 'PATHEXT', 'SYSTEMDRIVE', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
   'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'LANG',
   'PYTHONIOENCODING', 'NUMBER_OF_PROCESSORS',
-  'CHATHUB_DEV_DATA', 'CHATHUB_RUN_BUDGET_MS', 'CHATHUB_YDX_TOKEN_TTL_MS',
+  'CHATHUB_DEV_DATA', 'CHATHUB_DEV_EXPORT_OK', 'CHATHUB_RUN_BUDGET_MS', 'CHATHUB_YDX_TOKEN_TTL_MS',
   'CHATHUB_MANIFEST_MAX_BYTES', 'CHATHUB_BRIDGE_STDOUT_MAX_BYTES'
 ])
 
@@ -2513,19 +2513,26 @@ function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLi
   })
 }
 
-function qaMvpIsTargetDev() {
-  const norm = p => path.resolve(p).toLowerCase()
-  return !!process.env.CHATHUB_DEV_DATA && norm(__dirname) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/source") && norm(process.env.CHATHUB_DEV_DATA) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") && norm(app.getPath('userData')) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") && norm(app.getPath('sessionData')) === norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") && norm(process.env.CHATHUB_MCP_REGISTRY || '.') === norm(path.join("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile", 'qa-mcp-registry.json'))
+// Автоматическая DEV-приёмка: CHATHUB_DEV_DATA переносит профиль в отдельную
+// папку, но сам по себе выгрузку не открывает. Экспорт, выбор папки,
+// коннекторы и «Избранное» в DEV-профиле разрешены только при явном
+// CHATHUB_DEV_EXPORT_OK=1 — тогда работают обычные прод-пути. В прод-режиме
+// (без CHATHUB_DEV_DATA) флаг не читается: он не может ни разрешить, ни
+// запретить выгрузку.
+const CHATHUB_DEV_EXPORT_OK = 'CHATHUB_DEV_EXPORT_OK'
+
+function qaDevExportAllowed() {
+  return !!process.env.CHATHUB_DEV_DATA && process.env[CHATHUB_DEV_EXPORT_OK] === '1'
+}
+
+// DEV-профиль без явного разрешения: канал отвечает QA_DISABLED, как раньше.
+function qaDevExportBlocked() {
+  return !!process.env.CHATHUB_DEV_DATA && !qaDevExportAllowed()
 }
 
 ipcMain.handle('mcp:choose-dir', async event => {
   requireShellSender(event)
-  if (process.env.CHATHUB_DEV_DATA) {
-    if (!qaMvpIsTargetDev()) return { ok: false, code: 'QA_DISABLED' }
-    const fixed = "C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2/output"
-    try { if (fs.lstatSync(fixed).isSymbolicLink() || path.resolve(fs.realpathSync(fixed)).toLowerCase() !== path.resolve(fixed).toLowerCase() || !fs.statSync(fixed).isDirectory()) return { ok: false, code: 'QA_PATH_INVALID' } } catch { return { ok: false, code: 'QA_PATH_INVALID' } }
-    return { canceled: false, path: fixed, ok: true }
-  }
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   const options = { properties: ['openDirectory', 'createDirectory'] }
   let result
   try {
@@ -2548,14 +2555,7 @@ ipcMain.handle('mcp:choose-dir', async event => {
 
 ipcMain.handle('mcp:open-dir', async event => {
   requireShellSender(event)
-  if (process.env.CHATHUB_DEV_DATA) {
-    if (!qaMvpIsTargetDev()) return { ok: false, code: 'QA_DISABLED' }
-    const fixed = "C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2/output"
-    try {
-      if (path.resolve(String(config.mcpExportDir || '.')).toLowerCase() !== path.resolve(fixed).toLowerCase() || fs.lstatSync(fixed).isSymbolicLink() || path.resolve(fs.realpathSync(fixed)).toLowerCase() !== path.resolve(fixed).toLowerCase() || !fs.statSync(fixed).isDirectory()) return { ok: false, code: 'QA_PATH_INVALID' }
-      return await shell.openPath(fixed) ? { ok: false, code: 'OPEN_DIR_FAILED' } : { ok: true }
-    } catch { return { ok: false, code: 'OPEN_DIR_FAILED' } }
-  }
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   // Путь renderer не передаёт: открываем только сохранённую папку выгрузки.
   // Не создаём её и не открываем профиль — при отсутствии честно говорим код.
   const configuredDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
@@ -2620,7 +2620,7 @@ function mcpFailure(error, fallback) {
 
 ipcMain.handle('mcp:connector-install', async (event, service) => {
   requireShellSender(event)
-  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
   // Яндекс-коннектор живёт в разрешённой интеграции, но probe без токена не
   // имеет смысла: коннектор не запускаем вовсе.
@@ -2651,7 +2651,7 @@ ipcMain.handle('mcp:connector-install', async (event, service) => {
 
 ipcMain.handle('mcp:connector-connect', async (event, service) => {
   requireShellSender(event)
-  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
   let ydxToken = null
   if (service === 'ydx') {
@@ -2697,7 +2697,7 @@ ipcMain.handle('mcp:connector-connect', async (event, service) => {
 
 ipcMain.handle('mcp:probe', async (event, service) => {
   requireShellSender(event)
-  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
   let modules
   try { modules = mcpConnectorModules() } catch { return { ok: false, code: 'PROBE_FAILED' } }
@@ -2718,7 +2718,15 @@ ipcMain.handle('mcp:probe', async (event, service) => {
     if (!ydxToken) return { ok: false, code: 'TOKEN_MISSING' }
   }
   try {
-    return await modules.install.probeConnector(service, mcpConnectorEntryForYandex(service, entry, ydxToken), { timeoutMs: MCP_CONNECTOR_TIMEOUT_MS })
+    // P2-05: проверку доверия к записи делает probeConnector. Её пропускает
+    // только явная DEV-приёмка (CHATHUB_DEV_EXPORT_OK=1); причина видна в
+    // результате (trustSkipped), чтобы отчёт не выглядел проверенным.
+    const devTrustSkip = qaDevExportAllowed()
+    const probe = await modules.install.probeConnector(service, mcpConnectorEntryForYandex(service, entry, ydxToken), {
+      timeoutMs: MCP_CONNECTOR_TIMEOUT_MS,
+      ...(devTrustSkip ? { trustChecked: true } : {})
+    })
+    return devTrustSkip && probe && typeof probe === 'object' ? { ...probe, trustSkipped: 'CHATHUB_DEV_EXPORT_OK' } : probe
   } catch (error) {
     return mcpFailure(error, 'PROBE_FAILED')
   }
@@ -2726,7 +2734,7 @@ ipcMain.handle('mcp:probe', async (event, service) => {
 
 // Process-local batch selection is available only to the verified DEV instance.
 function qaVisibleTgManifest(request, exportDir, cutoffMs, runId) {
-  if (!qaMvpIsTargetDev() || process.env.CHATHUB_QA_EXPLICIT_MM_TEST || config.mcpExportAll !== false) return { ok: false, code: 'QA_SCOPE_BLOCKED' }
+  if (!qaDevExportAllowed() || process.env.CHATHUB_QA_EXPLICIT_MM_TEST || config.mcpExportAll !== false) return { ok: false, code: 'QA_SCOPE_BLOCKED' }
   try {
     const full = mcpModules().plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays: mcpDepthDays(), exportAll: true })
     return require('./qa-tg-scope.cjs').selectOneTelegram(full, config.pinned, request, { dev: true, all: false, filter: false })
@@ -2847,16 +2855,10 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     return { ok: false, code: 'EXPORT_REQUEST_INVALID' }
   }
   const qaRequest = exportRequest && exportRequest.mode === 'one-tg' ? exportRequest : null
-  if (process.env.CHATHUB_DEV_DATA) {
-    const norm = p => path.resolve(p).toLowerCase()
-    if (norm(__dirname) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/source") || norm(process.env.CHATHUB_DEV_DATA) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") || norm(app.getPath('userData')) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") || norm(app.getPath('sessionData')) !== norm("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile") || norm(process.env.CHATHUB_MCP_REGISTRY || '.') !== norm(path.join("C:/Users/Lenovo/chat-hub-coordination/CHATHUB-QA-LIVE-SNAPSHOT-20261209/profile", 'qa-mcp-registry.json'))) return { ok: false, code: 'QA_DISABLED' }
-    const root = "C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2"
-    try {
-      for (const part of [root, path.join(root, 'manifest'), path.join(root, 'output')]) {
-        if (fs.lstatSync(part).isSymbolicLink() || norm(fs.realpathSync(part)) !== norm(part) || !fs.statSync(part).isDirectory()) return { ok: false, code: 'QA_PATH_INVALID' }
-      }
-    } catch { return { ok: false, code: 'QA_PATH_INVALID' } }
-  }
+  // DEV-профиль без явного CHATHUB_DEV_EXPORT_OK=1 выгрузку не получает;
+  // с флагом дальше идёт обычный прод-путь: каталог из конфига, диалог,
+  // штатная запись с .prev. Отдельных DEV-каталогов больше нет.
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   // аргументы renderer'а (пути, глубина, список чатов) не читаются вовсе;
   // из запроса берётся только явный chatMessageLimit.
   if (mcpExportState || mcpExportActive) return { ok: false, code: 'EXPORT_BUSY' }
@@ -2865,10 +2867,6 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     if (!precheck.ok) return { ok: false, code: precheck.code }
   }
   let exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
-  if (process.env.CHATHUB_DEV_DATA) {
-    try { exportDir = fs.mkdtempSync(path.join("C:/Users/Lenovo/chat-hub/QA_ChatHub/DEV_MVP_RUN_3765cee389f2", 'output', 'run-')) }
-    catch { return { ok: false, code: 'QA_PATH_INVALID' } }
-  }
   if (!exportDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
   // P1-04: та же проверка каталога, что у диалога и «Избранного». Для запуска
   // моста лист может ещё не существовать: проверяем реального родителя, а
@@ -2926,7 +2924,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
   // в TG/MAX-запросы и остаётся в manifest для prefetched/report-пути.
   manifest.chatMessageLimit = chatMessageLimit
   if (process.env.CHATHUB_QA_EXPLICIT_MM_TEST === '1') {
-    if (!qaMvpIsTargetDev() || config.mcpExportAll !== true) return { ok: false, code: 'QA_BATCH_INVALID' }
+    if (!qaDevExportAllowed() || config.mcpExportAll !== true) return { ok: false, code: 'QA_BATCH_INVALID' }
     manifest = qaSelectExportBatch(manifest, 'mm', '1,7')
   }
   // User export always uses the visible selection, never QA batch variables.
@@ -3255,7 +3253,7 @@ function favoritesReadback(target, content) {
 // настроек MCP-выгрузки; если не задана, путь выбирается диалогом сохранения.
 ipcMain.handle('favorites:export', async event => {
   requireShellSender(event)
-  if (process.env.CHATHUB_DEV_DATA) return { ok: false, code: 'QA_DISABLED' }
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   let favoritesCore, writeCore
   try {
     favoritesCore = require('./mcp-export/core/favorites')
@@ -3400,7 +3398,7 @@ function createWindow() {
       webviewTag: true
     }
   })
-  if (qaMvpIsTargetDev()) {
+  if (qaDevExportAllowed()) {
     const devTitle = process.env.CHATHUB_QA_EXPLICIT_MM_TEST === '1' ? 'ChatHub DEV — тестирование · ТОЛЬКО 2 MM' : 'ChatHub DEV — тестирование'
     win.setTitle(devTitle)
     win.on('page-title-updated', event => { event.preventDefault(); win.setTitle(devTitle) })

@@ -128,25 +128,6 @@ function atomicReplace(directory, name, content) {
   }
 }
 
-function writeFileExclusiveForDev(dir, name, content) {
-  validateName(name)
-  const directory = path.resolve(dir)
-  validateDirectory(directory)
-  const target = path.join(directory, name)
-  let fd
-  try {
-    fd = fs.openSync(target, 'wx')
-    fs.writeFileSync(fd, content)
-    fs.fsyncSync(fd)
-    fs.closeSync(fd)
-    fd = undefined
-    return target
-  } catch (error) {
-    if (fd !== undefined) { try { fs.closeSync(fd) } catch {} }
-    throw failure('EXPORT_WRITE_FAILED', { path: target }, error, null)
-  }
-}
-
 // Обычный файл на месте цели. Ссылка, каталог или устройство «нашей прошлой
 // выгрузкой» считаться не могут: такой объект не читаем как версию и не
 // заменяем — вызывающий решает, писать ли рядом.
@@ -256,7 +237,6 @@ function refuseForeign(directory, name, content, onConflict, code) {
 }
 
 function writeFileAtomic(dir, name, content, options = {}) {
-  if (process.env.CHATHUB_DEV_DATA) return writeFileExclusiveForDev(dir, name, content)
   validateName(name)
   const directory = path.resolve(dir)
   validateDirectory(directory)

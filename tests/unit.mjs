@@ -2700,6 +2700,7 @@ function mcpPanel(cfg = {}, hub = {}) {
     'mcpProgressEventIsCurrent', 'mcpExportFinishReattached', 'mcpExportStatusSnapshot', 'mcpExportRestoreStatus',
     'mcpPlanBlockedReason', 'mcpPlanSummaryText', 'mcpPlanHintText',
     'mcpSettingsRefusalText', 'mcpSetFieldStatus', 'mcpAcceptConfirmedPlan', 'mcpApplyConfirmedPlan', 'mcpRefreshPlan',
+    'mcpRefreshPlanAfterSettings',
     'mcpCommitExportSettings', 'mcpConfirmBeforeRun',
     'renderMcpSettings', 'refreshMcpConnectorStatuses', 'initMcpSettings'
   ], {
@@ -2716,6 +2717,10 @@ function mcpPanel(cfg = {}, hub = {}) {
   ctx.mcpSettingsSaving = false
   ctx.mcpConfirmedPlan = null
   ctx.mcpPlanEpoch = 0
+  // Константы контрола лимита живут в renderer.js, а не в core-файле: харнесс
+  // загружает их тем же способом, что и остальные значения верхнего уровня.
+  ctx.MCP_CHAT_MESSAGE_LIMIT_SAVED = extractConstValue('MCP_CHAT_MESSAGE_LIMIT_SAVED')
+  ctx.MCP_CHAT_MESSAGE_LIMIT_UNSAVED = extractConstValue('MCP_CHAT_MESSAGE_LIMIT_UNSAVED')
   ctx.renderMcpSettings(host)
   const facadeCalls = []
   const realSaveConfig = ctx.saveConfig
@@ -7970,4 +7975,54 @@ test('MAX prefetch progress: ошибка чата тоже завершает �
   const emptyResult = JSON.parse(await empty.__chatHubCollectMaxHistory(JSON.stringify({ scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run',  chats: [], timeoutMs: 500 })))
   assert.deepEqual(emptyResult.chats, [])
   assert.equal(progress.length, 2)
+})
+
+// P1-02: ползунки лимита и глубины после успешной записи перечитывают план
+// main. Без этого строка плана показывала прежний подтверждённый лимит и
+// старую ревизию, хотя запуск уже пошёл бы с новыми параметрами.
+test('MCP: смена лимита ползунком обновляет строку плана подтверждённым значением main', async () => {
+  let confirmedLimit = 200
+  const saves = []
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }]
+  }, {
+    saveConfig: async cfgToSave => {
+      saves.push(JSON.parse(JSON.stringify(cfgToSave)))
+      confirmedLimit = cfgToSave.mcpExportChatMessageLimit
+    },
+    mcpExportPlan: async () => p102Plan({ limit: confirmedLimit, revision: 'rev-' + confirmedLimit })
+  })
+  await settle()
+  assert.match(panel.byId('mcp-plan').textContent, /лимит 200/)
+  const input = panel.byId('mcp-chat-message-limit')
+  assert.ok(input, 'ползунок лимита есть на панели')
+  input.value = '350'
+  input.onchange()
+  await settle(14)
+  assert.deepEqual(saves.map(cfg => cfg.mcpExportChatMessageLimit), [350], 'новый лимит записан в конфиг')
+  const planText = panel.byId('mcp-plan').textContent
+  assert.match(planText, /лимит 350/, 'строка плана показывает подтверждённый лимит, а не прежний')
+  assert.match(planText, /ревизия rev-350/)
+  assert.equal(panel.state.cfg.mcpExportChatMessageLimit, 350)
+})
+
+test('MCP: смена глубины ползунком перечитывает план main и обновляет строку', async () => {
+  let confirmedRevision = 'rev-7'
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    mcpExportDepthDays: 7,
+    pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }]
+  }, {
+    saveConfig: async cfgToSave => { confirmedRevision = 'rev-' + cfgToSave.mcpExportDepthDays },
+    mcpExportPlan: async () => p102Plan({ revision: confirmedRevision })
+  })
+  await settle()
+  assert.match(panel.byId('mcp-plan').textContent, /ревизия rev-7/)
+  const slider = panel.byId('mcp-depth')
+  slider.value = '14'
+  slider.oninput()
+  slider.onchange()
+  await settle(14)
+  assert.match(panel.byId('mcp-plan').textContent, /ревизия rev-14/, 'план перечитан после смены глубины')
 })

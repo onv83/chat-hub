@@ -684,6 +684,28 @@ test('Перезапись сохраняет предыдущую версию 
   assert.equal(fs.readdirSync(dir).some(entry => entry.includes('.tmp-')), false, 'временных файлов нет')
 })
 
+test('DEV-приёмка: CHATHUB_DEV_DATA не переключает запись на wx — повтор пишет .prev', t => {
+  const { writeFileAtomic } = core('write')
+  const dir = tempDir(t)
+  const name = '14544_23112026.md'
+  const prev = path.join(dir, '14544_23112026.prev.md')
+  const hadDev = Object.prototype.hasOwnProperty.call(process.env, 'CHATHUB_DEV_DATA')
+  const savedDev = process.env.CHATHUB_DEV_DATA
+  // Раньше любой DEV-режим включал исключительную запись: второй запуск падал
+  // без .prev и без -2. Теперь DEV идёт обычным путём, флаг не влияет.
+  process.env.CHATHUB_DEV_DATA = dir
+  try {
+    assert.equal(writeFileAtomic(dir, name, 'версия 1'), path.resolve(path.join(dir, name)))
+    assert.equal(writeFileAtomic(dir, name, 'версия 2'), path.resolve(path.join(dir, name)))
+  } finally {
+    if (hadDev) process.env.CHATHUB_DEV_DATA = savedDev
+    else delete process.env.CHATHUB_DEV_DATA
+  }
+  assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'версия 2')
+  assert.equal(fs.readFileSync(prev, 'utf8'), 'версия 1')
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['14544_23112026.md', '14544_23112026.prev.md'])
+})
+
 test('Запись в отсутствующий каталог сообщает EXPORT_DIR_MISSING', t => {
   const { writeFileAtomic } = core('write')
   const dir = path.join(tempDir(t), 'missing')

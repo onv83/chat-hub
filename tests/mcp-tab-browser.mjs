@@ -114,6 +114,7 @@ before(async () => {
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpSyncRunControls', 'mcpRenderRunResult',
     'mcpPlanBlockedReason', 'mcpPlanSummaryText', 'mcpPlanHintText',
     'mcpSettingsRefusalText', 'mcpSetFieldStatus', 'mcpAcceptConfirmedPlan', 'mcpApplyConfirmedPlan', 'mcpRefreshPlan',
+    'mcpRefreshPlanAfterSettings',
     'mcpCommitExportSettings', 'mcpConfirmBeforeRun',
     'renderMcpSettings', 'initMcpSettings', 'pollUnread'
   ].map(extract).join('\n') + '\n' +

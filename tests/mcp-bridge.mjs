@@ -2121,3 +2121,90 @@ test('MM batch: timeout одного worker не останавливает ос
     [1, 0, 0], [1, 0, 1]
   ])
 })
+
+// --- DEV-приёмка и P2-05 ---
+// Явный CHATHUB_DEV_EXPORT_OK=1 пропускает проверку доверия только вместе с
+// CHATHUB_DEV_DATA и только ради DEV-приёмки; причина видна в логе и отчёте.
+
+const DEV_TRUST_ENV = ['CHATHUB_DEV_DATA', 'CHATHUB_DEV_EXPORT_OK']
+function withDevEnv(values, run) {
+  const saved = {}
+  for (const key of DEV_TRUST_ENV) {
+    saved[key] = Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined
+    if (values[key] === undefined) delete process.env[key]
+    else process.env[key] = values[key]
+  }
+  return run().finally(() => {
+    for (const key of DEV_TRUST_ENV) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  })
+}
+
+// Запись реестра без trust: старый реестр или подмена файла коннектора.
+function untrustedRegistry(dir, payloadFile) {
+  const { loadRegistry } = bridge('registry')
+  const entry = {
+    mode: 'existing',
+    command: process.execPath,
+    args: [fixture],
+    env: { FAKE_PAYLOAD_FILE: payloadFile },
+    tools: ['mmchat_read_channel']
+  }
+  return loadRegistry(registryFile(dir, entry), allowedRoots(), TEST_REGISTRY_OPTIONS)
+}
+
+function mmPayloadFile(dir) {
+  return writeJson(path.join(dir, 'mm-payload.json'), {
+    channel: 'general',
+    channel_id: 'chan-general',
+    type: 'O',
+    count: 1,
+    posts: [{
+      post_id: 'post-1',
+      author: 'ivan',
+      time: '2026-11-23T09:15:00+07:00',
+      text: 'DEV приёмка',
+      root_id: '',
+      is_reply: false,
+      mentions_me: false,
+      edited: false,
+      reactions: []
+    }]
+  })
+}
+
+test('P2-05: в DEV-профиле без флага недоверенный коннектор не запускается', async t => {
+  const { runExport } = bridge('main')
+  const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
+  const dir = tempDir(t, 'mcp-bridge-dev-trust-off-')
+  const out = tempDir(t, 'mcp-bridge-dev-trust-off-out-')
+  const registry = untrustedRegistry(dir, mmPayloadFile(dir))
+  const report = await withDevEnv({ CHATHUB_DEV_DATA: dir }, () =>
+    runExport(manifest(out, [chat()]), { registry, adapters, now: FIXTURE_NOW }))
+  assert.equal(report.ok, false)
+  assert.equal(report.files.length, 0, 'недоверенная запись не пишет файл')
+  assert.equal(JSON.stringify(report).includes('CONNECTOR_UNTRUSTED'), true, 'причина отказа — доверие')
+  assert.equal(JSON.stringify(report.notes || []).includes('P2-05_DEV_TRUST_BYPASS'), false)
+})
+
+test('CHATHUB_DEV_EXPORT_OK=1: обычный MM-коннектор без P2-05, причина в логе и отчёте', async t => {
+  const { runExport } = bridge('main')
+  const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
+  const dir = tempDir(t, 'mcp-bridge-dev-trust-on-')
+  const out = tempDir(t, 'mcp-bridge-dev-trust-on-out-')
+  const registry = untrustedRegistry(dir, mmPayloadFile(dir))
+  const logs = []
+  // Без флага этот запуск упал бы на доверии, а DEV-обёртка искала бы
+  // отсутствующий mm-dev-limited.py: успешная выгрузка доказывает обычный путь.
+  const report = await withDevEnv({ CHATHUB_DEV_DATA: dir, CHATHUB_DEV_EXPORT_OK: '1' }, () =>
+    runExport(manifest(out, [chat()]), { registry, adapters, now: FIXTURE_NOW, log: entry => logs.push(entry) }))
+  assert.equal(report.ok, true)
+  assert.equal(report.chats[0].status, 'ok')
+  assert.equal(report.chats[0].count, 1)
+  assert.equal(report.files.length, 1)
+  assert.equal(fs.readFileSync(report.files[0].path, 'utf8').includes('DEV приёмка'), true)
+  assert.equal(logs.some(entry => entry && entry.event === 'connector_trust_bypassed' && entry.service === 'mm' && entry.code === 'CONNECTOR_UNTRUSTED'), true)
+  assert.equal(report.notes.some(note => String(note).includes('P2-05_DEV_TRUST_BYPASS')), true, 'причина пропуска есть в отчёте')
+})

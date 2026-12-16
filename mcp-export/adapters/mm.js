@@ -391,9 +391,8 @@ function versionDigest(signature) {
 // The optional historyPage callback is an experimental injection point only; it
 // is not an installed or verified MCP tool. No cursor/page contract exists in the
 // installed tool set: the registry offers whoami, list_channels, read_channel,
-// history_range and day_summary, while mmchat_history_page is mounted only by the
-// DEV stdio wrapper (bridge gates it behind CHATHUB_DEV_DATA). A production run
-// therefore sweeps adjacent calendar intervals, each requested at most once.
+// history_range and day_summary. A run therefore sweeps adjacent calendar
+// intervals, each requested at most once.
 const RANGE_FLOOR_MS = Date.parse('1970-01-01T00:00:00Z')
 const RANGE_MAX_CHUNK_DAYS = 3660
 const RANGE_CHUNK_GROWTH = 4
