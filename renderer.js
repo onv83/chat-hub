@@ -8362,6 +8362,13 @@ async function __chatHubTgUnread(favs, allowScroll, options) {
     const canonicalUsername = /^https:\/\/web\.telegram\.org\/k\/#@[A-Za-z0-9_]+$/.test(f.url || '')
     let identity = canonicalUsername && aliasSnapshot?.aliases.get(aliasName) || null
     const links = username ? rows.filter(x => x.u.toLowerCase() === '#' + username.toLowerCase()) : []
+    // Username-пин: строка с другим `#@name` — прямое противоречие, а не
+    // «просто нет точного href». Такую строку нельзя принимать и по title:
+    // это чужой peer с совпадающим названием.
+    const usernameHref = username ? '#' + username.toLowerCase() : ''
+    const titleRows = username
+      ? rows.filter(x => !(/^#@/i.test(String(x.u || '')) && String(x.u).toLowerCase() !== usernameHref))
+      : rows
     const identityScoped = !!username && (!!globalThis.apiManagerProxy || !!f.identityKey)
     const conflict = !!username && (identityScoped && !identity || identity && links.some(x => x.pid !== identity.peerId))
     if (conflict) identity = null
@@ -8393,21 +8400,21 @@ async function __chatHubTgUnread(favs, allowScroll, options) {
     // is evidence-only: it caches no pid and no avatar for a fuzzy row.
     if (!row && !urlPid && !pid && f.title) {
       const ft = String(f.title).trim()
-      let cands = rows.filter(x => x.title.trim() === ft)
+      let cands = titleRows.filter(x => x.title.trim() === ft)
       const exactOnly = cands.length > 0
       if (!cands.length) {
         const nt = norm(ft)
         // прямое вхождение (пин ⊂ строка) — обрезанные заголовки пинов;
         // обратное (строка ⊂ пин) — только для строк из >= 2 слов: одиночное
         // имя («Евгений», «Дмитрий») матчило ЛЮБОЙ пин с этим именем внутри
-        if (nt) cands = rows.filter(x => { const n = norm(x.title); return n && (n.indexOf(nt) >= 0 || (n.length >= 4 && x.title.trim().indexOf(' ') >= 0 && nt.indexOf(n) >= 0)) })
+        if (nt) cands = titleRows.filter(x => { const n = norm(x.title); return n && (n.indexOf(nt) >= 0 || (n.length >= 4 && x.title.trim().indexOf(' ') >= 0 && nt.indexOf(n) >= 0)) })
       }
       if (!cands.length) {
         // пословный fallback: заголовок пина может нести префикс/суффикс
         // («Астра …», «EXT | …»), которого нет в строке TG
         const stop = new Set(['ext', 'int', 'астра', 'astrа', 'astra', 'chat', 'чат', 'группа', 'team', 'test', 'rb', 'vm', 'все'])
         const words = ft.split(/[\s|,/()]+/).map(w => norm(w)).filter(w => w.length >= 3 && !stop.has(w))
-        if (words.length) cands = rows.filter(x => { const n = norm(x.title); return n && words.every(w => n.indexOf(w) >= 0) })
+        if (words.length) cands = titleRows.filter(x => { const n = norm(x.title); return n && words.every(w => n.indexOf(w) >= 0) })
       }
       if (cands.length === 1) { row = cands[0]; rowExact = exactOnly; fuzzyUnique = !exactOnly }
     }
@@ -9543,7 +9550,13 @@ async function __chatHubCollectMaxHistory(requestJson) {
           try { payload = typeof value === 'string' ? JSON.parse(value) : value } catch (e) {}
           const item = payload && Array.isArray(payload.chats) ? payload.chats[0] : null
           session.result = item ? { status: item.status, code: item.code, acquisition: item.acquisition,
-            reasons: item.reasons, counts: item.counts, eof: item.eof, snapshot: item.snapshot, dimensions: item.dimensions }
+            reasons: item.reasons, counts: item.counts, eof: item.eof, snapshot: item.snapshot, dimensions: item.dimensions,
+            // Строки сборщика и DOM-диагностика — часть наблюдения, а не
+            // доказательство источника: main передаёт их в manifest/report как
+            // диагностику. Значение остаётся непрозрачным для протокола.
+            ...(Array.isArray(payload.notes) ? { notes: payload.notes } : {}),
+            ...(item.diag && typeof item.diag === 'object' ? { diag: item.diag } : {}),
+            ...(item.detail && typeof item.detail === 'object' ? { detail: item.detail } : {}) }
             : { status: 'error', code: 'MAX_COLLECT_FAILED', acquisition: 'error' }
         }, () => { session.result = { status: 'error', code: 'MAX_COLLECT_FAILED', acquisition: 'error' } })
       }

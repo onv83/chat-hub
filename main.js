@@ -1689,7 +1689,8 @@ async function collectMaxPrefetchedOne(sender, chats, control) {
     if (host.status !== 'ok') {
       cancelGuest()
       if (host.status === 'cancelled') { control.cancelled = true; return done('cancelled', 'MAX_CANCELLED') }
-      return done(windows.length ? 'partial' : 'error', host.status === 'timeout' ? 'MAX_HOST_TIMEOUT' : 'MAX_COLLECT_FAILED')
+      return done(windows.length ? 'partial' : 'error', host.status === 'timeout' ? 'MAX_HOST_TIMEOUT' : 'MAX_COLLECT_FAILED',
+        host.status === 'timeout' ? { detail: { phase: 'host_execute' } } : {})
     }
     let payload = null
     try { payload = typeof host.value === 'string' ? JSON.parse(host.value) : host.value } catch (e) {}
@@ -1773,7 +1774,24 @@ async function collectMaxPrefetchedOne(sender, chats, control) {
         if (Number.isSafeInteger(value) && value >= 0) safeCounts[key] = value
       }
       if (safeCounts.excludedAfterCutoff > 0) afterCutoffObserved = true
-      return done(acquisition, safeCode, { reasons: safeReasons, counts: safeCounts })
+      // Строки сборщика и DOM-диагностика — наблюдение, а не доказательство.
+      // Строки фильтруются и дедуплицируются, диагностика остаётся объектом:
+      // отчёт нормализует её до известных полей.
+      const reportedNotes = wireArray(wireData(item, 'notes'), 100)
+      if (reportedNotes) notes.push(...maxCollectorNotes(reportedNotes).slice(0, 100))
+      const rawDiag = wireData(item, 'diag')
+      const diag = rawDiag && typeof rawDiag === 'object' && !Array.isArray(rawDiag) ? rawDiag : null
+      // Диагностика переключения: только короткие строки и фаза, без текста чата.
+      const rawDetail = wireData(item, 'detail')
+      const detail = {}
+      if (rawDetail && typeof rawDetail === 'object' && !Array.isArray(rawDetail)) {
+        for (const key of ['expected', 'actual', 'phase']) {
+          const value = wireData(rawDetail, key)
+          if (typeof value === 'string' && value) detail[key] = value.slice(0, 200)
+        }
+      }
+      return done(acquisition, safeCode, { reasons: safeReasons, counts: safeCounts,
+        ...(diag ? { diag } : {}), ...(Object.keys(detail).length ? { detail } : {}) })
     } else if (wireData(payload, 'pending') !== true) {
       cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_WIRE_INVALID')
     }
@@ -2194,7 +2212,8 @@ async function telegramPrefetchedAllHistory(sender, chat, control) {
     if (host.status !== 'ok') {
       cancelGuest()
       if (host.status === 'cancelled') { if (control) control.cancelled = true; return done('cancelled', 'TG_CANCELLED') }
-      return done(messages.length ? 'partial' : 'error', host.status === 'timeout' ? 'TG_HOST_TIMEOUT' : 'TG_HOST_FAILED')
+      return done(messages.length ? 'partial' : 'error', host.status === 'timeout' ? 'TG_HOST_TIMEOUT' : 'TG_HOST_FAILED',
+        host.status === 'timeout' ? { detail: { phase: 'host_execute' } } : {})
     }
     let payload
     try { payload = typeof host.value === 'string' ? JSON.parse(host.value) : host.value } catch (e) { payload = null }
@@ -3006,6 +3025,12 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
           acquisition: ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(source.acquisition) ? source.acquisition : 'unknown',
           ...(source.acquisition === 'limited' ? { limited: true, messageLimit: chatMessageLimit } : {}),
           coverage: 'truncated', truncated: true, scope: 'all_history', cutoffMs, runId, code: safeCode, reasons,
+          ...(source.diag && typeof source.diag === 'object' && !Array.isArray(source.diag) ? { diag: source.diag } : {}),
+          ...(source.detail && typeof source.detail === 'object' && !Array.isArray(source.detail) ? { detail: {
+            ...(typeof source.detail.expected === 'string' ? { expected: source.detail.expected.slice(0, 200) } : {}),
+            ...(typeof source.detail.actual === 'string' ? { actual: source.detail.actual.slice(0, 200) } : {}),
+            ...(typeof source.detail.phase === 'string' ? { phase: source.detail.phase.slice(0, 80) } : {})
+          } } : {}),
           eof: { proven: false, method: 'unverified_dom', contractVersion: null }, snapshot: { proven: false, method: 'unverified_dom' } }
       }
       control.capture = (chat, entry) => {
