@@ -21,6 +21,11 @@ const state = {
   svcViews: {},        // serviceId -> <webview> вкладки мессенджера
   pinViews: {},        // pinId -> <webview> этого чата: гружен заранее, открытие мгновенное
   mcpExportViews: {},  // pinId -> короткоживущая копия-источник выгрузки (P2-03), не показывается
+  // Telegram: webk в копии-источнике иногда не поднимает приложение (остаётся
+  // страница входа или пустой скелет). Один отказ на прогон закрывает копии для
+  // остальных чатов: они читаются из своих представлений, без ожидания впустую.
+  mcpTgCopyBlocked: null,   // {runId, code, at} — копии TG для этого прогона не годятся
+  mcpTgActiveFallback: null, // null = согласие по умолчанию, false = открытый чат не трогать
   combinedBuilt: false,
   liveAct: {},         // pinId -> Date.now() всплеска активности (пришли сообщения)
   lastMsgPreview: {},  // pinId -> текст последнего сообщения (превью в строке)
@@ -10299,6 +10304,195 @@ function __chatHubTgFeedRebind(state, node, owner, messages) {
   return true
 }
 /* TG_FEED_BIND_V1_END */
+/* TG_SOURCE_V1_BEGIN */
+// P2-03 × Telegram: где брать DOM для чтения чата.
+//
+// Копия-источник (P2-03) приоритетна: она не перезагружает и не прокручивает
+// представление пользователя. Но короткоживущая вьюха — это второй экземпляр
+// webk, который поднимается асинхронно: document.readyState=complete наступает
+// раньше, чем приложение создаёт rootScope.managers, appImManager и
+// appDialogsManager. До их появления клик по строке списка ничего не открывает,
+// и сбор заканчивался TG_PEER_NOT_READY при живом чате в соседней вкладке.
+// Поэтому копия допускается к сбору только после полной инициализации webk.
+//
+// Если копия не поднялась (или показывает страницу входа — значит, в ней нет
+// сессии), она снимается, а сбор идёт прежним рабочим путём: представление
+// этого же пина. Гарантии P2-03 при этом не теряются — чужие вьюхи не
+// трогаются, а активное представление не перезагружается: для него запрещён
+// loadURL (reload) и разрешён только переход по строке, который wire и так
+// делает для identity. Открытый чат используется лишь с согласием панели
+// (state.mcpTgActiveFallback !== false); без согласия чат завершается кодом
+// TG_ACTIVE_VIEW_BLOCKED и вьюха остаётся нетронутой.
+const TG_WEBK_READY_BUDGET_MS = 12000
+const TG_WEBK_READY_POLL_MS = 250
+const TG_WEBK_READY_MAX_MS = 60000
+
+// Бюджет инициализации копии: параметр запуска (webkReadyMs) важнее умолчания.
+// Значение только сокращает/удлиняет ожидание: identity guard и проверки
+// владельца ленты не меняются.
+function __chatHubTgWebkBudget(request) {
+  const raw = request && request.webkReadyMs !== undefined ? request.webkReadyMs : undefined
+  const value = typeof raw === 'string' && raw.trim() ? Number(raw) : raw
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(TG_WEBK_READY_MAX_MS, value) : TG_WEBK_READY_BUDGET_MS
+}
+
+// Гостевая проба: доказательство, что webk-приложение собрано, а не только
+// загружен HTML. Функция сериализуется в guest, поэтому самодостаточна.
+function __chatHubTgWebkState() {
+  const value = { ready: false, readyState: '', href: '', rootScope: false, managers: false, im: false, dialogs: false, rows: 0, folders: 0 }
+  try { value.readyState = String(document.readyState || '') } catch (e) {}
+  try { value.href = String(location.href || '') } catch (e) {}
+  let root = null
+  try { root = globalThis.rootScope || null } catch (e) { root = null }
+  value.rootScope = !!root
+  const managers = root && root.managers ? root.managers : null
+  value.managers = !!managers
+  let im = null
+  let dialogs = null
+  try { im = globalThis.appImManager || (managers && managers.appImManager) || null } catch (e) { im = null }
+  try { dialogs = globalThis.appDialogsManager || (managers && managers.appDialogsManager) || null } catch (e) { dialogs = null }
+  value.im = !!im
+  value.dialogs = !!dialogs
+  try { value.rows = document.querySelectorAll('a.row-clickable').length } catch (e) { value.rows = 0 }
+  try { value.folders = document.querySelectorAll('div.menu-horizontal-div-item').length } catch (e) { value.folders = 0 }
+  value.ready = value.readyState === 'complete' && value.rootScope && value.managers && value.im && value.dialogs
+  return value
+}
+
+// Один замер webk: страница входа распознаётся тем же детектором, что и в
+// остальном TG-коде (__chatHubTgAuthScreen), поэтому копия без сессии не
+// тратит бюджет и не считается «ещё грузится».
+function __chatHubTgWebkProbe(view, waitMs) {
+  if (!view || typeof view.executeJavaScript !== 'function') return Promise.resolve(null)
+  const source = '(function(){try{const auth=(' + __chatHubTgAuthScreen.toString() + ')();' +
+    'const value=(' + __chatHubTgWebkState.toString() + ')();value.auth=auth===true;return value}' +
+    'catch(e){return {error:String((e&&e.message)||e)}}})()'
+  const ms = Math.max(200, Math.min(4000, Number(waitMs) || 2000))
+  let timer = null
+  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), ms) })
+  return Promise.race([Promise.resolve().then(() => view.executeJavaScript(source)), timeout]).then(value => {
+    if (timer) clearTimeout(timer)
+    if (!value || typeof value !== 'object') return null
+    if (String(value.error || '')) return null
+    if (value.auth === true) return { ok: false, auth: true, code: 'TG_SESSION_AUTH', state: value }
+    return { ok: value.ready === true, code: value.ready === true ? '' : 'TG_WEBK_NOT_READY', state: value }
+  }, () => { if (timer) clearTimeout(timer); return null })
+}
+
+// Ожидание полной инициализации webk в конкретной вьюхе. Ошибка страницы входа
+// прекращает ожидание сразу: повторный опрос её не исправит.
+async function __chatHubTgAwaitWebk(view, current, budgetMs) {
+  const deadline = Date.now() + Math.min(TG_WEBK_READY_MAX_MS, Math.max(0, Number(budgetMs) || 0))
+  let last = null
+  for (;;) {
+    if (typeof current === 'function' && !current()) return { ok: false, cancelled: true }
+    const probe = await __chatHubTgWebkProbe(view, Math.min(2000, Math.max(200, deadline - Date.now())))
+    if (probe) {
+      if (probe.ok) return probe
+      last = probe
+      if (probe.code === 'TG_SESSION_AUTH') return probe
+    }
+    if (Date.now() >= deadline) break
+    await new Promise(resolve => setTimeout(resolve, TG_WEBK_READY_POLL_MS))
+  }
+  return { ok: false, code: (last && last.code) || 'TG_WEBK_NOT_READY', state: last && last.state }
+}
+
+// Копии для этого прогона признаны негодными: следующий пин не ждёт webk заново.
+function __chatHubTgCopiesBlocked(runId) {
+  if (!runId || typeof state === 'undefined' || !state) return false
+  const blocked = state.mcpTgCopyBlocked
+  return !!(blocked && blocked.runId === runId)
+}
+
+function __chatHubTgBlockCopies(runId, code) {
+  if (!runId || typeof state === 'undefined' || !state) return
+  state.mcpTgCopyBlocked = { runId, code: code || 'TG_WEBK_NOT_READY', at: Date.now() }
+}
+
+// Готовность документа и навигация для выбранной вьюхи. Поведение прежнее:
+// адрес выставляется очередью предзагрузки, устаревший документ (dataset уже
+// равен адресу пина, а hash другой) один раз перезагружается — кроме активного
+// представления: его перезагрузка и есть то, что запрещает P2-03.
+async function __chatHubTgPrepareSource(view, pin, current, allowReload) {
+  const hash = (String(pin && pin.url || '').match(/#([-@A-Za-z0-9_]+)$/) || [])[1] || ''
+  let readyBudget = 8000
+  if (pin && pin.url && view.dataset && !view.dataset.loadedSrc) {
+    if (typeof enqueueLoad === 'function') enqueueLoad(view, pin.url, true)
+    // Голова очереди может съесть восемь секунд до старта этой вьюхи.
+    readyBudget = 17000
+  }
+  // Фактический адрес документа — дешёвое чтение, а не навигация: выполняется
+  // всегда. Перезагрузка устаревшего документа (dataset уже равен адресу пина,
+  // а hash другой) — только когда она разрешена: активное представление P2-03
+  // не перезагружает, переход делает wire по строке списка.
+  if (pin && pin.url && view.dataset && view.dataset.loadedSrc && typeof view.executeJavaScript === 'function') {
+    let idle = false
+    try { idle = typeof view.isLoading !== 'function' || view.isLoading() === false } catch (e) { idle = false }
+    if (idle) {
+      let currentHash = null
+      try {
+        const raw = await Promise.race([
+          Promise.resolve(view.executeJavaScript('String((location&&location.hash)||"")')),
+          new Promise(resolve => setTimeout(() => resolve(null), 1500))
+        ])
+        if (typeof raw === 'string') currentHash = raw
+      } catch (e) { currentHash = null }
+      if (allowReload && typeof currentHash === 'string' && currentHash.toLowerCase() !== '#' + hash.toLowerCase() &&
+          typeof view.loadURL === 'function') {
+        try { view.loadURL(pin.url) } catch (e) {}
+        readyBudget = 17000
+      }
+    }
+  }
+  const ready = await __chatHubTgWaitReady(view, current, readyBudget)
+  if (typeof current === 'function' && !current()) return { cancelled: true }
+  if (!ready) return { ok: false, code: 'TG_VIEW_NOT_READY' }
+  return { ok: true, epoch: ready.epoch }
+}
+
+// Выбор источника: копия P2-03 (только после полной инициализации webk), иначе —
+// представление этого же пина. Копия создаётся/снимается вызывающим (P2-03).
+async function __chatHubTgResolveSource(pinId, pin, current, request) {
+  const runId = request && typeof request.runId === 'string' ? request.runId : ''
+  const active = !!(typeof state !== 'undefined' && state && state.activePinId &&
+    String(state.activePinId) === String(pinId))
+  let copyCode = ''
+  const copy = typeof mcpExportSourceView === 'function' ? mcpExportSourceView(pinId) : null
+  if (copy && !__chatHubTgCopiesBlocked(runId)) {
+    const prepared = await __chatHubTgPrepareSource(copy, pin, current, false)
+    if (prepared.cancelled) return { cancelled: true }
+    if (prepared.ok) {
+      // document.readyState мало: ждём само приложение webk.
+      const webk = await __chatHubTgAwaitWebk(copy, current, __chatHubTgWebkBudget(request))
+      if (webk.cancelled) return { cancelled: true }
+      if (webk.ok) return { view: copy, source: 'export', epoch: prepared.epoch }
+      copyCode = webk.code || 'TG_WEBK_NOT_READY'
+    } else {
+      copyCode = prepared.code || 'TG_VIEW_NOT_READY'
+    }
+    // Копия — наша вьюха: снять её можно сразу, не дожидаясь конца прогона.
+    if (typeof mcpExportSourceRelease === 'function') { try { mcpExportSourceRelease(pinId) } catch (e) {} }
+    __chatHubTgBlockCopies(runId, copyCode)
+  }
+  // Согласие на открытый чат: по умолчанию разрешено, панель может его снять.
+  if (active && typeof state !== 'undefined' && state && state.mcpTgActiveFallback === false) {
+    return { code: 'TG_ACTIVE_VIEW_BLOCKED' }
+  }
+  const existing = typeof state !== 'undefined' && state && state.pinViews ? state.pinViews[pinId] : null
+  const warm = !!(existing && existing.isConnected !== false && typeof existing.executeJavaScript === 'function')
+  const view = warm ? existing : (pin && typeof ensurePinView === 'function' ? ensurePinView(pin) : null)
+  if (!view || view.isConnected === false || typeof view.executeJavaScript !== 'function') {
+    return { code: copyCode || 'TG_VIEW_NOT_READY' }
+  }
+  // Горячее представление не перезагружаем (P2-03): только адрес и ожидание.
+  // У активного loadURL запрещён всегда — переход делает wire по строке списка.
+  const prepared = await __chatHubTgPrepareSource(view, pin, current, !warm || !active)
+  if (prepared.cancelled) return { cancelled: true }
+  if (!prepared.ok) return { code: prepared.code || copyCode || 'TG_VIEW_NOT_READY' }
+  return { view, source: 'pin', epoch: prepared.epoch }
+}
+/* TG_SOURCE_V1_END */
 /* TG_WIRE_BEGIN */
 async function __chatHubTgAllHistoryWire(request) {
   const chat = Array.isArray(request.chats) && request.chats.length === 1 ? request.chats[0] : null
@@ -10320,55 +10514,27 @@ async function __chatHubTgAllHistoryWire(request) {
     if (!old || old.runId !== request.runId) {
       const hash = (String(chat.url || '').match(/#([-@A-Za-z0-9_]+)$/) || [])[1] || ''
       const pin = (state.cfg.pinned || []).find(item => String(item.id) === pinId)
-      // P2-03: копия-источник приоритетнее живого представления: активный чат
-      // пользователя не перезагружается и не прокручивается выгрузкой.
-      const sourceView = state.mcpExportViews && state.mcpExportViews[pinId]
-      const view = sourceView && sourceView.isConnected !== false
-        ? sourceView
-        : (pin && typeof ensurePinView === 'function' ? ensurePinView(pin) : null)
-      if (!hash || !view || view.isConnected === false || typeof view.executeJavaScript !== 'function') {
-        return JSON.stringify({ runId: request.runId, error: 'TG_VIEW_NOT_READY' })
-      }
+      if (!hash || !pin) return JSON.stringify({ runId: request.runId, error: 'TG_VIEW_NOT_READY' })
       const session = { runId: request.runId, cutoffMs: request.cutoffMs, signal: { aborted: false }, queue: [], seq: 0, result: null, pendingScroll: false, peer: '',
-        messageLimit: __chatHubTgMessageLimit(request.messageLimit) }
+        messageLimit: __chatHubTgMessageLimit(request.messageLimit), source: '' }
       __chatHubTgRuns.set(pinId, session)
       const current = () => __chatHubTgRuns.get(pinId) === session && !session.signal.aborted
-      let readyBudget = 8000
-      if (pin.url && view.dataset && !view.dataset.loadedSrc) {
-        enqueueLoad(view, pin.url, true)
-        // The current queue head can consume eight seconds before this view starts.
-        readyBudget = 17000
-      }
-      // Stale cached pin view: dataset.loadedSrc already equals the pin URL, so
-      // enqueueLoad() returns without navigating and the page may still show a
-      // previous chat. Probe the real hash once and force exactly one reload
-      // when the view is idle and the hash differs. Identity is not assumed.
-      if (pin.url && view.dataset && view.dataset.loadedSrc && typeof view.executeJavaScript === 'function') {
-        let idle = false
-        try { idle = typeof view.isLoading !== 'function' || view.isLoading() === false } catch (e) { idle = false }
-        if (idle) {
-          let currentHash = null
-          try {
-            const raw = await Promise.race([
-              Promise.resolve(view.executeJavaScript('String((location&&location.hash)||"")')),
-              new Promise(resolve => setTimeout(() => resolve(null), 1500))
-            ])
-            if (typeof raw === 'string') currentHash = raw
-          } catch (e) { currentHash = null }
-          if (typeof currentHash === 'string' && currentHash.toLowerCase() !== '#' + hash.toLowerCase() &&
-              typeof view.loadURL === 'function') {
-            try { view.loadURL(pin.url) } catch (e) {}
-            readyBudget = 17000
-          }
-        }
-      }
-      const ready = await __chatHubTgWaitReady(view, current, readyBudget)
+      // P2-03 × TG: копия-источник допускается к чтению только после полной
+      // инициализации webk; не поднялась — читаем представление этого же пина
+      // (чужие вьюхи не трогаются, активное не перезагружается).
+      const source = await __chatHubTgResolveSource(pinId, pin, current, request)
       if (!current()) return JSON.stringify({ runId: request.runId, cancelled: true })
-      if (!ready) {
+      if (!source || !source.view) {
+        if (__chatHubTgRuns.get(pinId) === session) __chatHubTgRuns.delete(pinId)
+        return JSON.stringify({ runId: request.runId, error: (source && source.code) || 'TG_VIEW_NOT_READY' })
+      }
+      const view = source.view
+      if (!view || view.isConnected === false || typeof view.executeJavaScript !== 'function') {
         if (__chatHubTgRuns.get(pinId) === session) __chatHubTgRuns.delete(pinId)
         return JSON.stringify({ runId: request.runId, error: 'TG_VIEW_NOT_READY' })
       }
-      session.navigationEpoch = ready.epoch
+      session.navigationEpoch = source.epoch
+      session.source = source.source
       const guest = async (script, scrolling, timeoutMs = 4000) => {
         if (!current()) return { cancelled: true }
         const stable = () => {
@@ -10681,7 +10847,7 @@ async function __chatHubTgAllHistoryWire(request) {
   if (session.queue.length) return JSON.stringify({ runId: session.runId, cutoffMs: session.cutoffMs, batch: session.queue[0] })
   if (session.result) return JSON.stringify({ runId: session.runId, cutoffMs: session.cutoffMs, result: session.result })
   await new Promise(resolve => setTimeout(resolve, 50))
-  return JSON.stringify({ runId: session.runId, cutoffMs: session.cutoffMs, pending: true })
+  return JSON.stringify({ runId: session.runId, cutoffMs: session.cutoffMs, source: session.source || '', pending: true })
 }
 /* TG_WIRE_END */
 
@@ -10697,8 +10863,11 @@ async function __chatHubCollectTelegramHistory(requestJson) {
     // создаётся только для пина из подтверждённого плана; MM/YDX сюда не
     // попадают вовсе — они читаются коннектором.
     const single = Array.isArray(request.chats) && request.chats.length === 1 ? request.chats[0] : null
+    // Копии уже признаны негодными в этом прогоне (webk в них не поднялся):
+    // второй экземпляр webk не создаём вовсе — пин читается из представления.
+    const copiesBlocked = typeof __chatHubTgCopiesBlocked === 'function' && __chatHubTgCopiesBlocked(request.runId)
     if (single && single.pinId !== undefined && (!request.action || request.action === 'start') &&
-        typeof mcpExportSourceAcquire === 'function') {
+        !copiesBlocked && typeof mcpExportSourceAcquire === 'function') {
       try { mcpExportSourceAcquire(String(single.pinId)) } catch (e) {}
     }
     return __chatHubTgAllHistoryWire(request)
@@ -12441,6 +12610,27 @@ function mcpExportSourceAcquire(pinId) {
     backgroundThrottling: (state.serviceMemoryPolicy && state.serviceMemoryPolicy.backgroundThrottling) ? '' : 'no'
   })
   if (!view) return null
+  // Копия проходит тот же путь готовности, что и живое представление: поколение
+  // документа и dom-ready — часть контракта ожидания (__chatHubTgWaitReady и
+  // stable() в TG-wire). Без них у копии виден только document.readyState.
+  view.__chatHubDomReady = false
+  view.__chatHubNavigationEpoch = 0
+  try {
+    view.addEventListener('did-start-loading', () => {
+      view.__chatHubDomReady = false
+      view.__chatHubNavigationEpoch = Number(view.__chatHubNavigationEpoch || 0) + 1
+    })
+    view.addEventListener('dom-ready', () => {
+      view.__chatHubDomReady = true
+      // Тот же CSS колонок, что у живого представления: копия обязана видеть
+      // ту же разметку, иначе клик по строке списка ищет скрытый элемент.
+      if (typeof applyColumnTweaks === 'function') { try { applyColumnTweaks(view, pin) } catch (e) {} }
+    })
+  } catch (e) {}
+  // Навигация уже задана src при создании: повторная постановка в очередь
+  // предзагрузки (enqueueLoad) перезапустила бы документ и удвоила холодный
+  // старт webk — именно он и не успевал подняться до сбора.
+  if (view.dataset) view.dataset.loadedSrc = String(pin.url || '')
   // Класс без active: копия прозрачна и не принимает клики, но остаётся
   // разложенной — виртуализованной ленте нужен реальный layout.
   if (view.dataset) view.dataset.mcpExportSource = id
@@ -12852,6 +13042,19 @@ function renderMcpSettings(host) {
     mcpEl('span', { text: ' Выгрузить все чаты из избранного (без проекта — отдельным файлом)' }),
     exportAllStatus
   ])
+  // P2-03 × TG: согласие на запасной источник. Копия-источник приоритетна; если
+  // webk в ней не поднялся, читать открытый чат можно только с этим согласием.
+  // Снятый флажок — отказ: чат завершится кодом TG_ACTIVE_VIEW_BLOCKED, вьюха
+  // пользователя останется нетронутой.
+  const tgFallbackInput = mcpEl('input', {
+    id: 'mcp-tg-live-fallback',
+    type: 'checkbox',
+    attrs: { 'aria-label': 'Читать открытый чат Telegram, если копия-источник не поднялась' }
+  })
+  const tgFallbackRow = mcpEl('label', { class: 'mcp-export-all' }, [
+    tgFallbackInput,
+    mcpEl('span', { text: ' Telegram: если копия-источник не поднялась — читать открытое представление (чат будет прокручен)' })
+  ])
   const runBtn = mcpEl('button', { id: 'mcp-export-run', class: 'btn primary', type: 'button', text: 'Выгрузить проекты в MD' })
   // Подсказка всегда видна: пользователь понимает, почему кнопка неактивна,
   // не наводя на неё курсор.
@@ -12894,7 +13097,7 @@ function renderMcpSettings(host) {
 
   host.appendChild(mcpEl('fieldset', { class: 'setting-group mcp-settings', dataset: { settingGroup: 'mcp' } }, [
     mcpEl('legend', { text: 'Выгрузка в Markdown' }),
-    dirRow, depthRow, historyNote, chatLimit.row, cards, exportAllRow, runRow, planLine, report, progressBlock
+    dirRow, depthRow, historyNote, chatLimit.row, cards, exportAllRow, tgFallbackRow, runRow, planLine, report, progressBlock
   ]))
 }
 
@@ -13147,6 +13350,16 @@ function initMcpSettings(sec) {
         mcpSettingsSaving = false
         updateRun()
       }
+    }
+  }
+
+  // P2-03 × TG: согласие на запасной источник для Telegram. Хранится в
+  // состоянии сеанса: это разовое разрешение, а не сохраняемая настройка.
+  const tgFallbackInput = root.querySelector('#mcp-tg-live-fallback')
+  if (tgFallbackInput) {
+    tgFallbackInput.checked = state.mcpTgActiveFallback !== false
+    tgFallbackInput.onchange = () => {
+      state.mcpTgActiveFallback = tgFallbackInput.checked === true
     }
   }
 

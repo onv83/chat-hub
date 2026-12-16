@@ -4539,6 +4539,267 @@ test('P2-03: источник вне подтверждённого плана �
   assert.deepEqual(state.mcpExportViews, {})
 })
 
+/* ---------- P2-03 × TG: копия обязана поднять webk, иначе — представление ---------- */
+// Гость одной вьюхи: отвечает по маркеру скрипта, поэтому тест видит, какой
+// вьюхе достался шаг (копия, представление пина или чужая вьюха).
+function tgSourceView(kind, spec = {}) {
+  const view = {
+    kind,
+    calls: [],
+    reloads: [],
+    isConnected: true,
+    __chatHubDomReady: true,
+    __chatHubNavigationEpoch: 0,
+    dataset: { loadedSrc: spec.loadedSrc || '' },
+    addEventListener() {},
+    removeEventListener() {},
+    focus() {},
+    isLoading() { return spec.loading === true },
+    loadURL(url) { view.reloads.push(String(url)); return Promise.resolve() },
+    executeJavaScript(code) {
+      const text = String(code)
+      const step = text.includes('__chatHubTgWebkState') ? 'webk'
+        : text.includes('hashMatch') ? 'peer'
+        : text.includes('__chatHubTgClickRow') ? 'click'
+        : text.includes('__chatHubTgClickAllChats') ? 'allchats'
+        : text.includes('__chatHubTgEmptyChatProbe') ? 'empty'
+        : text.includes('__chatHubTgReadWindow') ? 'read'
+        : text.includes('node.scrollTop=before-') ? 'move'
+        : text.includes('node.scrollTop=Math.max') ? 'rewind'
+        : text.includes('__chatHubTgFeedBusy') ? 'busy'
+        : text.includes('document.readyState') ? 'ready'
+        : text.includes('location&&location.hash') ? 'hash'
+        : 'other'
+      view.calls.push(step)
+      const value = typeof spec[step] === 'function' ? spec[step](view) : spec[step]
+      // Гость возвращает значение, а не JSON-строку: executeJavaScript в
+      // приложении отдаёт объект, и wire разбирает строку только если она есть.
+      if (value !== undefined) return Promise.resolve(value)
+      if (step === 'ready') return Promise.resolve('complete')
+      if (step === 'hash') {
+        const own = ((view.dataset.loadedSrc || '').match(/#[-@A-Za-z0-9_]+/) || [''])[0]
+        return Promise.resolve(spec.hash || own)
+      }
+      if (step === 'webk') {
+        return Promise.resolve({ ready: true, readyState: 'complete', rootScope: true, managers: true, im: true, dialogs: true, auth: false })
+      }
+      if (step === 'peer') return Promise.resolve({ hashMatch: true, peerId: '-1001', peerOk: true })
+      return Promise.resolve(null)
+    }
+  }
+  return view
+}
+
+const TG_SOURCE_FUNCTIONS = [
+  '__chatHubCollectTelegramHistory', '__chatHubTgAllHistoryWire', '__chatHubTgAllHistoryEngine',
+  '__chatHubTgMessageLimit', '__chatHubTgPeerBudget', '__chatHubTgAwaitPeer', '__chatHubTgWaitReady',
+  '__chatHubTgRefreshAfterNavigation', '__chatHubTgClickRow', '__chatHubTgClickAllChats', '__chatHubTgIdentity',
+  '__chatHubTgEmptyChatProbe', '__chatHubTgFeedBusy', '__chatHubTgSelectFeed', '__chatHubTgFeedOwner',
+  '__chatHubTgFeedBind', '__chatHubTgFeedRebind', '__chatHubTgReadWindow',
+  '__chatHubTgWebkState', '__chatHubTgWebkProbe', '__chatHubTgAwaitWebk', '__chatHubTgWebkBudget',
+  '__chatHubTgCopiesBlocked', '__chatHubTgBlockCopies', '__chatHubTgPrepareSource', '__chatHubTgResolveSource',
+  '__chatHubTgAuthScreen',
+  'mcpExportSourceView', 'mcpExportSourceRelease', 'mcpExportSourceReleaseAll'
+]
+
+const TG_WIRE_URL = 'https://web.telegram.org/k/#-1001'
+const TG_WIRE_FOREIGN_URL = 'https://web.telegram.org/k/#-2002'
+
+function tgWireHarness(spec = {}) {
+  const copy = spec.copy ? tgSourceView('copy', { loadedSrc: TG_WIRE_URL, ...spec.copy }) : null
+  const pin = tgSourceView('pin', { loadedSrc: TG_WIRE_URL, ...(spec.pin || {}) })
+  const second = tgSourceView('pin', { loadedSrc: TG_WIRE_FOREIGN_URL, ...(spec.second || {}) })
+  const foreign = tgSourceView('foreign', { loadedSrc: 'https://web.telegram.org/k/#-3003' })
+  const service = tgSourceView('service', { loadedSrc: 'https://web.telegram.org/k/' })
+  const pins = [
+    { id: 'p1', serviceId: 'tg', title: 'Первый', url: TG_WIRE_URL },
+    { id: 'p2', serviceId: 'tg', title: 'Второй', url: TG_WIRE_FOREIGN_URL },
+    { id: 'p3', serviceId: 'tg', title: 'Чужой', url: 'https://web.telegram.org/k/#-3003' }
+  ]
+  const state = {
+    cfg: { pinned: pins, services: [{ id: 'tg', partition: 'persist:tg' }], mcpTgPeerReadyMs: 1200 },
+    activePinId: spec.activePinId || '',
+    pinViews: { p1: pin, p2: second, p3: foreign },
+    svcViews: { tg: service },
+    mcpExportViews: copy ? { p1: copy } : {},
+    mcpTgCopyBlocked: null,
+    mcpTgActiveFallback: spec.activeFallback === undefined ? null : spec.activeFallback
+  }
+  const created = []
+  const ctx = sandbox(TG_SOURCE_FUNCTIONS, {
+    state,
+    setTimeout,
+    clearTimeout,
+    __chatHubTgRuns: new Map(),
+    mcpTgPeerReadyMs: 1200,
+    TG_WEBK_READY_BUDGET_MS: extractConstValue('TG_WEBK_READY_BUDGET_MS'),
+    TG_WEBK_READY_POLL_MS: extractConstValue('TG_WEBK_READY_POLL_MS'),
+    TG_WEBK_READY_MAX_MS: extractConstValue('TG_WEBK_READY_MAX_MS'),
+    window: {},
+    document: { getElementById: () => null },
+    createHubWebview(options) {
+      const node = tgSourceView('copy', { loadedSrc: options && options.src })
+      created.push(node)
+      return node
+    },
+    destroyHubWebview(view) { if (view) view.isConnected = false; return true },
+    ensurePinView: p => (state.pinViews || {})[p.id] || null,
+    enqueueLoad() {}
+  })
+  return { ctx, state, copy, pin, second, foreign, service, created }
+}
+
+function tgStartRequest(overrides = {}) {
+  return {
+    schemaVersion: 2, scope: 'all_history', cutoffMs: Date.now() - 24 * 60 * 60 * 1000,
+    runId: 'run-tg-1', messageLimit: 50, webkReadyMs: 200,
+    chats: [{ pinId: 'p1', url: TG_WIRE_URL, title: 'Первый' }],
+    action: 'start', hostBatch: true,
+    ...overrides
+  }
+}
+
+async function tgWireFrame(ctx, request) {
+  return JSON.parse(await ctx.__chatHubCollectTelegramHistory(JSON.stringify(request)))
+}
+
+function tgCancel(ctx, request) {
+  return tgWireFrame(ctx, { ...request, action: 'cancel', ack: undefined })
+}
+
+test('P2-03×TG: копия с поднявшимся webk читает чат, представление пользователя не тронуто', async () => {
+  const h = tgWireHarness({ copy: {} })
+  const request = tgStartRequest()
+  const res = await tgWireFrame(h.ctx, request)
+  // Старт не падает в TG_PEER_NOT_READY: копия сначала дожидается webk, затем
+  // проходит обычную проверку identity и отдаёт кадр в движок.
+  assert.equal(res.error, undefined)
+  assert.equal(res.source, 'export', 'источник — копия P2-03')
+  assert.equal(h.copy.calls.includes('webk'), true, 'копия проверена на полную инициализацию webk')
+  assert.equal(h.copy.calls.includes('peer'), true, 'identity читается из копии')
+  assert.deepEqual(h.pin.calls, [], 'живое представление пина не трогали')
+  assert.deepEqual(h.pin.reloads, [], 'живое представление не перезагружали')
+  assert.deepEqual(h.foreign.calls, [], 'чужая вьюха не тронута')
+  assert.deepEqual(h.service.calls, [], 'сервисная вкладка не тронута')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: копия, поднимающая webk с задержкой, дожидается и используется', async () => {
+  let probes = 0
+  const h = tgWireHarness({
+    copy: {
+      webk: () => {
+        probes += 1
+        if (probes < 3) return { ready: false, readyState: 'complete', rootScope: true, managers: false, im: false, dialogs: false, auth: false }
+        return { ready: true, readyState: 'complete', rootScope: true, managers: true, im: true, dialogs: true, auth: false }
+      }
+    }
+  })
+  const request = tgStartRequest({ webkReadyMs: 3000 })
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, undefined)
+  assert.equal(res.source, 'export', 'копия подождала приложение webk, а не отвалилась по readyState')
+  assert.ok(probes >= 3, 'ожидание повторило замер: ' + probes)
+  assert.deepEqual(h.pin.calls, [], 'живое представление так и не понадобилось')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: копия без webk снимается, чат читается из представления этого пина', async () => {
+  const h = tgWireHarness({ copy: { webk: { ready: false, readyState: 'complete', rootScope: false, managers: false, im: false, dialogs: false, auth: false } } })
+  const request = tgStartRequest({ webkReadyMs: 120 })
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, undefined, 'прежний TG_PEER_NOT_READY не воспроизводится')
+  assert.equal(res.source, 'pin', 'источник — представление пина')
+  assert.equal(h.copy.calls.includes('webk'), true, 'копию проверили')
+  assert.equal(h.copy.isConnected, false, 'негодная копия снята, а не оставлена висеть')
+  assert.deepEqual(h.state.mcpExportViews, {}, 'копия убрана из состояния')
+  assert.equal(h.state.mcpTgCopyBlocked && h.state.mcpTgCopyBlocked.runId, request.runId, 'копии закрыты для этого прогона')
+  assert.equal(h.pin.calls.includes('peer'), true, 'identity и чтение идут из представления пина')
+  assert.deepEqual(h.pin.reloads, [], 'адрес уже нужный — перезагрузки не было')
+  assert.deepEqual(h.foreign.calls, [], 'чужая вьюха не тронута')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: копия на странице входа не ждёт бюджет и не считается готовой', async () => {
+  const h = tgWireHarness({ copy: { webk: { ready: false, readyState: 'complete', rootScope: false, managers: false, im: false, dialogs: false, auth: true } } })
+  const request = tgStartRequest({ webkReadyMs: 8000 })
+  const started = Date.now()
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.source, 'pin')
+  assert.ok(Date.now() - started < 3000, 'страница входа прекращает ожидание сразу')
+  assert.equal(h.copy.calls.filter(step => step === 'webk').length, 1, 'повторных замеров нет')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: после отказа копии следующий чат прогона не создаёт и не ждёт копию', async () => {
+  const h = tgWireHarness({ copy: { webk: { ready: false, rootScope: false, managers: false, im: false, dialogs: false, auth: false } } })
+  const first = tgStartRequest({ webkReadyMs: 100 })
+  await tgWireFrame(h.ctx, first)
+  const secondCopy = tgSourceView('copy', { loadedSrc: TG_WIRE_FOREIGN_URL })
+  h.state.mcpExportViews = { p2: secondCopy }
+  const second = { ...first, chats: [{ pinId: 'p2', url: TG_WIRE_FOREIGN_URL, title: 'Второй' }] }
+  const res = await tgWireFrame(h.ctx, second)
+  assert.equal(res.error, undefined)
+  assert.equal(res.source, 'pin', 'второй чат читается из своего представления')
+  assert.deepEqual(secondCopy.calls, [], 'копия второго чата даже не опрашивалась')
+  assert.equal(h.second.calls.includes('peer'), true, 'использовано представление второго пина')
+  assert.deepEqual(h.foreign.calls, [], 'чужая вьюха не тронута')
+  assert.deepEqual(h.service.calls, [], 'сервисная вкладка не тронута')
+  await tgCancel(h.ctx, second)
+})
+
+test('P2-03×TG: без согласия активное представление не читается и не прокручивается', async () => {
+  const h = tgWireHarness({
+    copy: { webk: { ready: false, rootScope: false, managers: false, im: false, dialogs: false, auth: false } },
+    activePinId: 'p1',
+    activeFallback: false
+  })
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, 'TG_ACTIVE_VIEW_BLOCKED', 'отказ виден отдельным кодом, а не TG_PEER_NOT_READY')
+  assert.deepEqual(h.pin.calls, [], 'активную вьюху не опрашивали')
+  assert.deepEqual(h.pin.reloads, [], 'активную вьюху не перезагружали')
+  assert.equal(h.pin.isConnected, true, 'активная вьюха осталась на месте')
+})
+
+test('P2-03×TG: активное представление с другим чатом не перезагружается (только переход по строке)', async () => {
+  const h = tgWireHarness({ copy: null, activePinId: 'p1', pin: { hash: '#-9999' } })
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, undefined)
+  assert.equal(res.source, 'pin')
+  assert.deepEqual(h.pin.reloads, [], 'P2-03: активную вьюху не перезагружаем даже при другом hash')
+  assert.equal(h.pin.calls.includes('hash'), true, 'фактический адрес проверен')
+  assert.equal(h.pin.calls.includes('peer'), true, 'переход выполнен кликом по строке, identity не ослаблена')
+  assert.deepEqual(h.foreign.calls, [], 'чужая вьюха не тронута')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: без копии живое представление читается, копии не создаются', async () => {
+  const h = tgWireHarness({ copy: null })
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, undefined)
+  assert.equal(res.source, 'pin')
+  assert.equal(h.created.length, 0, 'новых вьюх не создавали: представление уже есть')
+  assert.equal(h.pin.calls.includes('read'), true, 'движок дошёл до чтения ленты')
+  assert.deepEqual(h.foreign.calls, [], 'чужая вьюха не тронута')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: панель хранит согласие на чтение открытого представления', () => {
+  const panel = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [] })
+  const input = panel.byId('mcp-tg-live-fallback')
+  assert.ok(input, 'флажок согласия нарисован в панели выгрузки')
+  assert.equal(input.checked, true, 'по умолчанию чтение открытого чата разрешено')
+  input.checked = false
+  input.onchange()
+  assert.equal(panel.state.mcpTgActiveFallback, false, 'снятый флажок — отказ')
+  input.checked = true
+  input.onchange()
+  assert.equal(panel.state.mcpTgActiveFallback, true, 'возвращённое согласие снова разрешает')
+})
+
 test('MCP: отчёт по MAX без окна даёт ровно одну человеческую строку', async () => {
   const report = {
     ok: true,

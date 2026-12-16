@@ -1587,8 +1587,9 @@ test('mcpExport: host-level Telegram watchdog isolates pins, aggregates progress
   }
   const pending = f.invoke('mcp:export')
   for (let i = 0; i < 50 && !calls.some(code => wireRequest(code, '__chatHubCollectTelegramHistory').action === 'start'); i += 1) await tick()
-  // Бюджет старта: 30 с сбора + 25 с готовности peer.
-  const hostTimer = f.timers.find(item => item.ms === 55000)
+  // Бюджет старта: 30 с сбора + 25 с готовности peer + 15 с инициализации webk
+  // в копии P2-03 (main.js: TG_COPY_READY_MAX_MS).
+  const hostTimer = f.timers.find(item => item.ms === 70000)
   assert.ok(hostTimer, 'watchdog host-вызова Telegram не зарегистрирован')
   hostTimer.fn()
   await waitChildren(f, 1)

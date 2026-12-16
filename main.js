@@ -868,6 +868,11 @@ const MCP_CLOSE_CANCEL_TIMEOUT_MS = 5000
 // не нужно. Сбор идёт в окне-оболочке, сбой сбора не мешает остальным каналам.
 const MAX_COLLECT_TIMEOUT_MS = 10000
 const TG_COLLECT_TIMEOUT_MS = 30 * 1000
+// Копия-источник TG (P2-03) перед чтением законно ждёт полной инициализации
+// webk: документ загружается отдельно от приложения. Бюджет старта кадра и
+// внешний watchdog включают это ожидание, иначе host снимет кадр раньше, чем
+// wire успеет перейти на представление пина.
+const TG_COPY_READY_MAX_MS = 15000
 // Потолок на весь сбор: должен покрывать 45 последовательных TG pin-ов по
 // 30 секунд (22.5 минуты) и оставлять небольшой запас, но оставаться
 // аварийно ограниченным; отмена всё равно доступна до запуска моста.
@@ -2089,6 +2094,9 @@ const TG_PREFETCH_CODES = new Set([
   // instead of collapsing to TG_WIRE_FAILED / SOURCE_ERROR.
   'TG_FEED_OWNER_MISMATCH', 'TG_FEED_CONTENT_CHANGED', 'TG_PEER_NOT_READY',
   'TG_CHAT_EMPTY_DEACTIVATED', 'TG_CHAT_UNAVAILABLE',
+  // P2-03 × TG: копия-источник не подняла webk, открытое представление
+  // запрещено согласием панели, либо копия оказалась на странице входа.
+  'TG_WEBK_NOT_READY', 'TG_ACTIVE_VIEW_BLOCKED', 'TG_SESSION_AUTH',
   // Верх загруженной ленты — штатное завершение, а не сбой канала.
   'TG_TOP_REACHED',
   'SOURCE_PARTIAL', 'HISTORY_EMPTY'
@@ -2171,9 +2179,12 @@ async function telegramPrefetchedAllHistory(sender, chat, control) {
   let action = 'start'
   for (;;) {
     if (control && control.cancelled) { cancelGuest(); return done('cancelled', 'TG_CANCELLED') }
-    // Start may legitimately wait for a slow peer; the host watchdog must cover
-    // the configured peer budget instead of cutting it at the base timeout.
-    const hostBudget = action === 'start' ? TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() : TG_COLLECT_TIMEOUT_MS
+    // Start may legitimately wait for a slow peer and for webk to come up in the
+    // P2-03 copy; the host watchdog must cover both instead of cutting them at
+    // the base timeout.
+    const hostBudget = action === 'start'
+      ? TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() + TG_COPY_READY_MAX_MS
+      : TG_COLLECT_TIMEOUT_MS
     const host = await mcpHostExecuteJavaScript(sender, script({ ...base, action, ack }), hostBudget, control)
     if (host.status !== 'ok') {
       cancelGuest()
@@ -3095,7 +3106,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
         const collectRetry = async () => {
           const retryRun = await mcpPrefetchRun(
             collectTelegramPrefetchedOne(event.sender, chat, retryControl),
-            TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() + 5000,
+            TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() + TG_COPY_READY_MAX_MS + 5000,
             () => { retryControl.cancelled = true; if (typeof retryControl.cancel === 'function') retryControl.cancel() }
           )
           if (retryRun.status === 'cancelled' || active.cancelled) return hostRetryCancelledEntry()
