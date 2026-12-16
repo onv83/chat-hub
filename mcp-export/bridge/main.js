@@ -74,7 +74,8 @@ const TG_EMPTY_NOTE = 'чат существует, но деактивиров�
 // A non-empty connector failure forbids EMPTY_CONFIRMED.
 const MM_CONNECTOR_FAILURES = new Set([
   'UPSTREAM_RANGE_UNCONFIRMED', 'RESOURCE_RANGE_SIZE_LIMIT', 'RESOURCE_MESSAGE_LIMIT',
-  'RESOURCE_PAGE_LIMIT', 'PROTOCOL_ERROR', 'REQUEST_TIMEOUT', 'TIMEOUT',
+  'RESOURCE_PAGE_LIMIT', 'RESOURCE_TIME_LIMIT', 'RESOURCE_BYTE_LIMIT', 'RESOURCE_LIMIT',
+  'PROTOCOL_ERROR', 'REQUEST_TIMEOUT', 'TIMEOUT',
   'CONNECTOR_EXIT', 'CONNECTOR_SPAWN', 'TOOL_ERROR', 'TOOL_RESULT_INVALID',
   'MALFORMED_RESPONSE'
 ])
@@ -575,13 +576,13 @@ async function runExportBatch(manifest, options = {}) {
     // never reconnect keep using the original reference.
     let activeClient = clientOverride || null
     let reconnectPromise = null
-    // P2-13: бюджет Телемоста считается до первого чтения. Это не
+    // P2-13: бюджет Телемоста и Mattermost считается до первого чтения. Это не
     // пользовательский лимит и не доказательство полноты: окно лучших
     // кандидатов не может вырасти вместе с историей.
     const chatBudgetMs = Number.isFinite(options.chatTimeoutMs) && options.chatTimeoutMs > 0
       ? options.chatTimeoutMs
       : Math.max(timeoutMs * 4, 120000)
-    const resourceLimits = service === 'ydx'
+    const resourceLimits = (service === 'ydx' || service === 'mm')
       ? buildResourceLimits(chatLimit, {
           timeoutMs,
           deadlineMs: Math.max(1000, chatBudgetMs - 30000)
@@ -880,8 +881,10 @@ async function runExportBatch(manifest, options = {}) {
       const readCount = collected.length
       // result.limited — сигнал адаптера, что он сам остановился на пределе.
       // Готовым (prefetched) сообщениям этот флаг не доверяем: у окна MAX/TG
-      // своя семантика неполноты.
-      const adapterLimited = !prefetched && !!(result && result.limited === true)
+      // своя семантика неполноты. Пользовательский лимит применён только если
+      // после фильтра глубины действительно есть что отбрасывать: адаптер,
+      // остановившийся на объёме сбора, не делает окно «ограниченным».
+      const adapterLimited = !prefetched && !!(result && result.limited === true) && readCount >= chatLimit
       // Единая точка порядка: дедуп по id, хронологическая сортировка
       // (undated — хвостом окна), затем «самые новые N». Один и тот же путь
       // для mm/max/tg/ydx и для prefetched.
@@ -998,7 +1001,7 @@ async function runExportBatch(manifest, options = {}) {
       // Preserve bounded, non-sensitive Mattermost failure codes through the
       // report and MD; never forward arbitrary connector-provided messages.
       if (acquisition && selectedService === 'mm' && Array.isArray(result.reasons)) {
-        const mmReasons = new Set(['UPSTREAM_LAST_N_ONLY', 'UPSTREAM_RANGE_UNCONFIRMED', 'RANGE_INTERVAL_SPLIT', 'RESOURCE_RANGE_SIZE_LIMIT', 'RESOURCE_MESSAGE_LIMIT', 'RESOURCE_PAGE_LIMIT', 'PROTOCOL_ERROR', 'REQUEST_TIMEOUT', 'CONNECTOR_EXIT', 'CONNECTOR_SPAWN', 'TOOL_ERROR', 'TOOL_RESULT_INVALID', 'MALFORMED_RESPONSE', 'TIMEOUT'])
+        const mmReasons = new Set(['UPSTREAM_LAST_N_ONLY', 'UPSTREAM_RANGE_UNCONFIRMED', 'RANGE_INTERVAL_SPLIT', 'RESOURCE_RANGE_SIZE_LIMIT', 'RESOURCE_MESSAGE_LIMIT', 'RESOURCE_PAGE_LIMIT', 'RESOURCE_TIME_LIMIT', 'RESOURCE_BYTE_LIMIT', 'RESOURCE_LIMIT', 'PROTOCOL_ERROR', 'REQUEST_TIMEOUT', 'CONNECTOR_EXIT', 'CONNECTOR_SPAWN', 'TOOL_ERROR', 'TOOL_RESULT_INVALID', 'MALFORMED_RESPONSE', 'TIMEOUT'])
         for (const reason of result.reasons) if (mmReasons.has(reason) && !acquisition.reasons.includes(reason)) acquisition.reasons.push(reason)
       }
       if (acquisition && selectedService === 'ydx' && Array.isArray(result.reasons) && result.reasons.includes('YDX_TEXT_MISSING')) acquisition.reasons.push('YDX_TEXT_MISSING')

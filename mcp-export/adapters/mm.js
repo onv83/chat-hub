@@ -4,6 +4,13 @@
 
 const { classifyCoverage } = require('../core/coverage')
 const { dedupeMessages } = require('../core/dedupe')
+const {
+  MAX_RESOURCE_MESSAGES,
+  MAX_RESOURCE_PAGES,
+  MAX_RESOURCE_BYTES,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_DEADLINE_MS
+} = require('../core/resource-budget')
 
 // Смещение в конце времени: Z, +07:00 или +0700.
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -426,21 +433,44 @@ async function allHistory(target, ctx) {
   let emptyResponses = 0
   let emptyConfirmed = false
   let failureSeen = false
-  // Предел сообщений на чат задаёт мост. Как только собрано больше предела,
-  // самые новые уже в руках: дальше листать незачем, помечаем ограничение.
+  // Предел сообщений на чат задаёт мост. Это пользовательское окно, а не бюджет
+  // чтения: он считается только по сообщениям внутри глубины, уже после
+  // отсечения старых. Пока в окне не больше N сообщений, обрезки нет.
   const chatMessageLimit = Number.isSafeInteger(ctx.chatMessageLimit) && ctx.chatMessageLimit > 0
     ? Math.min(ctx.chatMessageLimit, 10000) : null
   let limited = false
   // No currently verified source-specific proof provider is implemented here.
   // In particular neither historyContract nor page.eof is an authorization.
   const limits = ctx.resourceLimits || {}
-  const maxMessages = Math.min(10000, Number.isSafeInteger(limits.maxMessages) && limits.maxMessages > 0 ? limits.maxMessages : 10000)
-  const maxPages = Number.isSafeInteger(limits.maxPages) && limits.maxPages > 0 ? limits.maxPages : 50000
-  const timeoutMs = Number.isSafeInteger(limits.timeoutMs) && limits.timeoutMs > 0 ? limits.timeoutMs : 30000
+  // P2-13: единый бюджет чтения одного чата — время, страницы, сообщения и
+  // байты. Он ограничивает сбор и честно помечается своим кодом; за
+  // пользовательский лимит сообщений он не выдаётся.
+  const maxMessages = Math.min(MAX_RESOURCE_MESSAGES, Number.isSafeInteger(limits.maxMessages) && limits.maxMessages > 0 ? limits.maxMessages : MAX_RESOURCE_MESSAGES)
+  const maxPages = Math.min(MAX_RESOURCE_PAGES, Number.isSafeInteger(limits.maxPages) && limits.maxPages > 0 ? limits.maxPages : MAX_RESOURCE_PAGES)
+  const maxBytes = Math.min(MAX_RESOURCE_BYTES, Number.isSafeInteger(limits.maxBytes) && limits.maxBytes > 0 ? limits.maxBytes : MAX_RESOURCE_BYTES)
+  const timeoutMs = Number.isSafeInteger(limits.timeoutMs) && limits.timeoutMs > 0 ? limits.timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS
+  const deadlineMs = Number.isSafeInteger(limits.deadlineMs) && limits.deadlineMs > 0 ? limits.deadlineMs : DEFAULT_DEADLINE_MS
   // Return the collected prefix before the bridge's 120s per-chat timeout,
   // which otherwise discards the adapter's still-running result entirely.
-  let deadlineAt = Date.now() + 80000
+  let deadlineAt = Date.now() + deadlineMs
   const cancelled = () => !!(ctx.signal && ctx.signal.aborted)
+  // Глубина: сообщения старше windowStartMs мост отсекает как excludedByDepth.
+  // Читать их незачем, поэтому день начала окна — нижняя граница обхода.
+  const depthStartMs = Number.isFinite(ctx.windowStartMs) ? ctx.windowStartMs : null
+  let bytes = 0
+  // Сколько сообщений реально попало в окно глубины: только они измеряют
+  // пользовательский лимит. Объём сбора вместе со старыми постами — нет.
+  let windowRetained = 0
+  let budgetStopped = false
+  function budgetStop(code) {
+    if (!budgetStopped) {
+      status = 'partial'
+      reasons.add(code)
+      reasons.add('RESOURCE_LIMIT')
+    }
+    budgetStopped = true
+  }
+
   async function bounded(fn) {
     if (Date.now() >= deadlineAt) throw fail('TIMEOUT', 'TIMEOUT')
     let timer
@@ -516,6 +546,17 @@ async function allHistory(target, ctx) {
     let rangeBytesPerDay = null
     function rangeDayKey(ms) { return new Date(ms).toISOString().slice(0, 10) }
     function rangeDayStart(key) { return Date.parse(`${key}T00:00:00Z`) }
+    // Нижняя граница обхода — день начала окна глубины. Дни старше неё в файл
+    // не попадут (мост отсекает их по глубине), поэтому не читаются вовсе:
+    // раньше обход уходил в 1970 год и тратил весь бюджет времени.
+    let rangeFloorMs = RANGE_FLOOR_MS
+    if (depthStartMs !== null) {
+      try {
+        rangeFloorMs = Math.max(RANGE_FLOOR_MS, rangeDayStart(dateKeyAt(depthStartMs, timeZone)))
+      } catch {
+        rangeFloorMs = RANGE_FLOOR_MS
+      }
+    }
     function rangeDays(window) {
       if (!window) return 0
       const days = Math.floor((rangeDayStart(window.before) - rangeDayStart(window.after)) / DAY_MS)
@@ -543,7 +584,10 @@ async function allHistory(target, ctx) {
     function rangeRefill() {
       while (!rangeWindows.length) {
         if (!Number.isFinite(rangeCursorMs) || rangeCursorMs <= RANGE_FLOOR_MS) return false
-        const remaining = Math.round((rangeCursorMs - RANGE_FLOOR_MS) / DAY_MS)
+        // Окно глубины исчерпано: более старые дни в выгрузку не входят.
+        if (rangeCursorMs <= rangeFloorMs) return false
+        const remaining = Math.round((rangeCursorMs - rangeFloorMs) / DAY_MS)
+        if (remaining < 1) return false
         const days = Math.max(1, Math.min(remaining, RANGE_MAX_CHUNK_DAYS, rangeChunkDays))
         const startMs = rangeCursorMs - days * DAY_MS
         const window = { after: rangeDayKey(startMs), before: rangeDayKey(rangeCursorMs) }
@@ -560,14 +604,18 @@ async function allHistory(target, ctx) {
         const dayAfterOldest = nextDateKey(dateKeyAt(prefixOldestMs, timeZone))
         if (rangeDayStart(dayAfterOldest) < rangeDayStart(endKey)) endKey = dayAfterOldest
       }
-      rangeCursorMs = Math.max(RANGE_FLOOR_MS, rangeDayStart(endKey))
-      const total = Math.round((rangeCursorMs - RANGE_FLOOR_MS) / DAY_MS)
-      rangeChunkDays = Math.max(1, Math.min(7, total || 1))
+      rangeCursorMs = Math.max(rangeFloorMs, rangeDayStart(endKey))
+      const total = Math.round((rangeCursorMs - rangeFloorMs) / DAY_MS)
+      // Префикс уже покрывает всё окно глубины: обходить нечего.
+      if (!Number.isFinite(total) || total < 1) return false
+      rangeChunkDays = Math.max(1, Math.min(7, total))
       return rangeRefill()
     }
     for (;;) {
       if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED'); break }
-      if (pages >= maxPages) { status = 'partial'; reasons.add('RESOURCE_PAGE_LIMIT'); break }
+      if (pages >= maxPages) { budgetStop('RESOURCE_PAGE_LIMIT'); break }
+      if (bytes >= maxBytes) { budgetStop('RESOURCE_BYTE_LIMIT'); break }
+      if (Date.now() >= deadlineAt) { budgetStop('RESOURCE_TIME_LIMIT'); break }
       const rangePage = !paged && rangeAttempted
       if (rangePage && !rangeRefill()) {
         // Every planned interval was requested exactly once.
@@ -589,6 +637,9 @@ async function allHistory(target, ctx) {
         if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED'); break }
         failureSeen = true
         const limitExceeded = !!(error && error.limitExceeded === true)
+        // Собственный ограничитель времени — это предел чтения, а не сбой
+        // источника: код бюджета P2-13 называется прямо.
+        if (error && error.code === 'TIMEOUT') reasons.add('RESOURCE_TIME_LIMIT')
         // A transport failure leaves the stdio client unusable: either reconnect
         // to a fresh client and keep the prefix, or stop explicitly as truncated.
         const recoverable = transportFatal(error) && typeof ctx.reconnect === 'function' &&
@@ -622,6 +673,10 @@ async function allHistory(target, ctx) {
       if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED'); break }
       if (!page || !Array.isArray(page.posts)) throw fail('MALFORMED_RESPONSE', 'MALFORMED_RESPONSE')
       pages++
+      // Тот же ответ считается и в байтовом бюджете чата, и в оценке размера
+      // диапазона: один serialize на страницу.
+      const pageBytes = paged ? 0 : Buffer.byteLength(JSON.stringify(page), 'utf8')
+      bytes += pageBytes
       let stopped = false
       let progress = false
       for (const post of page.posts) {
@@ -640,12 +695,23 @@ async function allHistory(target, ctx) {
         const variants = hasId ? ids.get(message.messageId) : null
         if (variants && variants.has(signature)) { duplicates++; continue }
         if (variants) reasons.add('MESSAGE_VERSION_CONFLICT')
-        if (messages.length >= maxMessages) { status = 'partial'; reasons.add('RESOURCE_MESSAGE_LIMIT'); stopped = true; break }
+        // Бюджет сообщений считается по окну глубины: посты старше него в файл
+        // не попадут и не должны съедать ни пользовательский лимит, ни бюджет
+        // чтения. Недоказуемая дата остаётся в окне (мост пометит DEPTH_UNDATED).
+        const inWindow = depthStartMs === null || !Number.isFinite(ms) || ms >= depthStartMs
+        // Абсолютный предел массива не даёт одной странице источника растянуть
+        // память. Бюджет окна (maxMessages) проверяется на границе страницы:
+        // страницы приходят от старых к новым, и обрывать её середину значило
+        // бы потерять самые новые сообщения этой страницы.
+        if (inWindow && windowRetained >= MAX_RESOURCE_MESSAGES) { budgetStop('RESOURCE_MESSAGE_LIMIT'); stopped = true; break }
+        if (messages.length >= MAX_RESOURCE_MESSAGES) { budgetStop('RESOURCE_MESSAGE_LIMIT'); stopped = true; break }
         if (hasId) {
           if (!variants) ids.set(message.messageId, new Set([signature]))
           else variants.add(signature)
         }
         messages.push(message)
+        // Сообщения внутри глубины — это и есть окно пользовательского лимита.
+        if (inWindow) windowRetained += 1
         // A newly retained version is progress even for an already-seen ID.
         progress = true
       }
@@ -663,14 +729,20 @@ async function allHistory(target, ctx) {
       // или окно) пустоту не подтверждает, для этого нужно второе чтение ниже.
       if (page.posts.length === 0) emptyResponses += 1
       if (stopped) break
-      // Собрано больше предела: самые новые уже в руках, дальше не листаем.
-      if (chatMessageLimit !== null && messages.length > chatMessageLimit) {
+      // Пользовательский лимит применён только тогда, когда внутри окна
+      // глубины действительно больше N сообщений: объём сбора, включая посты
+      // старше окна, сам по себе ограничением не является.
+      if (chatMessageLimit !== null && windowRetained > chatMessageLimit) {
         limited = true
         break
       }
+      // Бюджет окна проверяется на границе страницы: вышедший за него ответ уже
+      // получен целиком, но новые страницы читать незачем.
+      if (windowRetained >= maxMessages) { budgetStop('RESOURCE_MESSAGE_LIMIT'); break }
+      if (bytes >= maxBytes) { budgetStop('RESOURCE_BYTE_LIMIT'); break }
       if (!paged) {
         if (rangePage) {
-          const estimate = Buffer.byteLength(JSON.stringify(page), 'utf8') * 2.5
+          const estimate = pageBytes * 2.5
           const days = rangeDays(currentWindow)
           rangeRequests += 1
           if (days > 0) {
@@ -678,20 +750,24 @@ async function allHistory(target, ctx) {
             rangeBytesPerDay = rangeBytesPerDay === null ? perDay : Math.round((rangeBytesPerDay + perDay) / 2)
           }
           const oversized = estimate > rangeBytes
+          if (page.coverage !== 'full') {
+            // Интервал не подтверждён целиком: сохраняем полученное, но терять
+            // остаток нельзя — читаем этот же интервал половинами.
+            failureSeen = true
+            if (days > 1 && rangeSplit(currentWindow, true)) {
+              reasons.add('RANGE_INTERVAL_SPLIT')
+              rangeChunkDays = Math.max(1, Math.floor(days / 2) || 1)
+              continue
+            }
+            status = messages.length ? 'partial' : 'error'
+            reasons.add('UPSTREAM_RANGE_UNCONFIRMED')
+            break
+          }
           if (oversized) {
             // The reply is already materialized, so an interval it proved full is
             // never re-requested: only still-unread, older intervals get narrower.
             rangeChunkDays = Math.max(1, Math.min(rangeChunkDays, Math.floor(days / 2) || 1))
-            if (page.coverage !== 'full') {
-              if (days > 1 && rangeSplit(currentWindow, true)) {
-                reasons.add('RANGE_INTERVAL_SPLIT')
-                continue
-              }
-              status = messages.length ? 'partial' : 'error'; reasons.add('RESOURCE_RANGE_SIZE_LIMIT'); failureSeen = true; break
-            }
-          }
-          if (page.coverage !== 'full') { status = messages.length ? 'partial' : 'error'; reasons.add('UPSTREAM_RANGE_UNCONFIRMED'); failureSeen = true; break }
-          if (!oversized && rangeBytesPerDay !== null && rangeBytesPerDay > 0) {
+          } else if (rangeBytesPerDay !== null && rangeBytesPerDay > 0) {
             const budget = Math.max(1, Math.floor((rangeBytes * 0.5) / rangeBytesPerDay))
             rangeChunkDays = Math.max(1, Math.min(RANGE_MAX_CHUNK_DAYS, rangeChunkDays * RANGE_CHUNK_GROWTH, budget))
           }
@@ -702,9 +778,13 @@ async function allHistory(target, ctx) {
           status = 'unknown'
           break
         }
-        reasons.add('UPSTREAM_LAST_N_ONLY')
-        if (page.posts.length >= 200) status = 'partial'
-        if (supportsHistoryRange(ctx) && timeZone && !cancelled()) {
+        // Страница источника ограничена: read_channel отдаёт не больше 200
+        // постов и не имеет курсора. Это граница страницы, а не истории;
+        // ниже она продолжается обходом диапазонов дней. Если страница не
+        // обрезана, короче 200 — в ней вся история канала, обходить нечего.
+        const prefixCut = page.posts.length >= 200
+        if (prefixCut) reasons.add('UPSTREAM_LAST_N_ONLY')
+        if (prefixCut && supportsHistoryRange(ctx) && timeZone && !cancelled()) {
           // Bound every initial request before it reaches the MCP transport.
           // A large all-history response can otherwise kill the 8 MiB stdout
           // framing before the adaptive response-size split has a chance to run.
@@ -716,6 +796,7 @@ async function allHistory(target, ctx) {
           if (!planned) { reasons.delete('UPSTREAM_LAST_N_ONLY'); status = 'unknown'; break }
           continue
         }
+        if (prefixCut) status = 'partial'
         break
       }
       if (mcpPaged && page.page_limit === true) { status = 'partial'; reasons.add('RESOURCE_PAGE_LIMIT'); break }
