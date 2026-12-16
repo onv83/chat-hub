@@ -7826,8 +7826,9 @@ function __chatHubMaxClickRow(name, remoteName) {
 // Чтение отрисованного окна истории. Ровно один контентный корень (второй матч
 // `.history` — обёртка DnD). Обход идёт в порядке документа: разделители дня
 // (`div.capsuleSeparator`, дубль `span.systemCapsule`, старый `span.capsule`)
-// задают дату всем последующим сообщениям `.messageWrapper[role]`; вложения и
-// стикеры без текста не читаются.
+// задают дату всем последующим сообщениям `.messageWrapper[role]`. Пузырь без
+// `span.text[data-message-markup]` — вложение, стикер или медиа: он сохраняется
+// с безопасной текстовой меткой типа (см. attachmentKindOf), а не отбрасывается.
 // withDiag === false — не строить второй DOM-замер: он нужен отчёту один раз, а
 // при обходе ленты полный проход по документу на каждом шаге был бы лишней
 // работой в живом окне.
@@ -7903,6 +7904,69 @@ function __chatHubMaxReadWindow(withDiag) {
     }
     if (!time && !date) return null
     return { time: time, date: date }
+  }
+  // --- Вложения: тип из разметки пузыря, текст — фиксированная метка --------
+  // MAX рисует вложение, стикер и медиа без span.text[data-message-markup]:
+  // пузырь есть, текста нет. Такой пузырь раньше отбрасывался целиком, поэтому
+  // в файл попадала только часть переписки (живой QA: 4 из 6 сообщений за
+  // сутки). Тип берётся из разметки, а в текст идёт безопасная метка вида
+  // «[вложение: фото]»: alt/title, имена файлов и подписи сервиса — чужой текст,
+  // он в выгрузку не попадает.
+  const ATTACHMENT_MARKS = {
+    'стикер': '[вложение: стикер]',
+    'фото': '[вложение: фото]',
+    'видео': '[вложение: видео]',
+    'аудио': '[вложение: аудио]',
+    'файл': '[вложение: файл]',
+    'вложение': '[вложение]'
+  }
+  const attachmentMarker = kind => ATTACHMENT_MARKS[kind] || ATTACHMENT_MARKS['вложение']
+  const classTextOf = element => {
+    if (!element) return ''
+    const raw = typeof element.className === 'string' && element.className
+      ? element.className
+      : (typeof element.getAttribute === 'function' ? element.getAttribute('class') : '')
+    return String(raw == null ? '' : raw).toLowerCase()
+  }
+  // Служебные поддеревья пузыря (автор с аватаркой, мета со значками доставки)
+  // тоже несут img, но вложением сообщения не являются.
+  const inServiceSubtree = (element, root) => {
+    let parent = element ? (element.parentElement || element.parent) : null
+    while (parent && parent !== root) {
+      if (/(?:^|\s)(?:author|avatar|meta|time|reaction|reactions)(?:\s|$)/.test(classTextOf(parent))) return true
+      parent = parent.parentElement || parent.parent
+    }
+    return false
+  }
+  // Пустой тип — не вложение: такой пузырь (например, удалённое сообщение)
+  // по-прежнему не выдумываем.
+  const attachmentKindOf = node => {
+    // .message шире .bubbleContent: вложения бывают его соседом внутри пузыря,
+    // а автор с аватаркой лежит выше, в .messageWrapper, и сюда не попадает.
+    const scope = node.querySelector('.message') || node.querySelector('.bubbleContent') ||
+      node.querySelector('.bubble') || node
+    const found = new Set()
+    let elements = []
+    try { elements = Array.from(scope.querySelectorAll('*')) } catch (e) { elements = [] }
+    for (const element of elements) {
+      if (inServiceSubtree(element, scope)) continue
+      const tag = String(element.tagName || element.tag || '').toLowerCase()
+      const cls = classTextOf(element)
+      // Порядок проверок внутри элемента важен: стикер и превью видео — тоже
+      // img, а файл бывает ссылкой.
+      if (/sticker|animoji|emoji/.test(cls)) found.add('стикер')
+      else if (tag === 'video' || /video/.test(cls)) found.add('видео')
+      else if (tag === 'audio' || /audio|voice/.test(cls)) found.add('аудио')
+      else if (/attach-file|(?:^|[\s-])file(?:[\s-]|$)|document/.test(cls)) found.add('файл')
+      else if (tag === 'img' || /photo|image|picture|media|preview|thumbnail/.test(cls)) found.add('фото')
+      else if (/attach/.test(cls)) found.add('вложение')
+    }
+    // Конкретный тип важнее общего контейнера .attachments: приоритет
+    // фиксирован, поэтому разметка не зависит от порядка обхода.
+    for (const kind of ['стикер', 'видео', 'аудио', 'файл', 'фото', 'вложение']) {
+      if (found.has(kind)) return kind
+    }
+    return ''
   }
   // Локальная сегодняшняя дата: час в мете бывает только у сегодняшних сообщений.
   const todayIso = isoDate(today.year, today.month, today.day)
@@ -8001,7 +8065,13 @@ function __chatHubMaxReadWindow(withDiag) {
       const authors = node.querySelectorAll('.author .name')
       // Два текста или два автора в одном пузыре — битая разметка, не угадываем.
       if (texts.length > 1 || authors.length > 1) return JSON.stringify({ ok: false, code: 'MALFORMED_DOM', diag: diag })
-      if (!texts.length) continue
+      const text = texts.length ? String(texts[0].textContent || '').trim() : ''
+      // Пузырь без текстовой разметки — вложение/стикер/медиа. Тип читается из
+      // разметки, в текст идёт фиксированная метка: сообщение остаётся в ленте,
+      // в порядке и в бюджете лимита/глубины. Нераспознанный пузырь без текста
+      // (например, удалённое сообщение) по-прежнему пропускается.
+      const attachment = text ? '' : attachmentKindOf(node)
+      if (!text && !attachment) continue
       // Мета ищется внутри пузыря: span.meta, div.meta и span.time. Части
       // .meta .text тоже читаем — старые версии MAX держат время в них.
       let time = ''
@@ -8024,7 +8094,7 @@ function __chatHubMaxReadWindow(withDiag) {
       // .message--isOut. Входящее без автора остаётся «—», имя не выдумываем.
       const authorName = authors.length ? String(authors[0].textContent || '').trim() : ''
       messages.push({
-        text: String(texts[0].textContent || '').trim(),
+        text: text || attachmentMarker(attachment),
         author: authorName || (node.querySelector('.message--isOut') !== null ? 'Я' : '—'),
         date: stampDate,
         time: time,

@@ -4924,8 +4924,12 @@ function maxHistoryNode(chat) {
       children.push(new MaxNode('span', { classes: 'capsule', text: date }))
       lastDate = date
     }
-    const texts = [new MaxNode('span', { classes: 'text', attrs: { 'data-message-markup': '' }, text: message.text || '' })]
+    const texts = message.media || message.blank ? [] : [new MaxNode('span', { classes: 'text', attrs: { 'data-message-markup': '' }, text: message.text || '' })]
     if (message.dupText) texts.push(new MaxNode('span', { classes: 'text', attrs: { 'data-message-markup': '' }, text: 'дубль' }))
+    // media — вложение/стикер/медиа: пузырь без span.text[data-message-markup].
+    // blank — пустой пузырь без текста и вложений (удалённое сообщение).
+    const mediaNodes = []
+    if (message.media && !message.mediaOutside) mediaNodes.push(new MaxNode(message.mediaTag || 'div', { classes: message.media }))
     const metaChildren = []
     // timeClass — мета времени бывает не только span.text, но и span.time.
     if (message.time) metaChildren.push(new MaxNode('span', { classes: message.timeClass || 'text', text: message.time }))
@@ -4936,12 +4940,20 @@ function maxHistoryNode(chat) {
     if (message.edited) metaChildren.push(new MaxNode('span', { classes: 'text', text: 'изменено' }))
     const bubble = [
       ...texts,
+      ...mediaNodes,
       new MaxNode(message.metaTag || 'span', { classes: message.metaClass || 'meta', children: metaChildren })
     ]
     const body = new MaxNode('div', {
       classes: 'message' + (message.out ? ' message--isOut' : ''),
       attrs: { role: 'article' },
-      children: [new MaxNode('div', { classes: 'bubble', children: [new MaxNode('div', { classes: 'bubbleContent', children: bubble })] })]
+      children: [
+        new MaxNode('div', { classes: 'bubble', children: [new MaxNode('div', { classes: 'bubbleContent', children: bubble })] }),
+        // mediaOutside — вложение соседом .bubbleContent внутри .message:
+        // производственная раскладка, где медиа не в текстовом контейнере.
+        ...(message.mediaOutside
+          ? [new MaxNode('div', { classes: 'attachments', children: [new MaxNode(message.mediaTag || 'div', { classes: message.media })] })]
+          : [])
+      ]
     })
     const wrapper = [body]
     if (message.author) {
@@ -5311,6 +5323,96 @@ test('MAX-выгрузка из webview: ссылки извлекаются б�
     'https://example.test/plan?id=7',
     'https://ru.wikipedia.org/wiki/Foo_(bar)'
   ])
+})
+
+// Синтетический MAX-чат «за сутки»: текст и пузыри без span.text
+// [data-message-markup] — вложение, стикер, медиа. Раньше такие пузыри
+// отбрасывались целиком, и в файл попадала только часть переписки (живой QA:
+// 4 из 6 сообщений). Дата приходит из капсулы, время — из .meta каждого пузыря.
+function maxMixedChat() {
+  return {
+    title: 'Смешанный',
+    pathname: '/42',
+    messages: [
+      { author: 'Иван', text: 'привет', time: '10:00', date: '19 ноября 2026' },
+      { author: 'Иван', media: 'sticker', mediaTag: 'img', time: '10:01' },
+      { author: 'Пётр', media: 'media-photo', mediaTag: 'img', mediaOutside: true, time: '10:02' },
+      { author: 'Пётр', text: 'пока', time: '10:03' },
+      { author: 'Иван', media: 'attach-file', time: '10:04' },
+      { author: 'Иван', media: 'voice', time: '10:05' }
+    ]
+  }
+}
+
+async function collectMaxChat(chat, request = {}) {
+  const page = maxFakePage([chat])
+  const ctx = maxCollector(maxFakeView(page))
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run',
+    chats: [{ pinId: 'p1', url: 'https://web.max.ru' + chat.pathname, title: chat.title }],
+    timeoutMs: 500, ...request
+  })))
+  return result.chats[0]
+}
+
+test('MAX-выгрузка: вложения и стикеры без текста сохраняются с меткой типа и монотонным порядком', async () => {
+  const chat = await collectMaxChat(maxMixedChat())
+  assert.equal(chat.status, 'ok')
+  assert.equal(chat.messages.length, 6, 'ни одно сообщение переписки не потеряно')
+  assert.deepEqual(chat.messages.map(message => message.text), [
+    'привет', '[вложение: стикер]', '[вложение: фото]', 'пока', '[вложение: файл]', '[вложение: аудио]'
+  ])
+  // Время вложения берётся из его собственной меты, а не выдумывается.
+  assert.deepEqual(chat.messages.map(message => message.timestamp), [
+    '2026-11-19T10:00:00+07:00', '2026-11-19T10:01:00+07:00', '2026-11-19T10:02:00+07:00',
+    '2026-11-19T10:03:00+07:00', '2026-11-19T10:04:00+07:00', '2026-11-19T10:05:00+07:00'
+  ])
+  const stamps = chat.messages.map(message => Date.parse(message.timestamp))
+  assert.deepEqual(stamps, [...stamps].sort((left, right) => left - right), 'порядок монотонный')
+  assert.deepEqual(chat.messages.map(message => message.messageId), [
+    'max:/42:0', 'max:/42:1', 'max:/42:2', 'max:/42:3', 'max:/42:4', 'max:/42:5'
+  ])
+  // Метка — фиксированная строка: alt/title и имена файлов в текст не попадают.
+  for (const message of chat.messages.filter(item => item.text.startsWith('[вложение'))) {
+    assert.match(message.text, /^\[вложение(?:: [а-яё]+)?\]$/)
+  }
+  assert.equal(chat.counts.saved, 6)
+})
+
+test('MAX-выгрузка: граница глубины считает вложения наравне с текстом', async () => {
+  // cutoff между 10:03 и 10:04: два вложения новее границы отсекаются и
+  // попадают в excludedAfterCutoff, а не исчезают из счётчиков бесследно.
+  const chat = await collectMaxChat(maxMixedChat(), { cutoffMs: Date.parse('2026-11-19T10:03:30+07:00') })
+  assert.equal(chat.status, 'ok')
+  assert.deepEqual(chat.messages.map(message => message.text), [
+    'привет', '[вложение: стикер]', '[вложение: фото]', 'пока'
+  ])
+  assert.equal(chat.counts.excludedAfterCutoff, 2, 'вложения новее cutoff посчитаны')
+})
+
+test('MAX-выгрузка: лимит сообщений на чат берёт самые новые вместе с вложениями', async () => {
+  const chat = await collectMaxChat(maxMixedChat())
+  const coreCtx = vm.createContext({})
+  loadRendererCore(coreCtx)
+  const limited = coreCtx.applyChatMessageLimit(chat.messages, 3)
+  assert.equal(limited.total, 6, 'вложения входят в общий счёт лимита')
+  assert.equal(limited.omitted, 3)
+  assert.deepEqual(limited.messages.map(message => message.text), [
+    'пока', '[вложение: файл]', '[вложение: аудио]'
+  ])
+})
+
+test('MAX-выгрузка: пузырь без текста и без вложения не выдумывает сообщение', async () => {
+  const chat = await collectMaxChat({
+    title: 'Пустой пузырь',
+    pathname: '/43',
+    messages: [
+      { author: 'Иван', text: 'есть текст', time: '10:00', date: '19 ноября 2026' },
+      { author: 'Иван', blank: true, time: '10:01' }
+    ]
+  })
+  assert.deepEqual(chat.messages.map(message => message.text), ['есть текст'])
+  assert.equal(chat.counts.saved, 1)
 })
 
 test('MAX-выгрузка из webview: пустая история — skipped HISTORY_EMPTY без сообщений', async () => {
