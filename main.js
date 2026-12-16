@@ -4,8 +4,9 @@ try { app.commandLine.appendSwitch('autoplay-policy', 'user-gesture-required') }
 const path = require('path')
 const { pathToFileURL } = require('url')
 const fs = require('fs')
-// MCP-экспорт: мост запускается дочерним процессом (Electron как Node),
-// manifest — временный файл в os.tmpdir(), имя — pid + криптослучайный хвост.
+// MCP-экспорт: мост запускается дочерним процессом (Electron как Node), а
+// manifest уходит ему в stdin (`--manifest -`): временный файл в os.tmpdir()
+// не создаётся, поэтому план выгрузки не остаётся на диске после прогона.
 const { spawn, execFile } = require('child_process')
 const os = require('os')
 const crypto = require('crypto')

@@ -1905,10 +1905,22 @@ test('MM batch: дневные страницы идут bounded-паралле�
   const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
   const dir = tempDir(t, 'mcp-bridge-mm-bounded-')
   const now = new Date('2026-11-23T12:00:00+07:00')
+  // Нагрузка теста: пул моста — 8 worker-ов, каждый дневной запрос стоит
+  // CYCLE_MS. Идеал стены — 4 волны по 8 запросов (16 пинов × 2 дня).
+  const POOL_LIMIT = 8
+  const CYCLE_MS = 35
+  const PINS = 16
+  const DAY_PAGES = 2
+  const WAVES = (PINS * DAY_PAGES) / POOL_LIMIT
   const calls = []
   const progress = []
+  // Фактические длительности каждого дневного запроса: по ним считается
+  // перекрытие, не зависящее от текущей загрузки машины.
+  const durations = []
   let active = 0
   let maxActive = 0
+  let firstDayAt = 0
+  let lastDayAt = 0
   const client = {
     async request(method, params) {
       assert.equal(method, 'tools/call')
@@ -1919,9 +1931,13 @@ test('MM batch: дневные страницы идут bounded-паралле�
       }
       assert.equal(tool, 'mmchat_day_summary')
       calls.push({ chat: args.channel, date: args.date })
+      const pageStarted = Date.now()
+      if (firstDayAt === 0) firstDayAt = pageStarted
       active += 1
       maxActive = Math.max(maxActive, active)
-      await delay(35)
+      await delay(CYCLE_MS)
+      durations.push(Date.now() - pageStarted)
+      lastDayAt = Date.now()
       active -= 1
       const isCurrentDay = args.date === '2026-11-23'
       return {
@@ -1942,7 +1958,7 @@ test('MM batch: дневные страницы идут bounded-паралле�
     },
     async close() {}
   }
-  const chats = Array.from({ length: 16 }, (_, index) => ({
+  const chats = Array.from({ length: PINS }, (_, index) => ({
     pinId: 'mm-' + index,
     service: 'mm',
     chatId: 'team/channel-' + index,
@@ -1971,11 +1987,35 @@ test('MM batch: дневные страницы идут bounded-паралле�
     chatTimeoutMs: 2000
   })
   const elapsed = Date.now() - started
+  // Окно пула: от старта первого дневного запроса до завершения последнего.
+  // Подготовка, рендер и запись файлов сюда не входят — они не распараллелены
+  // и только размывали бы проверку перекрытия.
+  const poolWindowMs = lastDayAt - firstDayAt
+  // Сумма фактических длительностей дневных запросов: при последовательном
+  // исполнении окно пула было бы не меньше неё.
+  const serialMs = durations.reduce((sum, ms) => sum + ms, 0)
 
-  assert.ok(elapsed < 700, `bounded MM batch должен уложиться в deadline, elapsed=${elapsed}ms`)
-  assert.ok(maxActive <= 8, `лимит MM worker pool превышен: ${maxActive}`)
+  // Предел пула и реальная параллельность — по фактическому максимуму
+  // одновременно выполнявшихся запросов, а не по времени.
+  assert.ok(maxActive <= POOL_LIMIT, `лимит MM worker pool превышен: ${maxActive} > ${POOL_LIMIT}`)
   assert.ok(maxActive > 1, 'тест должен доказать реальную параллельность дневных запросов')
-  assert.equal(calls.length, 32, 'каждый из 16 пинов получает две дневные страницы')
+  assert.equal(durations.length, PINS * DAY_PAGES, 'длительность измерена для каждого дневного запроса')
+  // Инвариант по существу: окно пула меньше половины суммы длительностей, то
+  // есть запросы перекрывались минимум вдвое. Обе величины снимаются на одном
+  // прогоне, поэтому замедление планировщика двигает их вместе: проверка не
+  // зависит от загрузки машины (жёсткий порог «elapsed < 700» на этом и флачил).
+  assert.ok(
+    poolWindowMs * 2 < serialMs,
+    `дневные запросы почти не перекрывались: окно пула ${poolWindowMs}мс при сумме длительностей ${serialMs}мс`
+  )
+  // Грубая страховка с запасом на весь пакет: не больше десяти идеальных волн.
+  // Сериализацию на номинальной скорости ловит проверка перекрытия выше, а
+  // этот потолок не даёт пройти зависанию или многократному замедлению.
+  assert.ok(
+    elapsed < WAVES * CYCLE_MS * 10,
+    `bounded MM batch деградировал: elapsed=${elapsed}мс при идеале ${WAVES * CYCLE_MS}мс`
+  )
+  assert.equal(calls.length, PINS * DAY_PAGES, 'каждый из 16 пинов получает две дневные страницы')
   assert.deepEqual(report.chats.map(chat => chat.pinId), chats.map(chat => chat.pinId), 'порядок отчёта совпадает с manifest')
   assert.deepEqual(report.chats.map(chat => chat.status), chats.map(() => 'ok'))
   assert.deepEqual(report.files.map(file => file.project), chats.map((_, index) => 'MM-P' + index))
