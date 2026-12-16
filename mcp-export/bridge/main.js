@@ -1675,7 +1675,12 @@ async function runExportBatch(manifest, options = {}) {
           log({ event: 'file_written_recovery_warning', project: perChat ? chatTitle : project, count, code: detail.code })
           continue
         }
-        const code = detail ? detail.code : 'EXPORT_WRITE_FAILED'
+        // Точный код отказа важнее общего: describeWriteError знает отказы
+        // ядра записи, а внедрённый/альтернативный writer может бросить Error
+        // с собственным EXPORT_*-кодом. Общий EXPORT_WRITE_FAILED остаётся
+        // только для ошибок без опознанного кода.
+        const explicit = codeOf(error, '')
+        const code = detail ? detail.code : (explicit.startsWith('EXPORT_') ? explicit : 'EXPORT_WRITE_FAILED')
         fileOutcomes.push({ path: path.join(manifest.exportDir, name), writeStatus: 'failed', code })
         errors.push({ code, message: detail ? detail.message : 'Не удалось записать файл экспорта' })
         log({ event: 'file_failed', project, code })

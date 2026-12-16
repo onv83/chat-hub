@@ -2027,6 +2027,36 @@ test('MM batch: дневные страницы идут bounded-паралле�
   assert.equal(JSON.stringify(progress).includes('сообщение'), false, 'progress не содержит тела сообщений')
 })
 
+test('отказ каталога записи доходит до отчёта точным кодом, а не EXPORT_WRITE_FAILED', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t, 'mcp-bridge-write-code-')
+  const missing = path.join(dir, 'missing-export-dir')
+  const adapters = { mm: async () => ({ coverage: 'full', messages: [message({ timestamp: '2026-11-22T10:00:00+07:00' })] }) }
+
+  // Legacy-пакет: код отказа обязан лежать в errors[] — по нему отчёт и UI
+  // выбирают подсказку. Общий EXPORT_WRITE_FAILED скрывал причину.
+  const legacy = await runExport(manifest(missing, [chat()], { depthDays: 3 }), { adapters, now: FIXTURE_NOW })
+  assert.equal(legacy.ok, false)
+  assert.equal(legacy.files.length, 0)
+  assert.deepEqual(legacy.errors.map(error => error.code), ['EXPORT_DIR_MISSING'])
+  assert.match(legacy.errors[0].message, /^EXPORT_DIR_MISSING: /)
+
+  // v2: тот же точный код в fileOutcomes[] — машинное поле отчёта на каждый файл.
+  const v2 = await runExport({
+    schemaVersion: 2,
+    scope: 'all_history',
+    cutoffMs: FIXTURE_NOW.getTime() - 7 * DAY_MS,
+    runId: 'write-code-run',
+    exportedAt: '2026-11-23T12:00:00+07:00',
+    exportDir: missing,
+    chats: [chat()]
+  }, { adapters, now: FIXTURE_NOW })
+  assert.deepEqual(v2.fileOutcomes.map(file => file.code), ['EXPORT_DIR_MISSING'])
+  assert.deepEqual(v2.errors.map(error => error.code), ['EXPORT_DIR_MISSING'])
+  assert.equal(v2.complete, false)
+  assert.equal(fs.existsSync(missing), false, 'отказ не создаёт каталог')
+})
+
 test('MM batch: timeout одного worker не останавливает остальные MM и prefetched MAX-чаты', async t => {
   const { runExport } = bridge('main')
   const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))

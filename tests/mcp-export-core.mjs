@@ -20,6 +20,19 @@ function tempDir(t) {
   return dir
 }
 
+// Код отказа записи ровно так, как его увидит отчёт моста: describeWriteError
+// для своих отказов и общий EXPORT_WRITE_FAILED для всего остального. Пока
+// каталожные отказы бросались обычным new Error, сюда попадал общий код.
+function errorCode(run) {
+  try {
+    run()
+  } catch (error) {
+    const detail = core('write').describeWriteError(error)
+    return detail ? detail.code : 'EXPORT_WRITE_FAILED'
+  }
+  return null
+}
+
 function section(overrides = {}) {
   return {
     service: 'mm',
@@ -675,6 +688,9 @@ test('Запись в отсутствующий каталог сообщает
   const { writeFileAtomic } = core('write')
   const dir = path.join(tempDir(t), 'missing')
   assert.throws(() => writeFileAtomic(dir, '14544_23112026.md', 'текст'), /EXPORT_DIR_MISSING/)
+  // Точный код нужен мосту и отчёту: по нему UI выбирает подсказку, поэтому
+  // проверяем не только текст сообщения.
+  assert.equal(errorCode(() => writeFileAtomic(dir, '14544_23112026.md', 'текст')), 'EXPORT_DIR_MISSING')
 })
 
 test('Запись с файлом вместо каталога сообщает EXPORT_DIR_NOT_DIR', t => {
@@ -683,6 +699,7 @@ test('Запись с файлом вместо каталога сообщае�
   const file = path.join(dir, 'not-a-directory')
   fs.writeFileSync(file, 'x')
   assert.throws(() => writeFileAtomic(file, '14544_23112026.md', 'текст'), /EXPORT_DIR_NOT_DIR/)
+  assert.equal(errorCode(() => writeFileAtomic(file, '14544_23112026.md', 'текст')), 'EXPORT_DIR_NOT_DIR')
 })
 
 test('Небезопасные имена файлов отклоняются с EXPORT_NAME_INVALID', t => {
@@ -690,6 +707,7 @@ test('Небезопасные имена файлов отклоняются с
   const dir = tempDir(t)
   for (const name of ['', '../x.md', 'folder/x.md', 'folder\\x.md', 'bad..md', path.resolve(dir, 'x.md')]) {
     assert.throws(() => writeFileAtomic(dir, name, 'текст'), /EXPORT_NAME_INVALID/, JSON.stringify(name))
+    assert.equal(errorCode(() => writeFileAtomic(dir, name, 'текст')), 'EXPORT_NAME_INVALID', JSON.stringify(name))
   }
   assert.deepEqual(fs.readdirSync(dir), [])
 })
@@ -775,6 +793,7 @@ test('Каталог, заменённый ссылкой, отклоняетс�
     return
   }
   assert.throws(() => writeFileAtomic(link, '14544_23112026.md', 'текст'), /EXPORT_DIR_NOT_CANONICAL/)
+  assert.equal(errorCode(() => writeFileAtomic(link, '14544_23112026.md', 'текст')), 'EXPORT_DIR_NOT_CANONICAL')
   assert.deepEqual(fs.readdirSync(real), [], 'через ссылку ничего не записано')
 })
 
@@ -789,10 +808,29 @@ test('Невозможность проверить каталог (realpath) �
   }
   try {
     assert.throws(() => writeFileAtomic(dir, '14544_23112026.md', 'текст'), /EXPORT_DIR_UNVERIFIED/)
+    assert.equal(errorCode(() => writeFileAtomic(dir, '14544_23112026.md', 'текст')), 'EXPORT_DIR_UNVERIFIED')
   } finally {
     fs.realpathSync = original
   }
   assert.deepEqual(fs.readdirSync(dir), [], 'при отказе проверить запись не начинается')
+})
+
+test('Каталог без права записи отклоняется EXPORT_DIR_NOT_WRITABLE с точным кодом', t => {
+  const { writeFileAtomic } = core('write')
+  const dir = tempDir(t)
+  const original = fs.accessSync
+  fs.accessSync = () => {
+    const error = new Error('access denied')
+    error.code = 'EACCES'
+    throw error
+  }
+  try {
+    assert.throws(() => writeFileAtomic(dir, '14544_23112026.md', 'текст'), /EXPORT_DIR_NOT_WRITABLE/)
+    assert.equal(errorCode(() => writeFileAtomic(dir, '14544_23112026.md', 'текст')), 'EXPORT_DIR_NOT_WRITABLE')
+  } finally {
+    fs.accessSync = original
+  }
+  assert.deepEqual(fs.readdirSync(dir), [], 'при отказе доступа запись не начинается')
 })
 
 function manifestOf(pins) {

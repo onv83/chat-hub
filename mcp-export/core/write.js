@@ -29,9 +29,23 @@ function failure(code, fields, cause, cleanup) {
   return error
 }
 
+// Аналог failure() для каталожных отказов (каталог и имя проверяются до
+// записи): причина и cleanup тут не применимы, поэтому сообщение остаётся
+// читаемым, а точный code уходит в отчёт через describeWriteError — иначе мост
+// показал бы общий EXPORT_WRITE_FAILED и потерял код, по которому UI выбирает
+// подсказку.
+function refusal(code, note, fields, cause) {
+  const suffix = cause === undefined ? '' : `; original=${fsCode(cause)}`
+  const error = new Error(`${code}: ${note}${suffix}`)
+  error.code = code
+  Object.assign(error, fields)
+  internal.set(error, { code, fields, message: error.message, committed: false })
+  return error
+}
+
 function validateName(name) {
   if (typeof name !== 'string' || name.length === 0 || name.includes('/') || name.includes('\\') || name.includes('..') || path.isAbsolute(name) || path.win32.isAbsolute(name) || path.posix.isAbsolute(name)) {
-    throw new Error('EXPORT_NAME_INVALID: имя файла должно быть простым относительным именем без «..»')
+    throw refusal('EXPORT_NAME_INVALID', 'имя файла должно быть простым относительным именем без «..»', { path: typeof name === 'string' ? name : String(name) })
   }
 }
 
@@ -41,18 +55,18 @@ function validateDirectory(dir) {
     stat = fs.statSync(dir)
   } catch (error) {
     if (fsCode(error) === 'ENOENT' || fsCode(error) === 'ENOTDIR') {
-      throw new Error(`EXPORT_DIR_MISSING: каталог экспорта не существует: ${dir}`)
+      throw refusal('EXPORT_DIR_MISSING', `каталог экспорта не существует: ${dir}`, { path: dir }, error)
     }
     if (fsCode(error) === 'EACCES' || fsCode(error) === 'EPERM') {
-      throw new Error(`EXPORT_DIR_NOT_WRITABLE: нет доступа к каталогу экспорта: ${dir}`)
+      throw refusal('EXPORT_DIR_NOT_WRITABLE', `нет доступа к каталогу экспорта: ${dir}`, { path: dir }, error)
     }
     throw error
   }
-  if (!stat.isDirectory()) throw new Error(`EXPORT_DIR_NOT_DIR: путь экспорта не является каталогом: ${dir}`)
+  if (!stat.isDirectory()) throw refusal('EXPORT_DIR_NOT_DIR', `путь экспорта не является каталогом: ${dir}`, { path: dir })
   try {
     fs.accessSync(dir, fs.constants.W_OK)
-  } catch {
-    throw new Error(`EXPORT_DIR_NOT_WRITABLE: каталог экспорта недоступен на запись: ${dir}`)
+  } catch (error) {
+    throw refusal('EXPORT_DIR_NOT_WRITABLE', `каталог экспорта недоступен на запись: ${dir}`, { path: dir }, error)
   }
   // Канонический путь: подменённый каталог (ссылка или junction) увёл бы
   // запись в чужое место. Невозможность проверить — отказ, а не «наверное, всё
@@ -60,12 +74,12 @@ function validateDirectory(dir) {
   let canonical
   try {
     canonical = fs.realpathSync(dir)
-  } catch {
-    throw new Error(`EXPORT_DIR_UNVERIFIED: не удалось проверить каталог экспорта: ${dir}`)
+  } catch (error) {
+    throw refusal('EXPORT_DIR_UNVERIFIED', `не удалось проверить каталог экспорта: ${dir}`, { path: dir }, error)
   }
   const fold = value => process.platform === 'win32' ? value.toLowerCase() : value
   if (fold(path.resolve(canonical)) !== fold(path.resolve(dir))) {
-    throw new Error(`EXPORT_DIR_NOT_CANONICAL: путь каталога экспорта изменился: ${dir}`)
+    throw refusal('EXPORT_DIR_NOT_CANONICAL', `путь каталога экспорта изменился: ${dir}`, { path: dir })
   }
 }
 
@@ -108,7 +122,7 @@ function atomicReplace(directory, name, content) {
       }
     }
     if (fsCode(error) === 'EACCES' || fsCode(error) === 'EPERM' || fsCode(error) === 'EROFS') {
-      throw new Error(`EXPORT_DIR_NOT_WRITABLE: не удалось записать файл экспорта: ${target}`)
+      throw refusal('EXPORT_DIR_NOT_WRITABLE', `не удалось записать файл экспорта: ${target}`, { path: target }, error)
     }
     throw error
   }
@@ -212,7 +226,7 @@ function atomicCreate(directory, name, content) {
   } catch (error) {
     if (descriptor !== undefined) { try { fs.closeSync(descriptor) } catch {} }
     if (fsCode(error) === 'EACCES' || fsCode(error) === 'EPERM' || fsCode(error) === 'EROFS') {
-      throw new Error(`EXPORT_DIR_NOT_WRITABLE: не удалось записать файл экспорта: ${target}`)
+      throw refusal('EXPORT_DIR_NOT_WRITABLE', `не удалось записать файл экспорта: ${target}`, { path: target }, error)
     }
     throw error
   } finally {
