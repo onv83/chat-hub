@@ -32,6 +32,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import rendererCore from './renderer-core.cjs'
+
+const { loadRendererCore } = rendererCore
 
 const RENDERER = process.env.CHATHUB_RENDERER
   ? new URL('file://' + process.env.CHATHUB_RENDERER.replace(/\\/g, '/'))
@@ -598,6 +601,8 @@ function pollHarness() {
   vm.runInContext(GUEST, ctx)
   vm.runInContext(SHELL, ctx)
   vm.runInContext(TG_SESSION, ctx)
+  // Отметка достоверного счётчика — реальный renderer-core/scheduler.js.
+  loadRendererCore(ctx, ['scheduler.js'])
   vm.runInContext(extractFunction('pollUnreadService'), ctx)
   const job = () => ({ slowIds: [], check() {}, supersede() {}, wait: operation => Promise.resolve().then(operation) })
   return {

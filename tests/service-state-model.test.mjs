@@ -23,7 +23,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import rendererCore from './renderer-core.cjs'
 
+const { loadRendererCore } = rendererCore
 const source = readFileSync(new URL('../renderer.js', import.meta.url), 'utf8')
 
 function block(begin, end) {
@@ -176,7 +178,9 @@ function modelSandbox({ state, now, document } = {}) {
   const ctx = vm.createContext(sandbox)
   vm.runInContext(CONSTS, ctx)
   for (const name of JOURNAL_FUNCS) vm.runInContext(extractFunction(name), ctx)
-  vm.runInContext(extractFunction('unreadCounterTrustedAt'), ctx)
+  // Возраст достоверного счётчика — реальный renderer-core/scheduler.js,
+  // а не копия/обёртка из текста renderer.js.
+  loadRendererCore(ctx, ['scheduler.js'])
   vm.runInContext(MODEL, ctx)
   vm.runInContext(extractFunction('updateBadge2'), ctx)
   vm.runInContext(extractFunction('refreshUnreadPresentation'), ctx)
@@ -555,8 +559,8 @@ function pollHarness(serviceId, replies, options = {}) {
   vm.runInContext(CONSTS, ctx)
   for (const name of JOURNAL_FUNCS) vm.runInContext(extractFunction(name), ctx)
   for (const name of DOCUMENT_FUNCS) vm.runInContext(extractFunction(name), ctx)
-  vm.runInContext(extractFunction('unreadCounterNoteTrusted'), ctx)
-  vm.runInContext(extractFunction('unreadCounterTrustedAt'), ctx)
+  // Отметки достоверного счётчика — реальный renderer-core/scheduler.js.
+  loadRendererCore(ctx, ['scheduler.js'])
   vm.runInContext(MODEL, ctx)
   for (const name of ['unreadDeltaFor', 'shouldBumpLiveAct', 'shouldMergeDomTime', 'restorePreviewAuthor',
     'parseChatTime', 'mergeLastMessageTime', 'fmtChatWhen', 'pollUnreadService']) {

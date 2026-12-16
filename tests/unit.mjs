@@ -91,6 +91,7 @@ test('renderer-core: index.html подключает общие файлы до 
     'renderer-core/message-limit.js',
     'renderer-core/report-verdict.js',
     'renderer-core/favorites.js',
+    'renderer-core/scheduler.js',
     'renderer.js'
   ], 'core-файлы идут до renderer.js, CSP не требует inline-послаблений')
   const ctx = vm.createContext({})
@@ -99,13 +100,17 @@ test('renderer-core: index.html подключает общие файлы до 
     'mcpReportVerdict', 'mcpReportFileCheck', 'mcpMergeFileOutcomes', 'mcpReportProblemChats',
     'mcpCodeTally', 'mcpFormatDuration', 'mcpErrorExplanation', 'mcpChatReasonText',
     'normalizeMcpChatMessageLimit', 'mcpChatExportLimit', 'isValidChatMessageLimit', 'applyChatMessageLimit',
-    'favoritesOf', 'pinKeyOf', 'favoriteSortKey', 'sortFavoritesOrder'
+    'favoritesOf', 'pinKeyOf', 'favoriteSortKey', 'sortFavoritesOrder',
+    'unreadCounterTrustedAt', 'unreadCounterNoteTrusted', 'unreadCounterAgeMs', 'unreadCounterAges',
+    'unreadServiceVisible', 'unreadServiceCovered', 'unreadServiceIntervalMs',
+    'unreadPollPlan', 'unreadPollWaitMs', 'unreadPollDueServices', 'unreadPollIntervalMs'
   ]) {
     assert.equal(typeof ctx[name], 'function', 'глобальная функция renderer-core: ' + name)
   }
   assert.equal(ctx.ChatHubMessageLimit.normalizeMcpChatMessageLimit, ctx.normalizeMcpChatMessageLimit)
   assert.equal(ctx.ChatHubReportVerdict.mcpReportVerdict, ctx.mcpReportVerdict)
   assert.equal(ctx.ChatHubFavorites.sortFavoritesOrder, ctx.sortFavoritesOrder)
+  assert.equal(ctx.ChatHubScheduler.unreadPollPlan, ctx.unreadPollPlan)
   // UI-диапазон уже мостового, но целиком лежит внутри него.
   assert.equal(ctx.UI_CHAT_MESSAGE_LIMIT.min, 10)
   assert.equal(ctx.UI_CHAT_MESSAGE_LIMIT.max, 1000)

@@ -5331,126 +5331,54 @@ function eventFastpathCoverage() {
 }
 
 /* ---------- каденция опроса по сервисам (P2-06) ----------
-   Раньше интервал был ОДИН на весь цикл: сервис без событийного покрытия
-   (наблюдатель не взведён, слепой или частичный список) опускал общий интервал
-   до 5 с — и остальные сервисы опрашивались с той же частотой, хотя их списки
-   покрыты. Теперь у каждого сервиса своё ближайшее время проверки, а таймер
-   просыпается к самому раннему сроку. Короткий интервал получает только
-   источник без покрытия; чужой неполный список чужую каденцию не меняет. */
+   Расчёт вынесен в renderer-core/scheduler.js: интервал сервиса, ближайший
+   срок, должные сервисы и возраст достоверного счётчика. Здесь остаются
+   тонкие обёртки с прежними глобальными именами; таймеры, запись
+   state.unreadPollLastAt и сам опрос не менялись (scheduleUnreadPolling и
+   pollUnread ниже). */
 
-// Достоверный счётчик сервиса — это его ПОЛНЫЙ ответ (весь список / API),
-// а не событийный проход по изменившимся строкам и не быстрый проброс одного
-// открытого чата. Возраст считается от последнего такого ответа.
 function unreadCounterTrustedAt(serviceId) {
-  const at = (state.unreadCounterTrustedAt || {})[serviceId]
-  return Number.isFinite(at) && at > 0 ? at : 0
+  return ChatHubScheduler.unreadCounterTrustedAt(serviceId)
 }
 
 function unreadCounterNoteTrusted(serviceId, at) {
-  if (!serviceId) return
-  const stamp = Number.isFinite(at) && at > 0 ? at : Date.now()
-  state.unreadCounterTrustedAt = state.unreadCounterTrustedAt || {}
-  const previous = state.unreadCounterTrustedAt[serviceId] || 0
-  state.unreadCounterTrustedAt[serviceId] = Math.max(stamp, previous)
+  return ChatHubScheduler.unreadCounterNoteTrusted(serviceId, at)
 }
 
-// Возраст последнего достоверного счётчика, мс. null — достоверного ответа ещё
-// не было (это не «свежий ноль»): такой сервис нельзя считать подтверждённым.
 function unreadCounterAgeMs(serviceId, now) {
-  const at = unreadCounterTrustedAt(serviceId)
-  if (!at) return null
-  const stamp = Number.isFinite(now) ? now : Date.now()
-  return Math.max(0, stamp - at)
+  return ChatHubScheduler.unreadCounterAgeMs(serviceId, now)
 }
 
-// Метрика для диагностики: возраст достоверного счётчика по всем сервисам.
 function unreadCounterAges(now) {
-  const stamp = Number.isFinite(now) ? now : Date.now()
-  const out = {}
-  for (const svc of ((state.cfg && state.cfg.services) || [])) out[svc.id] = unreadCounterAgeMs(svc.id, stamp)
-  return out
+  return ChatHubScheduler.unreadCounterAges(now)
 }
 
-// Пользователь смотрит на вкладку сервиса: её бейдж видно на экране, поэтому
-// редкая страховка здесь неуместна — читаем коротким интервалом. «Сборная» с
-// выбранным чатом этого сервиса — тот же случай: строка избранного на экране.
 function unreadServiceVisible(serviceId) {
-  try {
-    const pane = document.querySelector('section[data-tab="svc:' + serviceId + '"]')
-    if (pane && pane.classList && pane.classList.contains('visible')) return true
-    const combined = document.querySelector('section[data-tab="combined"]')
-    if (!combined || !combined.classList || !combined.classList.contains('visible')) return false
-    const pin = (state.cfg.pinned || []).find(p => p.id === state.activePinId)
-    return !!pin && pin.serviceId === serviceId
-  } catch (e) { return false }
+  return ChatHubScheduler.unreadServiceVisible(serviceId)
 }
 
-// Полное событийное покрытие ОДНОГО сервиса: наблюдатель взведён и видит не
-// меньше половины избранных (не слеп и не частичен). Это единственное условие
-// длинного интервала — состояние чужого списка на него не влияет.
 function unreadServiceCovered(serviceId) {
-  if (EVENT_FASTPATH_SERVICES.indexOf(serviceId) < 0) return false
-  if (!eventFastpathSettings().enabled) return false
-  if (!eventFastpathArmed(serviceId)) return false
-  if (eventFastpathBlindService(serviceId)) return false
-  if (eventFastpathPartialService(serviceId)) return false
-  return true
+  return ChatHubScheduler.unreadServiceCovered(serviceId)
 }
 
-// Интервал одного сервиса. Событийное покрытие даёт страховочную паузу, но
-// только при подтверждённом счётчике; видимость даёт короткий интервал, а
-// сервис без покрытия живёт на своём полу (у Mattermost — API-лимиты).
 function unreadServiceIntervalMs(serviceId) {
-  const settings = eventFastpathSettings()
-  const base = UNREAD_POLL_BASE_MS
-  const safety = settings.safetyPollSeconds * 1000
-  if (unreadServiceVisible(serviceId)) return base
-  if (!unreadServiceCovered(serviceId)) {
-    return Math.max(base, serviceId === 'mm' ? UNREAD_POLL_MM_MS : base)
-  }
-  // «Давность успешного ответа»: покрытый сервис без достоверного счётчика
-  // дольше двух страховочных пауз теряет право на длинную паузу — короткий
-  // интервал остаётся только у него одного, остальные не ускоряются.
-  const age = unreadCounterAgeMs(serviceId, Date.now())
-  if (age === null || age >= 2 * safety) return base
-  return Math.max(base, safety)
+  return ChatHubScheduler.unreadServiceIntervalMs(serviceId)
 }
 
-// План на момент now: у каждого сервиса свой срок. nextAt=0 — сервис ещё ни
-// разу не опрашивался, значит проверка нужна сразу.
 function unreadPollPlan(now) {
-  const stamp = Number.isFinite(now) ? now : Date.now()
-  const last = state.unreadPollLastAt || (state.unreadPollLastAt = {})
-  const services = (state.cfg && state.cfg.services) || []
-  return services.map(svc => {
-    const raw = last[svc.id]
-    const lastAt = Number.isFinite(raw) && raw > 0 ? raw : 0
-    const intervalMs = unreadServiceIntervalMs(svc.id)
-    const nextAt = lastAt > 0 ? lastAt + intervalMs : 0
-    return { serviceId: svc.id, lastAt, intervalMs, nextAt, due: nextAt <= stamp }
-  })
+  return ChatHubScheduler.unreadPollPlan(now)
 }
 
-// Сколько ждать ближайшей проверки: минимум по сервисам, а не общий интервал.
 function unreadPollWaitMs(now) {
-  const stamp = Number.isFinite(now) ? now : Date.now()
-  const plan = unreadPollPlan(stamp)
-  if (!plan.length) return UNREAD_POLL_BASE_MS
-  return Math.max(0, Math.min.apply(null, plan.map(item => item.nextAt - stamp)))
+  return ChatHubScheduler.unreadPollWaitMs(now)
 }
 
-// Только те сервисы, чей срок наступил: остальные в этом проходе не трогаем.
 function unreadPollDueServices(now) {
-  const stamp = Number.isFinite(now) ? now : Date.now()
-  return unreadPollPlan(stamp).filter(item => item.due).map(item => item.serviceId)
+  return ChatHubScheduler.unreadPollDueServices(now)
 }
 
-// Диагностика: самый короткий интервал среди сервисов (сколько ждёт ближайшая
-// проверка). Полная картина сроков — в eventFastpathReport().pollPlan.
 function unreadPollIntervalMs() {
-  const plan = unreadPollPlan(Date.now())
-  if (!plan.length) return UNREAD_POLL_BASE_MS
-  return Math.min.apply(null, plan.map(item => item.intervalMs))
+  return ChatHubScheduler.unreadPollIntervalMs()
 }
 
 function eventFastpathEnsureArmed() {
