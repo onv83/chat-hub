@@ -1126,7 +1126,7 @@ test('no forceful renderer crash or invented metrics fallback is used', () => {
 
 function settingsEnv(flags = {}) {
   const env = memoryPolicy(flags)
-  loadExtra(env.ctx, ['buildSettings', 'initSettingsTabs', 'saveSettingFrom', 'showSettingStatus', 'clearSettingStatus', 'configWriteErrorText'])
+  loadExtra(env.ctx, ['buildSettings', 'initSettingsTabs', 'saveSettingFrom', 'showSettingStatus', 'clearSettingStatus', 'configWriteErrorText', 'notificationDeliveryStatus'])
   const sec = env.doc.createElement('section')
   sec.dataset.tab = 'settings'
   env.content.appendChild(sec)
@@ -1318,7 +1318,7 @@ test('pin view LRU still evicts only the least recently used pin, never service 
 
 function selfcheckEnv(flags = {}) {
   const env = memoryPolicy(flags)
-  loadExtra(env.ctx, ['parseChatTime', 'buildSettings', 'localSelfcheck'])
+  loadExtra(env.ctx, ['parseChatTime', 'buildSettings', 'localSelfcheck', 'notificationDeliveryStatus'])
   return env
 }
 
