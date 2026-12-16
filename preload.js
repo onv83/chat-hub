@@ -6,6 +6,9 @@ contextBridge.exposeInMainWorld('hub', {
   configPath: () => ipcRenderer.invoke('config:path'),
   reportTelemostConnection: (payload) => ipcRenderer.invoke('diagnostics:telemost-connection', payload),
   getVersion: () => ipcRenderer.invoke('app:version'),
+  // P3-04: локальная проверка поставки (версия, загрузка модулей, синтетическая
+  // выгрузка). Аргументов не принимает; канал включается только при сборке.
+  deliveryCheck: () => ipcRenderer.invoke('app:delivery-check'),
   setThemeSource: (src) => ipcRenderer.invoke('theme:set-source', src),
   isWinFocused: () => ipcRenderer.invoke('win:focused'),
   // санированный снимок памяти сервисов; аргументы не принимаются

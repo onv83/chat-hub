@@ -100,3 +100,94 @@ test('portable smoke does not inherit a development profile path', async () => {
   assert.ok(spawned[2].env, 'smoke spawn must use an explicit sanitized environment')
   assert.equal(Object.keys(spawned[2].env).some(key => key.toUpperCase() === 'CHATHUB_DEV_DATA'), false)
 })
+
+// P3-04: смоук обязан спросить версию у preload и прогнать локальную проверку
+// поставки. Проверка включается только на время сборки.
+test('portable smoke runs the preload delivery probe only when the build asks for it', async () => {
+  const packager = fs.readFileSync(new URL('../scripts/package-portable.mjs', import.meta.url), 'utf8')
+  let spawned
+  let probeArgs
+  const ctx = vm.createContext({
+    Date,
+    outDir: 'C:/stage',
+    freePort: async () => 9333,
+    spawn(...args) { spawned = args; return { pid: 0 } },
+    sleep: async () => {},
+    fetch: async () => ({ json: async () => [{ type: 'page', url: 'file:///C:/stage/resources/app/index.html' }] }),
+    stat: async () => ({}),
+    rmWithRetry: async () => {},
+    execFileSync() {},
+    process: { env: {} }
+  })
+  vm.runInContext(extractFrom(packager, 'smokePortable'), ctx)
+  const delivery = await ctx.smokePortable('C:/stage/ChatHub.exe', 'C:/stage/data', 'file:///C:/stage/resources/app/index.html', {
+    expectedVersion: '0.5.6',
+    probe: async args => { probeArgs = args; return { version: '0.5.6', modules: { count: 10 } } }
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(probeArgs)), {
+    port: 9333,
+    expectedShellUrl: 'file:///C:/stage/resources/app/index.html',
+    expectedVersion: '0.5.6'
+  })
+  assert.equal(delivery.version, '0.5.6')
+  assert.equal(spawned[2].env.CHATHUB_DELIVERY_CHECK, '1', 'проверка поставки включается только на время сборки')
+  assert.equal(spawned[2].env.CHATHUB_DEV_DATA, undefined)
+})
+
+test('deliveryProbe asks the shell for the preload version and the local export', async () => {
+  const packager = fs.readFileSync(new URL('../scripts/package-portable.mjs', import.meta.url), 'utf8')
+  let expression = ''
+  const makeContext = reply => vm.createContext({
+    String,
+    JSON,
+    Buffer,
+    findPageTarget: async () => ({ webSocketDebuggerUrl: 'ws://fixture' }),
+    evaluateInPage: async (_url, source) => { expression = source; return reply }
+  })
+
+  const okContext = makeContext({
+    version: '0.5.6',
+    check: { ok: true, modules: { count: 10, ids: [] }, export: { messages: 3, rows: 3, integrityOk: true, reportOk: true } }
+  })
+  vm.runInContext(extractFrom(packager, 'deliveryProbe'), okContext)
+  const result = await okContext.deliveryProbe({ port: 1, expectedShellUrl: 'file:///shell', expectedVersion: '0.5.6' })
+  assert.match(expression, /window\.hub\.getVersion\(\)/)
+  assert.match(expression, /window\.hub\.deliveryCheck\(\)/)
+  assert.equal(result.modules.count, 10)
+  assert.equal(result.export.integrityOk, true)
+
+  const mismatchContext = makeContext({ version: '0.0.0', check: { ok: true } })
+  vm.runInContext(extractFrom(packager, 'deliveryProbe'), mismatchContext)
+  await assert.rejects(
+    mismatchContext.deliveryProbe({ port: 1, expectedShellUrl: 'file:///shell', expectedVersion: '0.5.6' }),
+    /preload version mismatch/
+  )
+
+  const failedContext = makeContext({ version: '0.5.6', check: { ok: false, code: 'SYNTHETIC_EXPORT_FAILED' } })
+  vm.runInContext(extractFrom(packager, 'deliveryProbe'), failedContext)
+  await assert.rejects(
+    failedContext.deliveryProbe({ port: 1, expectedShellUrl: 'file:///shell', expectedVersion: '0.5.6' }),
+    /delivery check failed/
+  )
+})
+
+test('evaluateInPage speaks CDP and returns only the evaluated value', async () => {
+  const packager = fs.readFileSync(new URL('../scripts/package-portable.mjs', import.meta.url), 'utf8')
+  const sent = []
+  class FakeWebSocket {
+    constructor() { setTimeout(() => this.onopen(), 0) }
+    send(data) {
+      sent.push(JSON.parse(data))
+      setTimeout(() => this.onmessage({ data: JSON.stringify({ id: 1, result: { result: { value: { version: '0.5.6' } } } }) }), 0)
+    }
+    close() {}
+  }
+  const ctx = vm.createContext({ WebSocket: FakeWebSocket, Buffer, JSON, String, setTimeout, clearTimeout })
+  vm.runInContext(extractFrom(packager, 'evaluateInPage'), ctx)
+  const value = await ctx.evaluateInPage('ws://fixture', '(() => "expression")()')
+  assert.deepEqual(JSON.parse(JSON.stringify(value)), { version: '0.5.6' })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].method, 'Runtime.evaluate')
+  assert.equal(sent[0].params.returnByValue, true)
+  assert.equal(sent[0].params.awaitPromise, true)
+})

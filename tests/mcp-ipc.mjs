@@ -907,6 +907,7 @@ test('preload: каждый метод моста вызывает ровно с
     configPath: ['config:path', undefined],
     reportTelemostConnection: ['diagnostics:telemost-connection', { ok: true }],
     getVersion: ['app:version', undefined],
+    deliveryCheck: ['app:delivery-check', undefined],
     setThemeSource: ['theme:set-source', 'light'],
     isWinFocused: ['win:focused', undefined],
     getServiceMemoryMetrics: ['service-memory:metrics', undefined],

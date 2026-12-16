@@ -680,6 +680,25 @@ ipcMain.handle('diagnostics:telemost-connection', (event, payload) => {
   return logTelemostConnection(payload)
 })
 ipcMain.handle('app:version', event => { requireShellSender(event); return app.getVersion() })
+// P3-04: проверка поставки без внешних сервисов. Канал включается только на
+// время проверки (CHATHUB_DELIVERY_CHECK=1), не принимает аргументов и пишет
+// лишь во временный каталог. Версию отдаёт main (app.getVersion()), поэтому
+// renderer не может выдать свою версию за версию поставки. Модуль грузится
+// лениво: main.js должен подниматься и без проверки поставки.
+ipcMain.handle('app:delivery-check', async event => {
+  requireShellSender(event)
+  if (process.env.CHATHUB_DELIVERY_CHECK !== '1') return { ok: false, code: 'DELIVERY_CHECK_DISABLED' }
+  try {
+    const { runDeliveryCheck } = require('./app-delivery-check')
+    return await runDeliveryCheck({
+      appRoot: __dirname,
+      version: app.getVersion(),
+      tempRoot: path.join(os.tmpdir(), 'chathub-delivery-check-' + process.pid + '-' + Date.now())
+    })
+  } catch (error) {
+    return { ok: false, code: 'DELIVERY_CHECK_FAILED' }
+  }
+})
 // тема мессенджеров в webview: нативный prefers-color-scheme до webview НЕ
 // доезжает (Electron не наследует его внутрь <webview>), поэтому подменяем
 // media query через CDP-эмуляцию ЖИВО, без перезагрузки страниц. Телемост

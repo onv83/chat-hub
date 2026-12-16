@@ -351,7 +351,7 @@ test('legacy serviceMemorySaver true stays valid, persisted and unlinked from th
 test('main removes trusted-input IPC and keeps config theme focus diagnostics and memory metrics', async t => {
   const f = fixture(t, good)
   assert.deepEqual(f.channels().sort(), [
-    'app:version', 'config:get', 'config:path', 'config:save',
+    'app:delivery-check', 'app:version', 'config:get', 'config:path', 'config:save',
     'diagnostics:telemost-connection', 'favorites:export', 'mcp:cancel', 'mcp:choose-dir',
     'mcp:connector-connect', 'mcp:connector-install', 'mcp:connector-status',
     'mcp:export', 'mcp:export-plan', 'mcp:export-settings', 'mcp:export-status',
@@ -766,7 +766,7 @@ test('preload removes trusted input and retains every non-input method including
   vm.runInContext(preloadSource, ctx)
   assert.equal(exposedName, 'hub')
   assert.deepEqual(Object.keys(exposedApi).sort(), [
-    'configPath', 'favoritesExport', 'getConfig', 'getServiceMemoryMetrics', 'getVersion', 'isWinFocused',
+    'configPath', 'deliveryCheck', 'favoritesExport', 'getConfig', 'getServiceMemoryMetrics', 'getVersion', 'isWinFocused',
     'mcpCancel', 'mcpChooseDir', 'mcpConnectorConnect', 'mcpConnectorInstall',
     'mcpConnectorStatus', 'mcpExport', 'mcpExportPlan', 'mcpExportStatus',
     'mcpOpenDir', 'mcpPrefetchProgress', 'mcpProbe', 'mcpQaTgPlan', 'mcpSaveExportSettings',
