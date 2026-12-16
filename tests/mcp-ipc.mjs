@@ -30,16 +30,20 @@ const plain = value => JSON.parse(JSON.stringify(value))
 // остальных полей сравниваем отдельно, идентификатор проверяется на месте.
 const progressShape = value => { const { runId, ...rest } = value; return rest }
 
-function fakeChild(pid = 4321, order = [], withStdin = false) {
+function fakeChild(pid = 4321, order = []) {
   const child = new EventEmitter()
   child.stdout = new EventEmitter()
   child.stderr = new EventEmitter()
-  // Мост получает manifest через stdin. По умолчанию поток не эмулируется
-  // (исторические тесты живут с этим), но тесту полного цикла он нужен, чтобы
-  // main зарегистрировал обработчик close и запуск действительно завершался.
-  if (withStdin) {
-    child.stdin = new EventEmitter()
-    child.stdin.end = () => {}
+  // P2-12: мост получает manifest через stdin (`--manifest -`). Поток нужен
+  // каждому запуску: main пишет manifest через end() и слушает ошибки stdin.
+  // written хранит ровно то, что ушло мосту, — из него тесты читают manifest.
+  child.stdin = new EventEmitter()
+  child.stdin.written = []
+  child.stdin.ended = false
+  child.stdin.write = data => { child.stdin.written.push(String(data)); return true }
+  child.stdin.end = data => {
+    child.stdin.ended = true
+    if (data !== undefined) child.stdin.written.push(String(data))
   }
   child.pid = pid
   child.exitCode = null
@@ -114,7 +118,7 @@ function fixture(t, options = {}) {
   const childProcess = {
     spawn: (command, args, spawnOptions) => {
       order.push({ type: 'spawn', command, args: Array.from(args || []) })
-      const child = fakeChild(4300 + children.length, order, options.bridgeStdin === true)
+      const child = fakeChild(4300 + children.length, order)
       children.push(child)
       spawns.push({ command, args, options: spawnOptions })
       return child
@@ -265,6 +269,31 @@ const report = {
   truncated: false, errors: []
 }
 
+// P2-12: manifest больше не файл, а поток в stdin моста. Тест читает ровно
+// переданные байты и проверяет, что они — один JSON-объект.
+function sentManifest(child) {
+  const text = child.stdin.written.join('')
+  assert.notEqual(text, '', 'мост должен получить manifest через stdin')
+  return JSON.parse(text)
+}
+
+function sentManifestText(child) {
+  return child.stdin.written.join('')
+}
+
+// v2 пишет отчёт по одному чату: фейковый отчёт должен называть тот же пин,
+// иначе main справедливо пометит пакет как несовпавший.
+function chatReport(pinId, service, overrides = {}) {
+  return {
+    ok: true,
+    exportedAt: '2026-11-23T13:00:00+07:00',
+    files: [{ project: '14544', path: 'C:/exports/' + pinId + '.md', count: 1 }],
+    chats: [{ pinId, service, status: 'ok', code: null, coverage: 'truncated', count: 1, undated: 0, ...overrides }],
+    truncated: true,
+    errors: []
+  }
+}
+
 test('mcp IPC: чужой sender получает отказ на всех четырёх каналах', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-foreign')) })
   for (const channel of ['mcp:choose-dir', 'mcp:open-dir', 'mcp:connector-status', 'mcp:export', 'mcp:cancel', 'mcp:prefetch-progress']) {
@@ -292,15 +321,20 @@ test('mcp prefetch progress: только активный shell экспорт 
   const event = { sender, senderFrame: f.windows[0].webContents.mainFrame }
   const pending = f.callAs('mcp:export', event)
   await new Promise(resolve => setTimeout(resolve, 30))
+  const started = plain(f.progress[0].payload)
+  assert.equal(started.event, 'export_started')
+  // P2-04: счётчик принимается только с runId активного запуска.
   const accepted = await f.callAs('mcp:prefetch-progress', f.shellEvent, {
+    runId: started.runId,
     service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0, current: 'подмена не используется'
   })
   assert.equal(accepted.error, undefined)
   assert.equal(accepted.value, true)
-  assert.equal(f.progress.length, 1)
+  // export_started + принятый счётчик (эхо владельцу).
+  assert.equal(f.progress.length, 2)
   // P2-04: исходящее событие несёт runId запуска — по нему UI отбрасывает
   // запоздалые события и события другого окна.
-  const progressPayload = plain(f.progress[0].payload)
+  const progressPayload = plain(f.progress[1].payload)
   assert.match(String(progressPayload.runId), /^[0-9a-f]{32}$/, 'у события прогресса есть runId')
   const { runId: progressRunId, ...progressRest } = progressPayload
   assert.deepEqual(progressRest, {
@@ -310,18 +344,22 @@ test('mcp prefetch progress: только активный shell экспорт 
   const childFrame = { url: f.shellUrl }
   const sameUrlSubframe = { sender: f.shellEvent.sender, senderFrame: childFrame }
   const denied = await f.callAs('mcp:prefetch-progress', sameUrlSubframe, {
+    runId: started.runId,
     service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0
   })
   assert.ok(denied.error)
   assert.match(String(denied.error.message), /Unauthorized IPC sender/)
   assert.equal(await f.invoke('mcp:cancel'), true)
+  await waitChildren(f, 1)
+  f.closeChild(f.children[0], '')
   const result = await pending
   assert.equal(result.value.code, 'EXPORT_CANCELLED')
   const after = await f.callAs('mcp:prefetch-progress', f.shellEvent, {
+    runId: started.runId,
     service: 'max', pinId: 'pmax', done: 1, total: 1, ok: 1, skipped: 0, errors: 0
   })
   assert.equal(after.value, false)
-  assert.equal(f.progress.length, 1)
+  assert.equal(f.progress.length, 2, 'после отмены новых событий прогресса нет')
 })
 
 test('mcpExport: пустой или пробельный exportDir даёт EXPORT_DIR_MISSING без spawn', async t => {
@@ -377,7 +415,7 @@ test('mcpExport: отсутствие файла моста даёт BRIDGE_MISS
   assert.equal(fs.existsSync(f.manifestDir()), false)
 })
 
-test('mcpExport: успешный запуск передаёт --manifest/--out/--registry, ELECTRON_RUN_AS_NODE и shell:false', async t => {
+test('mcpExport: успешный запуск передаёт --manifest -/--out/--registry, ELECTRON_RUN_AS_NODE и shell:false', async t => {
   const exportDir = path.join(scratch, 'mcp-ipc-success')
   const f = fixture(t, { config: exportConfig(exportDir) })
   const pending = f.invoke('mcp:export')
@@ -386,15 +424,31 @@ test('mcpExport: успешный запуск передаёт --manifest/--out
   assert.equal(spawn.command, process.execPath)
   const args = spawn.args
   assert.equal(args[0], f.bridgePath())
-  assert.equal(args[args.indexOf('--manifest') + 1] !== undefined, true)
+  // P2-12: manifest идёт потоком в stdin, путь к временному файлу не создаётся.
+  assert.equal(args[args.indexOf('--manifest') + 1], '-')
   assert.equal(args[args.indexOf('--out') + 1], exportDir)
   assert.equal(args[args.indexOf('--registry') + 1], f.registryState.path)
+  const manifest = sentManifest(f.children[0])
+  assert.equal(manifest.exportDir, exportDir)
+  assert.deepEqual(manifest.chats.map(chat => chat.pinId), ['p1'])
   assert.equal(spawn.options.env.ELECTRON_RUN_AS_NODE, '1')
   assert.equal(spawn.options.shell, false)
   assert.equal(spawn.options.windowsHide, true)
-  assert.deepEqual(Array.from(spawn.options.stdio), ['ignore', 'pipe', 'pipe'])
+  assert.deepEqual(Array.from(spawn.options.stdio), ['pipe', 'pipe', 'pipe'])
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
-  assert.deepEqual(plain(await pending), report)
+  const result = plain(await pending)
+  // Мост — источник файлов и исходов чатов; main добавляет метаданные запуска
+  // и служебные skipped из плана, не подменяя результат моста.
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.files, report.files)
+  assert.equal(result.exportedAt, sentManifest(f.children[0]).exportedAt)
+  const p1 = result.chats.find(chat => chat.pinId === 'p1')
+  assert.deepEqual(
+    { status: p1.status, code: p1.code, coverage: p1.coverage, count: p1.count },
+    { status: 'ok', code: null, coverage: 'full', count: 3 }
+  )
+  assert.equal(result.chats.find(chat => chat.pinId === 'p3').code, 'bad_project')
+  assert.equal(result.errors.length, 0)
 })
 
 // P2-05: мост не наследует весь process.env main — только системные пути и
@@ -420,27 +474,32 @@ test('mcpExport: мосту передаётся только необходим
   await pending
 })
 
-test('mcpExport: manifest содержит только пины с проектом и валидными projects, depthDays из конфига', async t => {
+test('mcpExport: manifest содержит только пины с проектом и валидными projects, поля v2', async t => {
   const exportDir = path.join(scratch, 'mcp-ipc-manifest')
   const f = fixture(t, { config: exportConfig(exportDir) })
   const pending = f.invoke('mcp:export')
-  const args = f.spawns[0].args
-  const manifestPath = args[args.indexOf('--manifest') + 1]
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
-  assert.equal(manifest.depthDays, 30)
+  const manifest = sentManifest(f.children[0])
+  // v2 идёт по всей истории: глубины в днях в пакете нет, граница — cutoffMs.
+  assert.equal(manifest.schemaVersion, 2)
+  assert.equal(manifest.scope, 'all_history')
+  assert.equal(manifest.depthDays, null)
+  assert.ok(Number.isSafeInteger(manifest.cutoffMs) && manifest.cutoffMs > 0)
   assert.equal(manifest.exportDir, exportDir)
-  assert.equal(manifest.chats.length, 1)
+  // v2 запускает мост на каждый чат: в пакете ровно один выбранный чат,
+  // служебные skipped остаются в плане запуска, а не в stdin-пакете.
+  assert.deepEqual(manifest.chats.map(chat => chat.pinId), ['p1'])
   assert.deepEqual(manifest.chats[0].projects, ['14544', '15999'])
-  assert.equal(manifest.chats[0].pinId, 'p1')
   assert.equal(manifest.chats[0].service, 'mm')
   assert.equal(manifest.chats[0].chatId, 'team/general')
-  assert.equal(manifest.skipped.length, 1)
-  assert.equal(manifest.skipped[0].pinId, 'p3')
-  assert.equal(manifest.skipped[0].code, 'bad_project')
+  assert.deepEqual(manifest.skipped, [])
   assert.equal(JSON.stringify(manifest).includes(MM_URL + '"'), true)
   assert.equal('pinned' in manifest, false)
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
-  await pending
+  const result = await pending
+  // Пин с недопустимой меткой проекта не выгружается и честно попадает в отчёт.
+  const skipped = result.chats.find(chat => chat.pinId === 'p3')
+  assert.equal(skipped.status, 'skipped')
+  assert.equal(skipped.code, 'bad_project')
 })
 
 test('mcpExport: аргументы renderer игнорируются, manifest собирается из конфига main', async t => {
@@ -449,9 +508,9 @@ test('mcpExport: аргументы renderer игнорируются, manifest 
   const pending = f.invoke('mcp:export', { exportDir: 'C:/evil', depthDays: 1, chats: [{ pinId: 'evil' }] }, ['p9'], 'max')
   const args = f.spawns[0].args
   assert.equal(args[args.indexOf('--out') + 1], exportDir)
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
+  const manifest = sentManifest(f.children[0])
   assert.equal(manifest.exportDir, exportDir)
-  assert.equal(manifest.depthDays, 30)
+  assert.equal(manifest.schemaVersion, 2)
   assert.deepEqual(manifest.chats.map(chat => chat.pinId), ['p1'])
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
   await pending
@@ -533,24 +592,31 @@ test('mcpExport: повторный вызов при активном эксп�
   await pending
 })
 
-test('mcpExport: отчёт моста возвращается как есть, мусорная stderr-строка не ломает отчёт', async t => {
+test('mcpExport: отчёт моста сохраняется, мусорная stderr-строка не ломает отчёт', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-report')) })
   const other = f.openWindow()
   const pending = f.invoke('mcp:export')
   const child = f.children[0]
   const stderr = '{"event":"connector_start","service":"mm"}\nnot-json\n{"event":"connector_done","service":"mm"}\n'
   f.closeChild(child, 'progress noise\n' + JSON.stringify(report) + '\n', stderr)
-  const result = await pending
-  assert.deepEqual(plain(result), report)
-  assert.equal(f.progress.length, 3)
-  assert.deepEqual(f.progress.map(item => item.payload.event), ['connector_start', 'connector_stderr', 'connector_done'])
-  assert.equal(f.progress[1].payload.line, 'not-json')
+  const result = plain(await pending)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.files, report.files)
+  const p1 = result.chats.find(chat => chat.pinId === 'p1')
+  assert.deepEqual(
+    { status: p1.status, code: p1.code, coverage: p1.coverage, count: p1.count },
+    { status: 'ok', code: null, coverage: 'full', count: 3 }
+  )
+  assert.equal(result.errors.length, 0)
+  assert.equal(f.progress.length, 4)
+  assert.deepEqual(f.progress.map(item => item.payload.event), ['export_started', 'connector_start', 'connector_stderr', 'connector_done'])
+  assert.equal(f.progress[2].payload.line, 'not-json')
   assert.ok(f.progress.every(item => item.channel === 'mcp:progress'))
   assert.ok(f.progress.every(item => item.window === f.windows[0]))
   assert.equal(f.progress.some(item => item.window === other), false)
 })
 
-test('mcpCancel: отмена во время сбора MAX завершает выгрузку EXPORT_CANCELLED без моста', async t => {
+test('mcpCancel: отмена во время сбора MAX завершает выгрузку EXPORT_CANCELLED и не собирает дальше', async t => {
   const exportDir = path.join(scratch, 'mcp-ipc-cancel-prefetch')
   fs.mkdirSync(exportDir, { recursive: true })
   t.after(() => fs.rmSync(exportDir, { recursive: true, force: true }))
@@ -562,15 +628,25 @@ test('mcpCancel: отмена во время сбора MAX завершает 
   // Живой случай: замороженная вкладка не отвечает на executeJavaScript, и
   // ребёнка моста ещё нет — отмена обязана снять именно фазу сбора.
   const sender = f.shellSender
-  sender.executeJavaScript = () => new Promise(() => {})
+  let calls = 0
+  sender.executeJavaScript = () => { calls += 1; return new Promise(() => {}) }
   const event = { sender, senderFrame: f.windows[0].webContents.mainFrame }
   const pending = f.callAs('mcp:export', event)
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal(f.invoke('mcp:cancel'), true)
+  // Отмена не запускает новый сбор источника; мост поднимается только чтобы
+  // материализовать отчёт об отмене (P2-04: явная запись EXPORT_CANCELLED).
+  for (let i = 0; i < 20 && !f.children.length; i += 1) await tick()
+  assert.equal(f.children.length, 1, 'отмена доходит до моста с явной пометкой')
+  assert.equal(calls, 2, 'после отмены только кадр cancel, без нового start')
+  const manifest = sentManifest(f.children[0])
+  assert.equal(manifest.chats[0].prefetched.acquisition, 'cancelled')
+  assert.equal(manifest.chats[0].prefetched.code, 'EXPORT_CANCELLED')
+  f.closeChild(f.children[0], '')
   const { value } = await pending
   assert.equal(value.ok, false)
   assert.equal(value.code, 'EXPORT_CANCELLED')
-  assert.equal(f.spawns.length, 0)
+  assert.equal(calls, 2, 'мост не собирает источник повторно')
 })
 
 test('mcpCancel: убивает дерево процесса и возвращает true, без процесса — false', async t => {
@@ -636,6 +712,8 @@ test('P2-04: второе окно не получает прогресс и н�
   assert.equal(foreignCancel.value, false, 'второе окно не отменяет чужой запуск')
   assert.equal(await f.invoke('mcp:cancel'), true, 'владелец отменяет свой запуск')
 
+  await waitChildren(f, 1)
+  f.closeChild(f.children[0], '')
   const { value } = await pending
   assert.equal(value.code, 'EXPORT_CANCELLED')
   assert.equal(f.progress.some(item => item.window === other), false,
@@ -707,22 +785,32 @@ test('P2-04: закрытие окна отменяет свою выгрузк�
   assert.equal(preventedAgain, 0, 'подтверждённое закрытие не блокируется')
 })
 
-test('mcpExport: временный manifest удаляется после успеха и после ошибки', async t => {
+test('mcpExport: manifest идёт в stdin одним JSON и не оставляет временных файлов', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-cleanup')) })
   let pending = f.invoke('mcp:export')
-  const first = f.spawns[0].args[f.spawns[0].args.indexOf('--manifest') + 1]
-  assert.equal(fs.existsSync(first), true)
-  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  const first = f.children[0]
+  assert.equal(f.spawns[0].args[f.spawns[0].args.indexOf('--manifest') + 1], '-')
+  const firstText = sentManifestText(first)
+  assert.notEqual(firstText, '')
+  const firstManifest = JSON.parse(firstText)
+  assert.equal(firstManifest.schemaVersion, 2)
+  assert.match(firstManifest.runId, /^[0-9a-f]{32}$/)
+  assert.ok(Number.isSafeInteger(firstManifest.cutoffMs))
+  assert.equal(firstManifest.chats.length, 1)
+  assert.equal('pinned' in firstManifest, false)
+  // P2-12: временного каталога manifest больше нет — ни до, ни после запуска.
+  assert.equal(fs.existsSync(f.manifestDir()), false, 'временный manifest не создаётся')
+  f.closeChild(first, JSON.stringify(report) + '\n')
   await pending
-  assert.equal(fs.existsSync(first), false)
-  assert.deepEqual(fs.readdirSync(f.manifestDir()), [])
+  assert.equal(fs.existsSync(f.manifestDir()), false)
   pending = f.invoke('mcp:export')
-  const second = f.spawns[1].args[f.spawns[1].args.indexOf('--manifest') + 1]
-  f.closeChild(f.children[1], '')
+  const second = f.children[1]
+  assert.equal(sentManifest(second).chats.length, 1, 'второй запуск тоже несёт manifest в stdin')
+  f.closeChild(second, '')
   const failed = await pending
-  assert.equal(failed.code, 'EXPORT_FAILED')
-  assert.equal(fs.existsSync(second), false)
-  assert.deepEqual(fs.readdirSync(f.manifestDir()), [])
+  assert.equal(failed.ok, false)
+  assert.equal(failed.errors[0].code, 'EXPORT_FAILED')
+  assert.equal(fs.existsSync(f.manifestDir()), false, 'после ошибки файлов не осталось')
 })
 
 test('mcpExport: ровно один spawn на экспорт', async t => {
@@ -743,10 +831,11 @@ test('mcpExport: таймаут экспорта убивает дерево и 
   timer.fn()
   const result = await pending
   assert.equal(result.ok, false)
-  assert.equal(result.code, 'EXPORT_TIMEOUT')
+  assert.equal(result.errors[0].code, 'EXPORT_TIMEOUT')
+  assert.equal(result.chats[0].code, 'EXPORT_TIMEOUT')
   assert.equal(child.killed, true)
   assert.equal(f.spawns.filter(spawn => spawn.command === 'taskkill').length, 1)
-  assert.deepEqual(fs.readdirSync(f.manifestDir()), [])
+  assert.equal(fs.existsSync(f.manifestDir()), false)
 })
 
 test('mcpConnectorStatus: установленный коннектор из реестра, отсутствующий и невалидный сервис', async t => {
@@ -1092,42 +1181,36 @@ test('mcp IPC: каналы коннекторов отвергают чужой
   assert.equal(f.dialogState.calls.length, 0)
 })
 
-// --- M9-R2 D5: manifest не переживает выход из приложения ---
+// --- P2-12: manifest живёт только в stdin и не переживает запуск ---
 
-test('manifest: зарегистрирован will-quit, вызов обработчика удаляет активный manifest', async t => {
+test('manifest: запуск не создаёт файлов и не трогает чужой каталог манифестов', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-quit')) })
-  const pending = f.invoke('mcp:export')
-  const manifestPath = f.spawns[0].args[f.spawns[0].args.indexOf('--manifest') + 1]
-  assert.equal(fs.existsSync(manifestPath), true)
-  const quit = f.appHandlers.get('will-quit') || []
-  assert.ok(quit.length >= 1, 'will-quit не зарегистрирован')
-  assert.ok((f.appHandlers.get('before-quit') || []).length >= 1, 'before-quit не зарегистрирован')
-  quit[0]()
-  assert.equal(fs.existsSync(manifestPath), false, 'will-quit должен удалить manifest')
-  // повторный вызов безопасен
-  quit[0]()
-  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
-  await pending
-  assert.deepEqual(fs.readdirSync(f.manifestDir()), [])
-})
-
-test('manifest: при первом экспорте удаляются остатки старше 24 часов', async t => {
-  const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-sweep')) })
+  // Старый каталог с «просроченным» и чужим файлом: main больше не пишет
+  // manifest на диск и не должен удалять то, что создано не им.
   fs.mkdirSync(f.manifestDir(), { recursive: true })
   const stale = path.join(f.manifestDir(), 'chathub-manifest-1111-aaaa.json')
-  const fresh = path.join(f.manifestDir(), 'chathub-manifest-2222-bbbb.json')
   const foreign = path.join(f.manifestDir(), 'notes.txt')
   fs.writeFileSync(stale, '{}')
-  fs.writeFileSync(fresh, '{}')
   fs.writeFileSync(foreign, 'x')
   const old = new Date(Date.now() - 25 * 60 * 60 * 1000)
   fs.utimesSync(stale, old, old)
   const pending = f.invoke('mcp:export')
-  assert.equal(fs.existsSync(stale), false, 'старый manifest должен быть удалён')
-  assert.equal(fs.existsSync(fresh), true, 'свежий manifest не трогаем')
-  assert.equal(fs.existsSync(foreign), true, 'чужие файлы не трогаем')
-  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  const child = f.children[0]
+  assert.equal(f.spawns[0].args[f.spawns[0].args.indexOf('--manifest') + 1], '-')
+  assert.equal(sentManifest(child).schemaVersion, 2)
+  assert.equal(fs.readFileSync(stale, 'utf8'), '{}', 'старый чужой файл не удаляется')
+  assert.equal(fs.existsSync(foreign), true, 'посторонний файл не удаляется')
+  // Обработчики выхода не должны удалять этот каталог: собственного manifest нет.
+  for (const [name, handlers] of f.appHandlers) {
+    if (!/quit/i.test(name)) continue
+    for (const handler of handlers) handler()
+  }
+  assert.equal(fs.readFileSync(stale, 'utf8'), '{}')
+  assert.equal(fs.existsSync(foreign), true)
+  f.closeChild(child, JSON.stringify(report) + '\n')
   await pending
+  assert.equal(fs.existsSync(stale), true)
+  assert.equal(fs.existsSync(foreign), true)
 })
 
 // --- M9-R2 D6: порядок taskkill /T до child.kill ---
@@ -1147,12 +1230,11 @@ test('killTree: taskkill дерева вызывается раньше child.ki
   await pending
 })
 
-// --- M9-R3 F4: уборка manifest при каждом экспорте и живучий taskkill ---
+// --- P2-12: каждый экспорт использует stdin, старый каталог не чистится ---
 
-test('manifest: уборка идёт при каждом экспорте и удаляет старше часа', async t => {
+test('manifest: каждый экспорт идёт через stdin и не убирает чужие файлы', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-sweep2')) })
   fs.mkdirSync(f.manifestDir(), { recursive: true })
-  // 2 часа: старше нового порога в час, но младше прежних суток.
   const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
   const stale1 = path.join(f.manifestDir(), 'chathub-manifest-1111-aaaa.json')
   const fresh = path.join(f.manifestDir(), 'chathub-manifest-2222-bbbb.json')
@@ -1161,18 +1243,21 @@ test('manifest: уборка идёт при каждом экспорте и у
   fs.utimesSync(stale1, old, old)
 
   let pending = f.invoke('mcp:export')
-  assert.equal(fs.existsSync(stale1), false, 'manifest старше часа удаляется при первом экспорте')
-  assert.equal(fs.existsSync(fresh), true, 'свежий manifest не трогаем')
+  assert.equal(f.spawns[0].args[f.spawns[0].args.indexOf('--manifest') + 1], '-')
+  assert.equal(sentManifest(f.children[0]).schemaVersion, 2)
+  assert.equal(fs.existsSync(stale1), true, 'старый файл не удаляется: main его не создавал')
+  assert.equal(fs.existsSync(fresh), true, 'свежий файл не трогаем')
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
   await pending
 
-  // Второй экспорт обязан убрать новый старый файл: sweep не одноразовый.
+  // Второй экспорт тоже не создаёт manifest на диске и не трогает каталог.
   const stale2 = path.join(f.manifestDir(), 'chathub-manifest-3333-cccc.json')
   fs.writeFileSync(stale2, '{}')
   fs.utimesSync(stale2, old, old)
   pending = f.invoke('mcp:export')
-  assert.equal(fs.existsSync(stale2), false, 'второй экспорт тоже убирает старые manifest')
-  assert.equal(fs.existsSync(fresh), true, 'свежий manifest не трогаем и на втором проходе')
+  assert.equal(f.children[1].stdin.ended, true, 'второй запуск тоже получил manifest через stdin')
+  assert.equal(fs.existsSync(stale2), true)
+  assert.equal(fs.existsSync(fresh), true)
   f.closeChild(f.children[1], JSON.stringify(report) + '\n')
   await pending
 })
@@ -1197,11 +1282,102 @@ test('taskkill: ошибка спавна не роняет отмену экс�
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
-function maxPrefetchedPayload(pinId, messages, extra = {}) {
-  return JSON.stringify({
-    chats: [{ pinId, status: 'ok', code: null, coverage: 'window', messages, ...extra }],
-    restored: true
-  })
+// P2-12/P2-10: MAX и TG собираются кадрами start/poll через window-функцию.
+// Тест разбирает настоящий запрос каждого кадра и отвечает в том же протоколе.
+function wireRequest(code, name) {
+  const prefix = 'window.' + name + '('
+  assert.equal(String(code).startsWith(prefix), true, 'вызов должен идти через window.' + name + ': ' + String(code).slice(0, 120))
+  return JSON.parse(code.slice(prefix.length, -1))
+}
+
+function maxObservation(message) {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(String(message.timestamp || ''))
+  return {
+    text: String(message.text == null ? '' : message.text),
+    author: String(message.author == null ? '' : message.author),
+    date: match ? match[1] : null,
+    time: message.dayOnly === true || !match ? null : match[2],
+    dayOnly: message.dayOnly === true
+  }
+}
+
+function maxPresentation(message) {
+  return {
+    service: 'max', chatId: '777', messageId: '', author: '', timestamp: null, dayOnly: false, text: '', links: [],
+    ...message
+  }
+}
+
+function maxWireReply(request, options = {}) {
+  const base = { runId: request.runId, generation: request.generation, cutoffMs: request.cutoffMs }
+  if (request.action === 'cancel') return JSON.stringify({ ...base, cancelled: true })
+  if (request.action === 'start') {
+    const messages = (options.messages || []).map(maxPresentation)
+    return JSON.stringify({ ...base, batch: {
+      seq: 1,
+      messages,
+      observationWindow: {
+        index: 0, position: null, positionKind: 'unknown',
+        messages: messages.map(maxObservation),
+        excludedAfterCutoff: 0, originalOrderingIncomplete: false, unsupportedFields: false
+      },
+      overlapEvidence: []
+    } })
+  }
+  return JSON.stringify({ ...base, result: {
+    status: options.status || 'ok',
+    acquisition: options.acquisition || 'complete',
+    code: options.code || null,
+    reasons: options.reasons || ['MAX_SOURCE_COMPLETENESS_UNPROVEN'],
+    counts: options.counts || { saved: (options.messages || []).length, excludedAfterCutoff: 0, uncertainTimestamp: 0 },
+    ...(options.notes ? { notes: options.notes } : {}),
+    ...(options.diag ? { diag: options.diag } : {}),
+    ...(options.detail ? { detail: options.detail } : {})
+  } })
+}
+
+function maxResponder(options) {
+  return async code => {
+    const request = wireRequest(code, '__chatHubCollectMaxHistory')
+    assert.equal(request.chats.length, 1, 'host boundary: один MAX-пин на кадр')
+    return maxWireReply(request, typeof options === 'function' ? options(request) : options)
+  }
+}
+
+function tgWireReply(request, options = {}) {
+  const base = { runId: request.runId, cutoffMs: request.cutoffMs }
+  if (request.action === 'cancel') return JSON.stringify({ ...base, cancelled: true })
+  if (request.action === 'start') {
+    if (options.error) return JSON.stringify({ ...base, error: options.error })
+    return JSON.stringify({ ...base, batch: { seq: 1, messages: options.messages || [] } })
+  }
+  return JSON.stringify({ ...base, result: {
+    acquisition: options.acquisition || 'complete',
+    code: options.code || null,
+    reasons: options.reasons || ['SOURCE_PARTIAL'],
+    counts: options.counts || { emitted: (options.messages || []).length, undated: 0, excludedAfterCutoff: 0 },
+    dimensions: options.dimensions || { messages: 'partial', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' }
+  } })
+}
+
+function tgResponder(options) {
+  return async code => {
+    const request = wireRequest(code, '__chatHubCollectTelegramHistory')
+    assert.equal(request.chats.length, 1, 'host boundary: один TG-пин на кадр')
+    assert.equal(request.hostBatch, true)
+    assert.ok(Number.isSafeInteger(request.cutoffMs), 'TG-запрос несёт общий cutoff')
+    return tgWireReply(request, typeof options === 'function' ? options(request) : options)
+  }
+}
+
+async function waitChildren(f, count) {
+  for (let i = 0; i < 400 && f.children.length < count; i += 1) await tick()
+  assert.ok(f.children.length >= count, 'ожидалось запусков моста: ' + count + ', получено: ' + f.children.length)
+}
+
+function prefetchEvents(f, service) {
+  return f.progress.map(item => progressShape(plain(item.payload)))
+    .filter(event => event.event === 'prefetch_progress' && event.service === service)
 }
 
 test('mcpExport: MAX-чаты собираются через окно-оболочку и попадают в manifest как prefetched', async t => {
@@ -1212,44 +1388,44 @@ test('mcpExport: MAX-чаты собираются через окно-обол�
   ]
   const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
   const calls = []
-  // Строгий мок окна: main обязан звать сбор через window. Любая другая строка —
-  // дефект вызова, в живом Electron это TypeError (undefined is not a function).
-  f.shellEvent.sender.executeJavaScript = async code => {
-    calls.push(code)
-    if (!/^window\.__chatHubCollectMaxHistory\(/.test(code)) {
-      throw new Error('сбор MAX вызван не через window: ' + code)
-    }
-    return maxPrefetchedPayload('pmax', [{
-      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
-      timestamp: '2026-11-22T10:00:00+07:00', text: 'из окна ChatHub', links: []
-    }], {
-      // DOM-диагностика чтения едет в manifest вместе с prefetched-чатом.
-      diag: {
-        roots: 1, capsuleCount: 2, capsuleSamples: ['19 ноября 2026', 'Сегодня'],
-        wrapperCount: 2, metaCount: 2, metaSamples: ['10:05', '11:30'],
-        historyClasses: ['history', 'history--withBottomMargin']
-      }
-    })
+  const diag = {
+    roots: 1, capsuleCount: 2, capsuleSamples: ['19 ноября 2026', 'Сегодня'],
+    wrapperCount: 2, metaCount: 2, metaSamples: ['10:05', '11:30'],
+    historyClasses: ['history', 'history--withBottomMargin']
   }
+  const answer = maxResponder({
+    messages: [{
+      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'из окна ChatHub', links: []
+    }],
+    diag
+  })
+  f.shellEvent.sender.executeJavaScript = async code => { calls.push(code); return answer(code) }
   const pending = f.invoke('mcp:export')
-  await tick()
-  assert.equal(calls.length, 1, 'сбор MAX должен идти одним вызовом окна')
-  assert.match(calls[0], /window\.__chatHubCollectMaxHistory\(/)
-  assert.equal(calls[0].includes('pmax'), true)
-  assert.equal(calls[0].includes('pmm'), false, 'в запрос сбора попадают только MAX-чаты')
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  const maxChat = manifest.chats.find(item => item.pinId === 'pmax')
-  const mmChat = manifest.chats.find(item => item.pinId === 'pmm')
+  await waitChildren(f, 1)
+  // Сбор идёт кадрами start/poll; каждый кадр адресован ровно одному MAX-пину.
+  assert.equal(calls.length >= 2, true, 'сбор MAX идёт кадрами, а не одним пакетом')
+  for (const code of calls) {
+    assert.equal(code.startsWith('window.__chatHubCollectMaxHistory('), true)
+    assert.equal(code.includes('pmax'), true)
+    assert.equal(code.includes('pmm'), false, 'в запрос сбора попадают только MAX-чаты')
+  }
+  const maxChat = sentManifest(f.children[0]).chats[0]
+  assert.equal(maxChat.pinId, 'pmax')
   assert.equal(maxChat.prefetched.status, 'ok')
-  assert.equal(maxChat.prefetched.coverage, 'window')
+  // MAX-DOM не доказывает EOF: покрытие всегда truncated, причина названа.
+  assert.equal(maxChat.prefetched.coverage, 'truncated')
   assert.equal(maxChat.prefetched.code, null)
   assert.deepEqual(maxChat.prefetched.messages.map(item => item.text), ['из окна ChatHub'])
   // DOM-диагностика не теряется на пути renderer → main → manifest.
   assert.equal(maxChat.prefetched.diag.capsuleCount, 2)
   assert.deepEqual(maxChat.prefetched.diag.capsuleSamples, ['19 ноября 2026', 'Сегодня'])
-  assert.equal('prefetched' in mmChat, false, 'каналы кроме MAX не трогаем')
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  await waitChildren(f, 2)
+  const mmChat = sentManifest(f.children[1]).chats[0]
+  assert.equal(mmChat.pinId, 'pmm')
+  assert.equal('prefetched' in mmChat, false, 'каналы кроме MAX не трогаем')
+  f.closeChild(f.children[1], JSON.stringify(report) + '\n')
   await pending
 })
 
@@ -1258,22 +1434,29 @@ test('mcpExport: MAX coverage и граница глубины доходят и
   const pins = [{ id: 'pmax', serviceId: 'max', url: MAX_URL, title: 'MAX чат', mcpProject: '14544' }]
   const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
   let request = null
+  const answer = maxResponder({
+    messages: [{
+      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'окно глубины', links: []
+    }]
+  })
   f.shellEvent.sender.executeJavaScript = async code => {
-    request = JSON.parse(code.slice(code.indexOf('(') + 1, code.lastIndexOf(')')))
-    return JSON.stringify({
-      chats: [{ pinId: 'pmax', status: 'ok', code: null, coverage: 'full', messages: [] }],
-      restored: true
-    })
+    const parsed = wireRequest(code, '__chatHubCollectMaxHistory')
+    if (parsed.action === 'start') request = parsed
+    return answer(code)
   }
   const pending = f.invoke('mcp:export')
-  await tick()
+  await waitChildren(f, 1)
   // Глубина прокрутки та же, что у моста: 30 дней из конфига.
   assert.ok(Number.isFinite(request.windowStartMs), 'запрос несёт windowStartMs')
   assert.ok(Math.abs(Date.now() - 30 * 24 * 60 * 60 * 1000 - request.windowStartMs) < 60000,
     'граница глубины — 30 дней от текущего момента')
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  assert.equal(manifest.chats.find(item => item.pinId === 'pmax').prefetched.coverage, 'full')
+  assert.ok(Number.isSafeInteger(request.cutoffMs), 'у запуска общий cutoff')
+  const maxChat = sentManifest(f.children[0]).chats[0]
+  // Собранное окно доезжает до manifest; «full» MAX не выдаёт.
+  assert.equal(maxChat.prefetched.coverage, 'truncated')
+  assert.equal(maxChat.prefetched.acquisition, 'complete')
+  assert.deepEqual(maxChat.prefetched.messages.map(item => item.text), ['окно глубины'])
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
   await pending
 })
@@ -1287,17 +1470,18 @@ test('mcpExport: падение сбора MAX не мешает MM и даёт 
   const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
   f.shellEvent.sender.executeJavaScript = async () => { throw new Error('renderer недоступен') }
   const pending = f.invoke('mcp:export')
-  await tick()
-  assert.equal(f.spawns.length, 1, 'мост должен запуститься несмотря на сбой сбора MAX')
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  const maxChat = manifest.chats.find(item => item.pinId === 'pmax')
-  const mmChat = manifest.chats.find(item => item.pinId === 'pmm')
+  await waitChildren(f, 1)
+  const maxChat = sentManifest(f.children[0]).chats[0]
+  assert.equal(maxChat.pinId, 'pmax')
   assert.equal(maxChat.prefetched.status, 'error')
   assert.equal(maxChat.prefetched.code, 'MAX_COLLECT_FAILED')
   assert.deepEqual(maxChat.prefetched.messages, [])
-  assert.equal('prefetched' in mmChat, false)
-  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  f.closeChild(f.children[0], '')
+  await waitChildren(f, 2)
+  const mmChat = sentManifest(f.children[1]).chats[0]
+  assert.equal(mmChat.pinId, 'pmm')
+  assert.equal('prefetched' in mmChat, false, 'MM не получает prefetched от MAX')
+  f.closeChild(f.children[1], '')
   await pending
 })
 
@@ -1307,35 +1491,59 @@ test('mcpExport: host-level MAX watchdog releases a hung pin, advances progress,
     { id: 'pmax1', serviceId: 'max', url: 'https://web.max.ru/1', title: 'Зависший MAX', mcpProject: '14544' },
     { id: 'pmax2', serviceId: 'max', url: 'https://web.max.ru/2', title: 'Следующий MAX', mcpProject: '14544' }
   ]
-  const f = fixture(t, { timerScale: 20, config: exportConfig(exportDir, { pinned: pins }) })
+  // Записываем таймеры: watchdog MAX равен 65 с, его надо сработать вручную.
+  const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
   const calls = []
+  const answer = maxResponder(request => request.chats[0].pinId === 'pmax2' ? {
+    messages: [{
+      service: 'max', chatId: '2', messageId: 'max:/2:0', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'второй MAX', links: []
+    }]
+  } : {})
   f.shellEvent.sender.executeJavaScript = code => {
     calls.push(code)
-    const request = JSON.parse(code.slice(code.indexOf('(') + 1, code.lastIndexOf(')')))
-    assert.equal(request.chats.length, 1, 'host boundary must issue one renderer call per MAX pin')
-    if (request.chats[0].pinId === 'pmax1') return new Promise(() => {})
-    return maxPrefetchedPayload('pmax2', [], { coverage: 'window' })
+    const request = wireRequest(code, '__chatHubCollectMaxHistory')
+    if (request.action === 'start' && request.chats[0].pinId === 'pmax1') return new Promise(() => {})
+    return answer(code)
   }
   const pending = f.invoke('mcp:export')
-  await new Promise(resolve => setTimeout(resolve, 100))
-  assert.equal(calls.length, 2, 'the second pin must run after the first host call times out')
-  assert.equal(f.progress.length, 2)
-  assert.deepEqual(f.progress.map(item => progressShape(plain(item.payload))), [
+  for (let i = 0; i < 50 && !calls.some(code => wireRequest(code, '__chatHubCollectMaxHistory').action === 'start'); i += 1) await tick()
+  const hostTimer = f.timers.find(item => item.ms === 65000)
+  assert.ok(hostTimer, 'watchdog host-вызова MAX не зарегистрирован')
+  hostTimer.fn()
+  // v2 идёт пакетами по одному чату: первый пин завершается ошибкой, его мост
+  // стартует; второй пин собирается уже в следующем пакете.
+  await waitChildren(f, 1)
+  assert.deepEqual(calls.map(code => {
+    const request = wireRequest(code, '__chatHubCollectMaxHistory')
+    return request.chats[0].pinId + ':' + request.action
+  }), ['pmax1:start', 'pmax1:cancel'])
+  assert.deepEqual(prefetchEvents(f, 'max'), [
+    { event: 'prefetch_progress', service: 'max', pinId: 'pmax1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший MAX' }
+  ])
+  const first = sentManifest(f.children[0])
+  assert.equal(first.chats[0].pinId, 'pmax1')
+  assert.equal(first.chats[0].prefetched.status, 'error')
+  assert.equal(first.chats[0].prefetched.code, 'MAX_HOST_TIMEOUT')
+  assert.equal(first.chats[0].prefetched.coverage, 'truncated')
+  assert.equal(first.chats[0].prefetched.detail.phase, 'host_execute')
+  assert.ok(first.maxNotes.some(note => note.includes('Зависший MAX') && note.includes('host_execute')))
+  f.closeChild(f.children[0], JSON.stringify(chatReport('pmax1', 'max')) + '\n')
+  await waitChildren(f, 2)
+  // Второй пин стартовал после исхода первого; назад к первому не возвращаемся.
+  assert.deepEqual(calls.map(code => {
+    const request = wireRequest(code, '__chatHubCollectMaxHistory')
+    return request.chats[0].pinId + ':' + request.action
+  }), ['pmax1:start', 'pmax1:cancel', 'pmax2:start', 'pmax2:poll'])
+  assert.deepEqual(prefetchEvents(f, 'max'), [
     { event: 'prefetch_progress', service: 'max', pinId: 'pmax1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший MAX' },
     { event: 'prefetch_progress', service: 'max', pinId: 'pmax2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: 'Следующий MAX' }
   ])
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  const first = manifest.chats.find(item => item.pinId === 'pmax1')
-  const second = manifest.chats.find(item => item.pinId === 'pmax2')
-  assert.equal(first.prefetched.status, 'error')
-  assert.equal(first.prefetched.code, 'MAX_CHAT_TIMEOUT')
-  assert.equal(first.prefetched.coverage, 'window')
-  assert.equal(first.prefetched.detail.phase, 'host_execute')
-  assert.equal(second.prefetched.status, 'ok')
-  assert.equal(second.prefetched.coverage, 'window')
-  assert.ok(manifest.maxNotes.some(note => note.includes('Зависший MAX') && note.includes('host_execute')))
-  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  const second = sentManifest(f.children[1])
+  assert.equal(second.chats[0].pinId, 'pmax2')
+  assert.equal(second.chats[0].prefetched.status, 'ok')
+  assert.deepEqual(second.chats[0].prefetched.messages.map(item => item.text), ['второй MAX'])
+  f.closeChild(f.children[1], JSON.stringify(chatReport('pmax2', 'max')) + '\n')
   const result = await pending
   assert.equal(result.ok, true)
 })
@@ -1346,42 +1554,59 @@ test('mcpExport: host-level Telegram watchdog isolates pins, aggregates progress
     { id: 'ptg1', serviceId: 'tg', url: 'https://web.telegram.org/k/#-1001', title: 'Зависший Telegram', mcpProject: '14544' },
     { id: 'ptg2', serviceId: 'tg', url: 'https://web.telegram.org/k/#-1002', title: 'Следующий Telegram', mcpProject: '14544' }
   ]
-  const f = fixture(t, { timerScale: 20, config: exportConfig(exportDir, { pinned: pins }) })
+  const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
   const calls = []
+  const answer = tgResponder(request => request.chats[0].pinId === 'ptg2' ? {
+    messages: [{
+      service: 'tg', chatId: '-1002', messageId: 'tg:1002:1', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', text: 'второй TG'
+    }]
+  } : {})
   f.shellEvent.sender.executeJavaScript = code => {
     calls.push(code)
-    const request = JSON.parse(code.slice(code.indexOf('(') + 1, code.lastIndexOf(')')))
-    assert.equal(request.chats.length, 1, 'host boundary must issue one renderer call per Telegram pin')
-    assert.equal(request.hostBatch, true)
-    assert.equal(Number.isFinite(request.windowStartMs), true)
-    assert.equal(request.chatTimeoutMs, 30000)
-    if (request.chats[0].pinId === 'ptg1') return new Promise(() => {})
-    return JSON.stringify({
-      chats: [{ pinId: 'ptg2', status: 'ok', code: null, coverage: 'truncated', messages: [] }],
-      notes: ['TG: глубина не подтверждена']
-    })
+    const request = wireRequest(code, '__chatHubCollectTelegramHistory')
+    if (request.action === 'start' && request.chats[0].pinId === 'ptg1') return new Promise(() => {})
+    return answer(code)
   }
   const pending = f.invoke('mcp:export')
-  await new Promise(resolve => setTimeout(resolve, 100))
-  assert.equal(calls.length, 2, 'the second Telegram pin must start after the first host call times out')
-  assert.equal(f.spawns.length, 1, 'the bridge starts only after all Telegram pins have outcomes')
-  assert.deepEqual(f.progress.map(item => progressShape(plain(item.payload))), [
+  for (let i = 0; i < 50 && !calls.some(code => wireRequest(code, '__chatHubCollectTelegramHistory').action === 'start'); i += 1) await tick()
+  // Бюджет старта: 30 с сбора + 25 с готовности peer.
+  const hostTimer = f.timers.find(item => item.ms === 55000)
+  assert.ok(hostTimer, 'watchdog host-вызова Telegram не зарегистрирован')
+  hostTimer.fn()
+  await waitChildren(f, 1)
+  assert.deepEqual(calls.map(code => {
+    const request = wireRequest(code, '__chatHubCollectTelegramHistory')
+    return request.chats[0].pinId + ':' + request.action
+  }), ['ptg1:start', 'ptg1:cancel'])
+  assert.deepEqual(prefetchEvents(f, 'tg'), [
+    { event: 'prefetch_progress', service: 'tg', pinId: 'ptg1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший Telegram' }
+  ])
+  const firstManifest = sentManifest(f.children[0])
+  const first = firstManifest.chats[0]
+  assert.equal(first.pinId, 'ptg1')
+  assert.equal(first.prefetched.status, 'error')
+  assert.equal(first.prefetched.code, 'TG_HOST_TIMEOUT')
+  assert.equal(first.prefetched.coverage, 'truncated')
+  assert.equal(first.prefetched.detail.phase, 'host_execute')
+  assert.deepEqual(first.prefetched.messages, [])
+  assert.ok(firstManifest.maxNotes.some(note => note.includes('Зависший Telegram') && note.includes('host_execute')))
+  f.closeChild(f.children[0], JSON.stringify(chatReport('ptg1', 'tg')) + '\n')
+  await waitChildren(f, 2)
+  assert.deepEqual(calls.map(code => {
+    const request = wireRequest(code, '__chatHubCollectTelegramHistory')
+    return request.chats[0].pinId + ':' + request.action
+  }), ['ptg1:start', 'ptg1:cancel', 'ptg2:start', 'ptg2:poll'])
+  assert.deepEqual(prefetchEvents(f, 'tg'), [
     { event: 'prefetch_progress', service: 'tg', pinId: 'ptg1', done: 1, total: 2, ok: 0, skipped: 0, errors: 1, current: 'Зависший Telegram' },
     { event: 'prefetch_progress', service: 'tg', pinId: 'ptg2', done: 2, total: 2, ok: 1, skipped: 0, errors: 1, current: 'Следующий Telegram' }
   ])
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  const first = manifest.chats.find(item => item.pinId === 'ptg1')
-  const second = manifest.chats.find(item => item.pinId === 'ptg2')
-  assert.deepEqual(first.prefetched, {
-    messages: [], coverage: 'window', status: 'error', code: 'TG_CHAT_TIMEOUT',
-    detail: { phase: 'host_execute' }
-  })
-  assert.deepEqual(second.prefetched, {
-    messages: [], coverage: 'truncated', status: 'ok', code: null
-  })
-  assert.deepEqual(manifest.maxNotes, ['TG: глубина не подтверждена', 'TG: пин «Зависший Telegram»: TG_CHAT_TIMEOUT (phase host_execute)'])
-  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  const second = sentManifest(f.children[1]).chats[0]
+  assert.equal(second.pinId, 'ptg2')
+  assert.equal(second.prefetched.status, 'ok')
+  assert.equal(second.prefetched.code, 'SOURCE_PARTIAL')
+  assert.deepEqual(second.prefetched.messages.map(item => item.text), ['второй TG'])
+  f.closeChild(f.children[1], JSON.stringify(chatReport('ptg2', 'tg')) + '\n')
   assert.equal((await pending).ok, true)
 })
 
@@ -1396,17 +1621,26 @@ function ydxPins() {
   ]
 }
 
-function ydxReport() {
+// v2 запускает мост на каждый чат: фейковый отчёт тоже адресован одному чату.
+function ydxOnlyReport() {
   return {
     ok: false,
     exportedAt: '2026-11-23T13:00:00+07:00',
-    files: [{ project: '14544', path: 'C:/exports/14544_23112026.md', count: 2 }],
-    chats: [
-      { pinId: 'py', service: 'ydx', status: 'error', code: 'TOKEN_MISSING', coverage: null, count: 0, undated: 0 },
-      { pinId: 'pmm', service: 'mm', status: 'ok', code: null, coverage: 'full', count: 2, undated: 0 }
-    ],
+    files: [],
+    chats: [{ pinId: 'py', service: 'ydx', status: 'error', code: 'TOKEN_MISSING', coverage: null, count: 0, undated: 0 }],
     truncated: false,
     errors: [{ code: 'TOKEN_MISSING', message: 'токен Яндекса не передан' }]
+  }
+}
+
+function mmOnlyReport() {
+  return {
+    ok: true,
+    exportedAt: '2026-11-23T13:00:00+07:00',
+    files: [],
+    chats: [{ pinId: 'pmm', service: 'mm', status: 'ok', code: null, coverage: 'full', count: 2, undated: 0 }],
+    truncated: false,
+    errors: []
   }
 }
 
@@ -1414,18 +1648,18 @@ test('mcpExport: ydx без токена не блокирует MM, токен�
   const exportDir = path.join(scratch, 'mcp-ipc-ydx-no-token')
   const f = fixture(t, { config: exportConfig(exportDir, { pinned: ydxPins() }) })
   const pending = f.invoke('mcp:export')
-  await tick()
-  assert.equal(f.spawns.length, 1, 'мост запускается, MM продолжается')
-  const [spawn] = f.spawns
-  assert.equal('CHATHUB_YDX_TOKEN' in spawn.options.env, false, 'без токена env моста чист')
-  assert.equal(spawn.args.some(arg => String(arg).includes('yandex-telemost-oauth-token')), false)
-  const manifestText = fs.readFileSync(spawn.args[spawn.args.indexOf('--manifest') + 1], 'utf8')
-  const manifest = JSON.parse(manifestText)
-  assert.deepEqual(manifest.chats.map(chat => chat.service), ['ydx', 'mm'])
-  assert.equal(manifest.chats[0].title, 'Портал-Юг')
-  assert.equal(manifestText.includes('CHATHUB_YDX_TOKEN'), false)
-  assert.equal(manifestText.includes('oauth'), false)
-  f.closeChild(f.children[0], JSON.stringify(ydxReport()) + '\n')
+  await waitChildren(f, 1)
+  for (const spawn of f.spawns) assert.equal('CHATHUB_YDX_TOKEN' in spawn.options.env, false, 'без токена env моста чист')
+  const ydxManifest = sentManifest(f.children[0])
+  assert.deepEqual(ydxManifest.chats.map(chat => chat.service), ['ydx'])
+  assert.equal(ydxManifest.chats[0].title, 'Портал-Юг')
+  assert.equal(sentManifestText(f.children[0]).includes('CHATHUB_YDX_TOKEN'), false)
+  assert.equal(sentManifestText(f.children[0]).includes('oauth'), false)
+  f.closeChild(f.children[0], JSON.stringify(ydxOnlyReport()) + '\n')
+  await waitChildren(f, 2)
+  const mmManifest = sentManifest(f.children[1])
+  assert.deepEqual(mmManifest.chats.map(chat => chat.service), ['mm'])
+  f.closeChild(f.children[1], JSON.stringify(mmOnlyReport()) + '\n')
   const result = await pending
   assert.equal(result.chats.find(chat => chat.service === 'ydx').code, 'TOKEN_MISSING')
   assert.equal(result.chats.find(chat => chat.service === 'mm').status, 'ok', 'MM выгружен несмотря на ydx')
@@ -1436,23 +1670,26 @@ test('mcpExport: токен Яндекса передаётся мосту то�
   const exportDir = path.join(scratch, 'mcp-ipc-ydx-token')
   const f = fixture(t, { config: exportConfig(exportDir, { pinned: ydxPins() }), yandexToken: YDX_TOKEN })
   const pending = f.invoke('mcp:export')
-  await tick()
-  assert.equal(f.spawns.length, 1)
-  const [spawn] = f.spawns
-  assert.equal(spawn.options.env.CHATHUB_YDX_TOKEN, YDX_TOKEN, 'токен доходит до моста через env')
-  assert.equal(spawn.args.some(arg => String(arg).includes(YDX_TOKEN)), false, 'в аргументах токена нет')
-  const manifestPath = spawn.args[spawn.args.indexOf('--manifest') + 1]
-  const manifestText = fs.readFileSync(manifestPath, 'utf8')
+  await waitChildren(f, 1)
+  assert.equal(f.spawns[0].options.env.CHATHUB_YDX_TOKEN, YDX_TOKEN, 'токен доходит до моста через env')
+  assert.equal(f.spawns[0].args.some(arg => String(arg).includes(YDX_TOKEN)), false, 'в аргументах токена нет')
+  const manifestText = sentManifestText(f.children[0])
   assert.equal(manifestText.includes(YDX_TOKEN), false, 'в manifest токена нет')
   assert.equal(manifestText.includes('CHATHUB_YDX_TOKEN'), false)
   // Проверка вызова SecretStore: только чтение секрета по имени, без вывода значения.
   assert.equal(f.execState.calls.length, 1)
   assert.equal(f.execState.calls[0].args[0], '-NoProfile')
   assert.equal(f.execState.calls[0].args.includes('-Command'), true)
-  f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  f.closeChild(f.children[0], JSON.stringify(ydxOnlyReport()) + '\n')
+  await waitChildren(f, 2)
+  // Каждый чат v2 получает свой запуск моста; ydx-пакет несёт токен только в env.
+  assert.equal('CHATHUB_YDX_TOKEN' in f.spawns[1].options.env, false, 'MM-пакет токен не наследует')
+  assert.equal(sentManifestText(f.children[1]).includes(YDX_TOKEN), false)
+  f.closeChild(f.children[1], JSON.stringify(mmOnlyReport()) + '\n')
   const result = await pending
   assert.equal(JSON.stringify(result).includes(YDX_TOKEN), false, 'в отчёте токена нет')
-  assert.equal(JSON.stringify(plain(result)), JSON.stringify(report))
+  assert.equal(result.chats.find(chat => chat.service === 'ydx').code, 'TOKEN_MISSING')
+  assert.equal(result.chats.find(chat => chat.service === 'mm').status, 'ok')
 })
 
 test('mcpExport: без ydx-чатов SecretStore не читается вовсе', async t => {
@@ -1484,27 +1721,30 @@ test('mcpExport: окно принимает только window.__chatHubCollec
   ]
   const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
   const calls = []
+  const answer = maxResponder({
+    messages: [{
+      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'из окна ChatHub', links: []
+    }]
+  })
   // Как в живом Electron: по имени функции окно отвечает undefined → TypeError.
   // Принимаем единственную форму вызова — через window.
   f.shellEvent.sender.executeJavaScript = async code => {
     calls.push(code)
-    if (!/^window\.__chatHubCollectMaxHistory\(/.test(code)) throw new Error('TypeError: undefined is not a function')
-    return maxPrefetchedPayload('pmax', [{
-      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
-      timestamp: '2026-11-22T10:00:00+07:00', text: 'из окна ChatHub', links: []
-    }])
+    if (!code.startsWith('window.__chatHubCollectMaxHistory(')) throw new Error('TypeError: undefined is not a function')
+    return answer(code)
   }
   const pending = f.invoke('mcp:export')
-  await tick()
-  assert.equal(calls.length, 1, 'сбор MAX идёт одним вызовом окна')
-  assert.equal(calls[0].startsWith('window.__chatHubCollectMaxHistory('), true)
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  const maxChat = manifest.chats.find(item => item.pinId === 'pmax')
+  await waitChildren(f, 1)
+  assert.ok(calls.length >= 2, 'сбор MAX идёт кадрами start/poll')
+  for (const code of calls) assert.equal(code.startsWith('window.__chatHubCollectMaxHistory('), true)
+  const maxChat = sentManifest(f.children[0]).chats[0]
   assert.equal(maxChat.prefetched.status, 'ok', 'сбор через window даёт ok, а не MAX_COLLECT_FAILED')
   assert.equal(maxChat.prefetched.code, null)
   assert.deepEqual(maxChat.prefetched.messages.map(item => item.text), ['из окна ChatHub'])
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  await waitChildren(f, 2)
+  f.closeChild(f.children[1], JSON.stringify(report) + '\n')
   await pending
 })
 
@@ -1517,22 +1757,26 @@ test('mcpExport: SWITCH_TIMEOUT доносит expected/actual окна до pre
   const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
   // Окно не смогло открыть нужный чат: в отчёте чата должна остаться пара
   // expected/actual, иначе живой SWITCH_TIMEOUT нечем разбирать.
-  f.shellEvent.sender.executeJavaScript = async () => JSON.stringify({
-    chats: [{
-      pinId: 'pmax', status: 'error', code: 'SWITCH_TIMEOUT', coverage: 'window', messages: [],
-      detail: { expected: 'MAX чат', actual: 'Другой чат', phase: 'switch' }
-    }],
-    restored: false
-  })
+  // Ошибка приходит финальным кадром без окна — это не ok с пустыми сообщениями.
+  f.shellEvent.sender.executeJavaScript = async code => {
+    const request = wireRequest(code, '__chatHubCollectMaxHistory')
+    const base = { runId: request.runId, generation: request.generation, cutoffMs: request.cutoffMs }
+    if (request.action === 'cancel') return JSON.stringify({ ...base, cancelled: true })
+    return JSON.stringify({ ...base, result: {
+      status: 'error', acquisition: 'error', code: 'SWITCH_TIMEOUT', reasons: ['SOURCE_ERROR'],
+      counts: {}, detail: { expected: 'MAX чат', actual: 'Другой чат', phase: 'switch' }
+    } })
+  }
   const pending = f.invoke('mcp:export')
-  await tick()
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  const maxChat = manifest.chats.find(item => item.pinId === 'pmax')
+  await waitChildren(f, 1)
+  const maxChat = sentManifest(f.children[0]).chats[0]
+  assert.equal(maxChat.pinId, 'pmax')
   assert.equal(maxChat.prefetched.status, 'error')
   assert.equal(maxChat.prefetched.code, 'SWITCH_TIMEOUT')
   assert.deepEqual(maxChat.prefetched.detail, { expected: 'MAX чат', actual: 'Другой чат', phase: 'switch' })
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
+  await waitChildren(f, 2)
+  f.closeChild(f.children[1], JSON.stringify(report) + '\n')
   await pending
 })
 
@@ -1563,19 +1807,20 @@ test('mcpExport: notes сборщика MAX едут в manifest полем maxN
     'MAX: собрано 30 сообщений, шагов 6, диапазон 2026-11-14—2026-11-18, покрытие: full',
     'MAX: лента top=0/sh=3000/ch=600 wraps=6 → top=540/wraps=6, шагов 6, собрано 30'
   ]
-  f.shellEvent.sender.executeJavaScript = async () => JSON.stringify({
-    chats: [{ pinId: 'pmax', status: 'ok', code: null, coverage: 'full', messages: [] }],
-    restored: true,
+  const answer = maxResponder({
+    messages: [{
+      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'из окна ChatHub', links: []
+    }],
     notes
   })
+  f.shellEvent.sender.executeJavaScript = async code => answer(code)
   const pending = f.invoke('mcp:export')
-  await tick()
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
+  await waitChildren(f, 1)
+  const manifest = sentManifest(f.children[0])
   // Строки — отдельным полем manifest: в prefetched-чате их нет, дублей нет.
   assert.deepEqual(manifest.maxNotes, notes)
-  const maxChat = manifest.chats.find(item => item.pinId === 'pmax')
-  assert.equal('notes' in maxChat.prefetched, false, 'строки не дублируются в чате')
+  assert.equal('notes' in manifest.chats[0].prefetched, false, 'строки не дублируются в чате')
   f.closeChild(f.children[0], JSON.stringify({ ...report, notes }) + '\n')
   const result = await pending
   // Отчёт пришёл из vm-контекста: для strict deepEqual приводим к JSON.
@@ -1585,30 +1830,33 @@ test('mcpExport: notes сборщика MAX едут в manifest полем maxN
 test('mcpExport: в maxNotes только непустые строки; без notes сборщика поля нет', async t => {
   const pins = [{ id: 'pmax', serviceId: 'max', url: MAX_URL, title: 'MAX чат', mcpProject: '14544' }]
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-max-notes-clean'), { pinned: pins }) })
-  f.shellEvent.sender.executeJavaScript = async () => JSON.stringify({
-    chats: [{ pinId: 'pmax', status: 'ok', code: null, coverage: 'window', messages: [] }],
-    restored: true,
+  const dirty = maxResponder({
+    messages: [{
+      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'из окна ChatHub', links: []
+    }],
     notes: ['  MAX: сессия ок  ', 42, '', '   ', 'MAX: сессия ок']
   })
+  f.shellEvent.sender.executeJavaScript = async code => dirty(code)
   const pending = f.invoke('mcp:export')
-  await tick()
-  const args = f.spawns[0].args
-  const manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8'))
-  assert.deepEqual(manifest.maxNotes, ['MAX: сессия ок'], 'мусор и дубли отфильтрованы')
+  await waitChildren(f, 1)
+  assert.deepEqual(sentManifest(f.children[0]).maxNotes, ['MAX: сессия ок'], 'мусор и дубли отфильтрованы')
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
   await pending
 
   // Сборщик не прислал notes вовсе — поля нет, manifest остаётся прежним.
   const g = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-max-notes-none'), { pinned: pins }) })
-  g.shellEvent.sender.executeJavaScript = async () => JSON.stringify({
-    chats: [{ pinId: 'pmax', status: 'ok', code: null, coverage: 'window', messages: [] }],
-    restored: true
+  const clean = maxResponder({
+    messages: [{
+      service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
+      timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'из окна ChatHub', links: []
+    }]
   })
+  g.shellEvent.sender.executeJavaScript = async code => clean(code)
   const second = g.invoke('mcp:export')
-  await tick()
-  const secondArgs = g.spawns[0].args
-  const secondManifest = JSON.parse(fs.readFileSync(secondArgs[secondArgs.indexOf('--manifest') + 1], 'utf8'))
-  assert.equal('maxNotes' in secondManifest, false, 'без notes поля нет')
+  await waitChildren(g, 1)
+  // singleChatManifest всегда несёт maxNotes: [] — без строк сборщика он пуст.
+  assert.deepEqual(sentManifest(g.children[0]).maxNotes, [], 'без notes поля нет')
   g.closeChild(g.children[0], JSON.stringify(report) + '\n')
   await second
 })
