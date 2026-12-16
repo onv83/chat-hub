@@ -272,7 +272,9 @@ test('CSS watchdog: navigation and dom-ready preserve physical slot and existing
   c.view.emit('dom-ready')
   c.view.emit('did-navigate-in-page')
   c.time.tick()
-  assert.deepEqual(c.repairs, [[c.view, c.pin], [c.view, c.pin]])
+  // dom-ready — обычный запуск; переход внутри SPA — принудительный (attempt 4),
+  // чтобы заменить корень интерфейса без собственной цепочки повторов.
+  assert.deepEqual(c.repairs, [[c.view, c.pin], [c.view, c.pin, 4]])
   for (let i = 0; i < 100; i++) c.tick()
   assert.deepEqual(c.stats(), { calls: 1, physical: 1, peak: 1 })
   c.pending[0].resolve(true); await task

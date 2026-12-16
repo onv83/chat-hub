@@ -3500,7 +3500,31 @@ function ensurePinView(p) {
   // Reset on every navigation; dom-ready only describes the current document.
   wv.__chatHubDomReady = false
   wv.__chatHubNavigationEpoch = 0
-  wv.addEventListener('did-start-loading', () => { wv.__chatHubDomReady = false; wv.__chatHubNavigationEpoch += 1 })
+  // Правила, которые прячут панель мессенджера в этом чате (columnCss сервиса +
+  // рельс Телемоста). Пусто — прятать нечего, гейт не нужен.
+  const pinNeedsCss = () => typeof columnCssForService === 'function' &&
+    !!columnCssForService(svc.id, (state.cfg.columnCss || {})[svc.id])
+  // Гейт первого кадра: пока в текущем документе нет правил, вьюха не видна.
+  // Панель может быть отрисована HTML/SPA раньше dom-ready, поэтому прятать
+  // только её нельзя — на время загрузки скрыта вся вьюха (opacity, не
+  // visibility: гость обязан получать кадры — иначе виртуальный список TG пуст).
+  // Снимает гейт первое успешное применение правил (applyColumnTweaks).
+  if (pinNeedsCss() && typeof holdPinCssGate === 'function') holdPinCssGate(wv)
+  wv.addEventListener('did-start-loading', () => {
+    wv.__chatHubDomReady = false
+    wv.__chatHubNavigationEpoch += 1
+    // Новый документ: правила применятся только на dom-ready, а первый кадр
+    // может прийти раньше — вьюха снова скрыта до их применения.
+    if (pinNeedsCss() && typeof holdPinCssGate === 'function') holdPinCssGate(wv)
+  })
+  // Загрузка закончилась (успешно или нет): скрытой вьюху больше не держим —
+  // гость мог не принять правила, а страницу пользователь должен увидеть.
+  wv.addEventListener('did-stop-loading', () => {
+    if (typeof releasePinCssGate === 'function') releasePinCssGate(wv)
+  })
+  wv.addEventListener('did-fail-load', () => {
+    if (typeof releasePinCssGate === 'function') releasePinCssGate(wv)
+  })
   wv.addEventListener('dom-ready', () => {
     wv.__chatHubDomReady = true
     applyColumnTweaks(wv, p)
@@ -3526,7 +3550,9 @@ function ensurePinView(p) {
     }, 2500)
   })
   wv.addEventListener('did-navigate-in-page', () => setTimeout(() => {
-    applyColumnTweaks(wv, p)
+    // Переход внутри SPA не меняет документ, но мог заменить корень интерфейса:
+    // применяем правила заново принудительно (attempt 4) — без цепочки повторов.
+    applyColumnTweaks(wv, p, 4)
     // Пользователь переключил чат внутри вьюхи — имя в шапке сменилось.
     if (svc.id === 'max' && typeof readMaxRemoteTitle === 'function') readMaxRemoteTitle(p.id).catch(() => {})
   }, 400))
@@ -3547,6 +3573,8 @@ function destroyPinView(pid, v) {
   const view = v || (state.pinViews || {})[pid]
   // Общий CSS-контроллер не принадлежит вьюхе: он сам пропускает отсоединённые.
   if (view) { try { delete view.__chatHubCssProbe } catch (e) {} }
+  // Страховочный таймер гейта первого кадра снимаем вместе с вьюхой.
+  if (view && view.__chatHubCssGateTimer) { try { clearTimeout(view.__chatHubCssGateTimer) } catch (e) {} view.__chatHubCssGateTimer = 0 }
   destroyHubWebview(view)
   delete state.pinViews[pid]
   delete state.lastUsed[pid]
@@ -7415,7 +7443,13 @@ function __chatHubApplyCss(css) {
     css: null, rules: [], roots: [], observer: null, pending: null,
     scratch: undefined, generation: 0
   })
-  const asList = value => Array.isArray(value) ? value : (value ? [value] : [])
+  // addedNodes/removedNodes — это NodeList, а не массив. Проверка только на
+  // Array.isArray() оборачивала весь список в [NodeList], цикл с nodeType === 1
+  // не находил ни одного узла, и наблюдатель в браузере не применял правила ни
+  // к одной вставленной панели (юнит-стенды передавали массив и этого не видели).
+  const asList = value => Array.isArray(value)
+    ? value
+    : (value && typeof value.length === 'number' ? Array.from(value) : (value ? [value] : []))
   const parseRules = source => {
     const rules = []
     for (const chunk of source.split('}')) {
@@ -7517,6 +7551,18 @@ function __chatHubApplyCss(css) {
       if (coversAnother) continue
       if (wanted.indexOf(el) < 0) wanted.push(el)
     }
+    // Ни одно правило ещё не совпало: панель отрисует SPA уже после dom-ready.
+    // Наблюдаем корень документа, чтобы первая же вставка панели была скрыта в
+    // микрозадаче наблюдателя — до кадра, в котором она могла бы появиться.
+    // Как только панель найдена, корнем становится она: наблюдение документа
+    // снимается, наблюдатель остаётся один и с узкой областью.
+    if (!wanted.length) {
+      // documentElement может ещё не существовать (вызов до разбора документа):
+      // тогда наблюдается сам документ — первая же вставка <html> или панели
+      // попадёт в обработчик.
+      const host = document.documentElement || document.body || document
+      if (host) wanted.push(host)
+    }
     const same = box.roots.length === wanted.length && box.roots.every((el, index) => el === wanted[index])
     if (same && box.observer) return
     if (box.observer) { try { box.observer.disconnect() } catch (e) {} }
@@ -7536,6 +7582,9 @@ function __chatHubApplyCss(css) {
     box.pending = null
   }
   window.__chatHubCssCancelPending = cancelPending
+  // Временный корень наблюдения — сам документ: он означает «ни одна панель ещё
+  // не совпала». Найденная панель его заменяет, а не считается уже покрытой.
+  const isWildcardRoot = el => !!el && (el === document || el === document.documentElement || el === document.body)
   const handle = mutations => {
     if (!box.rules.length) return
     const job = box.pending
@@ -7547,28 +7596,41 @@ function __chatHubApplyCss(css) {
       if (mutation.removedNodes && mutation.removedNodes.length) removed = true
     }
     if (!added.length && !removed) return
+    // Немедленно, в микрозадаче наблюдателя: панель, которую SPA вставила уже
+    // после первого применения правил, скрывается в том же задании — до шага
+    // отрисовки кадра, поэтому она не попадает ни в один видимый кадр.
+    // Перебираются только добавленные узлы (документ не сканируется),
+    // неизменившиеся свойства не переписываются (sameValue).
+    const matched = []
+    for (const node of added) {
+      if (applySubtree(node)) matched.push(node)
+    }
     if (job) {
-      for (const node of added) if (job.nodes.indexOf(node) < 0) job.nodes.push(node)
+      for (const node of matched) if (job.nodes.indexOf(node) < 0) job.nodes.push(node)
       job.removed = job.removed || removed
       return
     }
-    const next = { nodes: added, removed, frame: 0, timer: 0 }
+    if (!matched.length && !removed) return
+    const next = { nodes: matched, removed, frame: 0, timer: 0 }
     box.pending = next
+    // Кадр/100 мс нужны только для корней наблюдения: стили к этому моменту
+    // уже стоят, отложенная работа лишь сужает область наблюдателя.
     const run = () => {
       if (box.pending !== next) return
       cancelPending()
       const roots = []
       for (const node of next.nodes) {
-        if (!applySubtree(node)) continue
-        // Узел внутри уже наблюдаемой панели не становится отдельным корнем.
+        // Узел внутри уже наблюдаемой панели не становится отдельным корнем;
+        // временный корень документа панель не покрывает — она его заменяет.
         let covered = false
         for (const el of box.roots) {
-          if (el && el !== node && typeof el.contains === 'function' && el.contains(node)) { covered = true; break }
+          if (!el || el === node || isWildcardRoot(el)) continue
+          if (typeof el.contains === 'function' && el.contains(node)) { covered = true; break }
         }
         if (!covered) roots.push(node)
       }
       if (next.removed) {
-        for (const el of box.roots) if (el.isConnected !== false && roots.indexOf(el) < 0) roots.push(el)
+        for (const el of box.roots) if (!isWildcardRoot(el) && el.isConnected !== false && roots.indexOf(el) < 0) roots.push(el)
       }
       if (roots.length) observeRoots(box.roots.concat(roots))
     }
@@ -11230,40 +11292,94 @@ if (typeof window !== 'undefined') window.__chatHubCollectTelegramHistory = __ch
 
 /* ---------- настройка вида чата справа (CSS + зум) ---------- */
 
+// Гейт первого кадра: пока в текущем документе гостя не применены правила,
+// пин-вьюха не показывается. Панель мессенджера (MM/TG/MAX/Телемост) живёт в
+// собственном HTML/SPA и может быть отрисована до того, как shell успеет
+// вставить правила, поэтому «спрятать только панель» до первого кадра нельзя —
+// прячется сама вьюха на время загрузки. Правила ставит движок страницы,
+// и первое успешное применение открывает вьюху: первый видимый кадр уже без
+// панели. Токен гасит запоздавший ответ прошлого документа.
+// Жёсткий предел страховки: если гость не принял правила (заморожен, страница
+// ошибки), вьюха всё равно станет видимой — пустой чат хуже, чем видимая панель.
+const PIN_CSS_GATE_MAX_MS = 4000
+
+function holdPinCssGate(wv) {
+  if (!wv || !wv.classList || typeof wv.classList.add !== 'function') return 0
+  const token = (Number(wv.__chatHubCssGate) || 0) + 1
+  wv.__chatHubCssGate = token
+  if (wv.__chatHubCssGateTimer) { try { clearTimeout(wv.__chatHubCssGateTimer) } catch (e) {} }
+  wv.__chatHubCssGateTimer = setTimeout(() => { releasePinCssGate(wv, token) }, PIN_CSS_GATE_MAX_MS)
+  try { wv.classList.add('css-pending') } catch (e) {}
+  return token
+}
+
+function releasePinCssGate(wv, token) {
+  if (!wv || !wv.classList || typeof wv.classList.remove !== 'function') return false
+  if (token != null && Number(wv.__chatHubCssGate) !== Number(token)) return false
+  wv.__chatHubCssGate = 0
+  if (wv.__chatHubCssGateTimer) { try { clearTimeout(wv.__chatHubCssGateTimer) } catch (e) {} }
+  wv.__chatHubCssGateTimer = 0
+  try { wv.classList.remove('css-pending') } catch (e) {}
+  return true
+}
+
 async function applyColumnTweaks(wv, p, attempt) {
-  attempt = attempt || 0
+  attempt = Number.isFinite(attempt) && attempt > 0 ? attempt : 0
   const svc = state.cfg.services.find(s => s.id === p.serviceId)
   if (!svc) return
+  const epoch = Number(wv.__chatHubNavigationEpoch) || 0
   // columnCss сервиса + (для Телемоста) скрытие глобального рельса Яндекса:
   // один вызов __chatHubApplyCss держит оба правила в одном интервале/наблюдателе.
   const css = columnCssForService(svc.id, (state.cfg.columnCss || {})[svc.id])
-  if (css) {
+  if (!css) {
+    // Скрывать нечего — гейт первого кадра держать незачем.
+    if (typeof releasePinCssGate === 'function') releasePinCssGate(wv)
+  } else {
     // Одна цепочка запусков на поколение документа и текст CSS: dom-ready,
     // did-finish-load и did-navigate-in-page не дублируют повторы друг друга.
-    const epoch = Number(wv.__chatHubNavigationEpoch) || 0
     const key = epoch + '\u0000' + css
     let chain = wv.__chatHubColumnCss
     if (!chain || chain.key !== key) {
       if (chain && chain.timer) clearTimeout(chain.timer)
       chain = wv.__chatHubColumnCss = { key, timer: 0, launched: false }
     }
-    if (attempt > 0 || !chain.launched) {
-      chain.launched = true
+    // attempt > 0 — принудительный запуск (страховочный контроллер cssProbe,
+    // переход внутри SPA): он не заводит свою цепочку повторов.
+    const forced = attempt > 0
+    if (forced || !chain.launched) {
+      if (!forced) chain.launched = true
+      const gate = Number(wv.__chatHubCssGate) || 0
+      let applied = false
       // webview.insertCSS в Electron не доходит до гостевой страницы, а <style>-тег
       // проигрывает собственным стилям SPA — применяем правила как inline-стили
-      // (работает вопреки CSP) и обновляем их периодически внутри самой страницы
+      // (работает вопреки CSP). Позднюю отрисовку панели закрывает наблюдатель
+      // внутри страницы, поэтому повторять применение из shell не нужно.
       try {
         await wv.executeJavaScript('(' + __chatHubApplyCss.toString() + ')(' + JSON.stringify(css) + ')')
+        // Документ сменился во время вызова — ответ относится к прошлому.
+        applied = (Number(wv.__chatHubNavigationEpoch) || 0) === epoch
       } catch {
-        if (wv.__chatHubColumnCss === chain && attempt === 0) chain.launched = false
+        applied = false
       }
-      // несколько повторных попыток: обработчик может сработать раньше отрисовки SPA
-      if (attempt < 4 && !chain.timer) {
-        chain.timer = setTimeout(() => {
-          chain.timer = 0
-          if (wv.__chatHubColumnCss !== chain || wv.isConnected === false) return
-          applyColumnTweaks(wv, p, attempt + 1).catch(() => {})
-        }, 2500)
+      if (wv.__chatHubColumnCss !== chain) return
+      if (applied) {
+        // Правила стоя́т в текущем документе: цепочка повторов не нужна, и
+        // повтор через 2,5 с больше не «открывает» панель на время загрузки.
+        if (!forced) chain.launched = true
+        if (typeof releasePinCssGate === 'function') releasePinCssGate(wv, gate)
+      } else {
+        if (!forced) chain.launched = false
+        // Вызов не дошёл до документа (навигация ещё без контекста): короткий
+        // дожим 150/400/900/1800 мс вместо единственной попытки через 2,5 с.
+        const backoff = [150, 400, 900, 1800]
+        if (attempt < backoff.length && !chain.timer) {
+          chain.timer = setTimeout(() => {
+            chain.timer = 0
+            if (wv.__chatHubColumnCss !== chain || wv.isConnected === false) return
+            if ((Number(wv.__chatHubNavigationEpoch) || 0) !== epoch) return
+            applyColumnTweaks(wv, p, attempt + 1).catch(() => {})
+          }, backoff[attempt])
+        }
       }
     }
   }

@@ -396,15 +396,20 @@ function columnHarness() {
   return { ctx, view, pin, calls, timers }
 }
 
-test('P2-09 Telemost pin view: dom-ready и did-finish-load дают одну цепочку на поколение', async () => {
+test('P2-09 Telemost pin view: одно применение на поколение, без повтора через 2,5 с', async () => {
   const h = columnHarness()
   await h.ctx.applyColumnTweaks(h.view, h.pin)
   await h.ctx.applyColumnTweaks(h.view, h.pin)
   assert.equal(h.calls.length, 1, 'second readiness event does not launch a duplicate')
-  assert.equal(h.timers.size, 1, 'one retry chain')
+  assert.equal(h.timers.size, 0, 'a document that accepted the rules gets no 2,5 s repeat chain')
   h.view.__chatHubNavigationEpoch = 1
   await h.ctx.applyColumnTweaks(h.view, h.pin)
   assert.equal(h.calls.length, 2, 'new generation applies again')
+  // Принудительный запуск (переход внутри SPA, страховка cssProbe) применяет
+  // правила сразу и не заводит собственную цепочку повторов.
+  await h.ctx.applyColumnTweaks(h.view, h.pin, 4)
+  assert.equal(h.calls.length, 3, 'forced refresh runs immediately')
+  assert.equal(h.timers.size, 0, 'forced refresh never arms retries')
 })
 
 test('P2-09 Telemost: скрываются только промо самого клиента, без широких правил', () => {

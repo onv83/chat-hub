@@ -287,6 +287,11 @@ body.hide-chat-preview.fav-avatar-small .chat-row { padding-top: 4px; padding-bo
    Активная вьюха поверх остальных через z-index. */
 .chat-webview { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 1; }
 .chat-webview.active { opacity: 1; pointer-events: auto; z-index: 2; }
+/* Гейт первого кадра: вьюха скрыта, пока в её документе не применены правила
+   скрытия панели мессенджера. Стоит после .active, чтобы перебить показ равной
+   специфичностью; opacity, а не visibility/display — гость обязан получать
+   кадры, иначе виртуальный список Telegram остаётся пустым. */
+.chat-webview.active.css-pending { opacity: 0; pointer-events: none; }
 
 .icon-btn {
   background: none; border: none; color: var(--muted); cursor: pointer;
