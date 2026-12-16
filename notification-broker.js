@@ -2,6 +2,21 @@
 const SERVICES = Object.freeze(['mm', 'tg', 'max', 'ydx'])
 const keyOf = p => JSON.stringify([p.serviceId, p.accountId, p.chatId])
 
+// Статус функции доставки. Модуль остаётся инертным: доверенного источника
+// событий и адаптеров нет, в портативную поставку он не входит. Любое
+// включение начинается с проверки состава поставки и реального потока.
+const DELIVERY_STATUS = Object.freeze({
+  connected: false,
+  state: 'not-connected',
+  reason: 'no-trusted-event-source',
+  requirements: Object.freeze([
+    'trusted-message-event-source',
+    'transactional-unique-key-dedup',
+    'portable-package-inclusion-check',
+    'no-broad-guest-permissions'
+  ])
+})
+
 // Main-process only. Never expose openStream/setFavorites directly to a guest.
 function createNotificationBroker({ Notification, icon, ledger, route, now = Date.now }) {
   let favorites = new Map()
@@ -63,6 +78,6 @@ function createNotificationBroker({ Notification, icon, ledger, route, now = Dat
       } catch { if(r) revoke(r); return { status:'display-error' } }
     } }
   }
-  return { setFavorites, openStream, closeStream, dispose() { for(const s of streams.keys()) closeStream(s); favorites.clear() } }
+  return { status: DELIVERY_STATUS, setFavorites, openStream, closeStream, dispose() { for(const s of streams.keys()) closeStream(s); favorites.clear() } }
 }
-module.exports = { SERVICES, createNotificationBroker }
+module.exports = { SERVICES, DELIVERY_STATUS, createNotificationBroker }

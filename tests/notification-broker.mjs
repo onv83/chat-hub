@@ -13,7 +13,18 @@ test('rejects own, replay, bootstrap, missing identity and non-message observati
 test('retired stream cannot deliver after account/reconnect change',()=>{ const {b,stream}=setup(); b.openStream({serviceId:'mm',accountId:'a',selfId:'self',liveAfter:1400}); assert.equal(stream.accept(incoming()).status,'stale-stream') })
 test('favorite removal closes existing toast and revokes clicks even after re-add',()=>{ const {b,stream}=setup(); stream.accept(incoming()); const n=Toast.all[0]; b.setFavorites([]); assert.equal(n.closed,true); b.setFavorites([favorite('mm')]); n.emit('click'); assert.equal(b.routes.length,0) })
 test('URL rebind invalidates click; unchanged favorite survives refresh',()=>{ const {b,stream}=setup(); stream.accept(incoming()); b.setFavorites([favorite('mm')]); Toast.all[0].emit('click'); assert.equal(b.routes.length,1); b.setFavorites([{...favorite('mm'),url:'https://example.test/other'}]); Toast.all[0].emit('click'); assert.equal(b.routes.length,1) })
-test('ledger claims stable scoped event before show and storage failure fails closed',()=>{ const calls=[]; const seen=new Set(); const {stream}=setup('mm',{ledger:{claim:k=>{calls.push(k);if(seen.has(k)) return false;seen.add(k);return true}}}); assert.equal(stream.accept(incoming()).status,'shown'); assert.equal(stream.accept(incoming()).status,'duplicate'); assert.equal(Toast.all.length,1); assert.equal(calls[0],JSON.stringify(['mm','a','c','e1'])); const bad=setup('mm',{ledger:{claim:()=>{throw Error('disk')}}}); assert.equal(bad.stream.accept(incoming()).status,'storage-error'); assert.equal(Toast.all.length,0) })
+test('P3-03: функция доставки явно помечена как не подключённая',()=>{
+  assert.equal(api.DELIVERY_STATUS.connected,false)
+  assert.equal(api.DELIVERY_STATUS.state,'not-connected')
+  assert.equal(api.DELIVERY_STATUS.reason,'no-trusted-event-source')
+  assert.ok(Object.isFrozen(api.DELIVERY_STATUS))
+  assert.ok(api.DELIVERY_STATUS.requirements.includes('trusted-message-event-source'))
+  assert.ok(api.DELIVERY_STATUS.requirements.includes('transactional-unique-key-dedup'))
+  const {b}=setup('mm')
+  assert.equal(b.status,api.DELIVERY_STATUS,'экземпляр наследует честный статус')
+  assert.equal(Toast.all.length,0,'статус не создаёт уведомлений')
+})
+test('ledger claims stable scoped event before show and storage failure fails closed',()=>{ const calls=[]; const seen=new Set(); const {stream}=setup('mm',{ledger:{claim:k=>{calls.push(k);if(seen.has(k)) return false;seen.add(k);return true}}}); assert.equal(stream.accept(incoming()).status,'shown'); assert.equal(stream.accept(incoming()).status,'duplicate'); assert.equal(stream.accept(incoming({eventId:'e2'})).status,'shown'); assert.equal(Toast.all.length,2); assert.equal(calls[0],JSON.stringify(['mm','a','c','e1'])); assert.equal(calls[1],JSON.stringify(['mm','a','c','e1'])); assert.equal(calls[2],JSON.stringify(['mm','a','c','e2'])); const bad=setup('mm',{ledger:{claim:()=>{throw Error('disk')}}}); assert.equal(bad.stream.accept(incoming()).status,'storage-error'); assert.equal(Toast.all.length,0,'сбой хранилища не показывает тост') })
 test('rebind revokes an unclicked toast and account switch closes pending toasts',()=>{
  const {b,stream}=setup(); stream.accept(incoming()); const first=Toast.all[0]
  b.setFavorites([{...favorite('mm'),url:'https://example.test/rebound'}])

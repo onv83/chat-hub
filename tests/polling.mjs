@@ -977,7 +977,7 @@ function cadenceHarness(options = {}) {
     'scheduleUnreadPolling', 'pollUnread', 'runUnreadJob', 'unreadViewState',
     'eventFastpathStats', 'eventFastpathEntry', 'eventFastpathEntries', 'eventFastpathWatch',
     'eventFastpathPinKeys', 'eventFastpathTitleKey', 'eventFastpathGuestBusy', 'eventFastpathPinsFor',
-    'eventFastpathSweep', 'eventFastpathCoverage', 'eventFastpathReport',
+    'eventFastpathSweep', 'eventFastpathCoverage', 'eventFastpathReport', 'notificationDeliveryStatus',
     'maxStallState', 'maxStallReloadSettings', 'maxStallReport'
   ]
   for (const name of names) vm.runInContext(extract(name), ctx)

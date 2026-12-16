@@ -395,7 +395,7 @@ function createSettingsEnv(options = {}) {
   for (const name of [
     'configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus',
     'clearSettingStatus', 'saveSettingFrom', 'initSettingsTabs', 'buildSettings',
-    'flushSettingsDrafts', 'removePinsTransaction'
+    'notificationDeliveryStatus', 'flushSettingsDrafts', 'removePinsTransaction'
   ]) vm.runInContext(extractFunction(name), ctx)
 
   vm.runInContext('buildSettings', ctx)(sec)
@@ -831,4 +831,15 @@ test('«Сохранить и перезапустить» не перезапу
   assert.equal(status.hidden, true, 'успешное сохранение очищает сообщение')
   assert.equal(env.timers.size, 1, 'перезапуск запланирован')
   assert.equal([...env.timers.values()][0].delay, 700)
+})
+
+test('P3-03: статус системных уведомлений виден и честно отрицателен', () => {
+  const env = createSettingsEnv()
+  const note = env.doc.getElementById('notification-delivery-status')
+  assert.ok(note, 'статус доставки присутствует в настройках')
+  assert.equal(note.dataset.notificationDelivery, 'not-connected')
+  assert.match(note.textContent, /не подключен/i)
+  assert.match(note.textContent, /счётчики/)
+  assert.match(note.textContent, /завершении сеанса/, 'предупреждение о входе — отдельная функция')
+  assert.doesNotMatch(note.textContent, /уведомления включены|включить уведомления/i)
 })

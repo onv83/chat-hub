@@ -4741,8 +4741,8 @@ function recoverPriorityGuest(serviceId, now) {
    реже (priorityEventDriven + safetyPollSeconds), у сервиса без покрытия —
    прежние 5 с. Каденция считается ПО СЕРВИСУ (P2-06): неполный список одного
    сервиса не ускоряет опрос остальных.
-   Событие только ВЫБИРАЕТ пины: числа, время, превью и уведомления по-прежнему
-   считает существующий путь (pollUnreadService → refreshUnreadPresentation).
+   Событие только ВЫБИРАЕТ пины: числа, время, превью и переходы к непрочитанному
+   по-прежнему считает существующий путь (pollUnreadService → refreshUnreadPresentation).
    Строка вне DOM (виртуализация) наблюдателю не видна — её добирает страховка. */
 
 const EVENT_FASTPATH_SERVICES = ['tg', 'max', 'ydx']
@@ -4812,13 +4812,23 @@ function eventFastpathSettings() {
 }
 
 // Счётчики — единственный способ измерить выигрыш без логирования чатов:
-// вызовы экстрактора, скролл-разрешённые вызовы и уведомления 0→N.
+// вызовы экстрактора, скролл-разрешённые вызовы и переходы к непрочитанному
+// (0→N). Это НЕ подтверждённые показы системных уведомлений: доставка
+// уведомлений в этой версии не подключена.
+function notificationDeliveryStatus() {
+  return Object.freeze({
+    connected: false,
+    state: 'not-connected',
+    reason: 'no-trusted-event-source',
+    userText: 'Системные уведомления о новых сообщениях не подключены: ChatHub обновляет только счётчики и подсветку в окне. Уведомление о завершении сеанса мессенджера — отдельная функция.'
+  })
+}
 function eventFastpathStats() {
   if (!state.eventFastpathStats) {
     state.eventFastpathStats = {
       startedAt: Date.now(), arms: 0, disarms: 0, failures: 0, batches: 0, rows: 0,
       sweeps: 0, pins: 0, extractCalls: 0, extractEvent: 0, extractPoll: 0,
-      scrollEnabled: 0, notifications: 0, lastEventAt: 0, lastSweepAt: 0, lastFailure: ''
+      scrollEnabled: 0, unreadTransitions: 0, lastEventAt: 0, lastSweepAt: 0, lastFailure: ''
     }
   }
   return state.eventFastpathStats
@@ -5484,18 +5494,20 @@ function scheduleUnreadPolling(delayMs) {
 }
 
 // Единственная точка «пришло новое сообщение»: переход unread 0→N.
-// Повторные наблюдения того же непрочитанного и рост N→N+1 не уведомляют;
-// возврат в 0 снова разрешает одно уведомление. Событийный и страховочный
-// пути зовут её из общего места, поэтому дублей нет.
+// Это счётчик ПЕРЕХОДОВ для интерфейса, а не подтверждённых показов
+// системных уведомлений (доставка не подключена). Повторные наблюдения того
+// же непрочитанного и рост N→N+1 не считаются; возврат в 0 снова разрешает
+// один переход. Событийный и страховочный пути зовут её из общего места,
+// поэтому дублей нет.
 function eventFastpathNoteUnread(pinId, previousTotal, total) {
-  const gate = state.eventFastpathNotified || (state.eventFastpathNotified = {})
+  const gate = state.eventFastpathUnreadGate || (state.eventFastpathUnreadGate = {})
   const now = Math.max(0, Number(total) || 0)
   if (!pinId) return false
   if (now <= 0) { delete gate[pinId]; return false }
   if (gate[pinId] !== undefined) return false
   if (previousTotal !== 0) return false
   gate[pinId] = now
-  eventFastpathStats().notifications += 1
+  eventFastpathStats().unreadTransitions += 1
   return true
 }
 
@@ -5512,6 +5524,9 @@ function eventFastpathReport() {
   const perMinute = value => Math.round(value * 60000 / elapsed * 100) / 100
   return {
     enabled: settings.enabled,
+    // Доставка системных уведомлений не подключена. Поле явно отделяет
+    // счётчик переходов от подтверждённых показов Windows.
+    notificationDelivery: notificationDeliveryStatus(),
     debounceMs: settings.debounceMs,
     safetyPollSeconds: settings.safetyPollSeconds,
     pollIntervalMs: unreadPollIntervalMs(),
@@ -5553,7 +5568,7 @@ function eventFastpathReport() {
       batches: stats.batches, rows: stats.rows, sweeps: stats.sweeps, pins: stats.pins,
       extractCalls: stats.extractCalls, extractEvent: stats.extractEvent,
       extractPoll: stats.extractPoll, scrollEnabled: stats.scrollEnabled,
-      notifications: stats.notifications, lastEventAt: stats.lastEventAt,
+      unreadTransitions: stats.unreadTransitions, lastEventAt: stats.lastEventAt,
       lastSweepAt: stats.lastSweepAt, lastFailure: stats.lastFailure
     },
     perMinute: {
@@ -5561,7 +5576,7 @@ function eventFastpathReport() {
       extractEvent: perMinute(stats.extractEvent),
       extractPoll: perMinute(stats.extractPoll),
       scrollEnabled: perMinute(stats.scrollEnabled),
-      notifications: perMinute(stats.notifications)
+      unreadTransitions: perMinute(stats.unreadTransitions)
     }
   }
 }
@@ -6798,7 +6813,7 @@ async function pollUnreadService(svc, job, optionalIds, options) {
       if (fresh) {
         const total = (r.mentions || 0) + (r.count || 0) + (r.unread ? 1 : 0)
         const prev = state.prevUnread[r.id]
-        // Одно уведомление на переход unread 0→N: общий шлюз для событийного
+        // Один счётчик перехода unread 0→N: общий шлюз для событийного
         // и страховочного проходов, поэтому дублей нет.
         if (typeof eventFastpathNoteUnread === 'function') eventFastpathNoteUnread(r.id, prev, total)
         const prevAt = state.__prevLastMsgAt && state.__prevLastMsgAt[r.id] || 0
@@ -15203,6 +15218,7 @@ function buildSettings(sec) {
         <label class="setting-suboption"><input type="checkbox" id="fav-badge-always"> У ★ Сборной всегда показывать счётчик новых</label>
         <label class="setting-suboption"><input type="checkbox" id="favorites-mention-badge"> Показывать @упоминания отдельно в избранном</label>
         <p class="hint">Рядом с красным счётчиком появится отдельный бейдж @N. Работает для Mattermost, Telegram и Телемоста — у MAX отдельных меток упоминаний нет, там показывается только число непрочитанных.</p>
+        <p class="hint" id="notification-delivery-status" data-notification-delivery="not-connected">${notificationDeliveryStatus().userText}</p>
       </fieldset>
       <fieldset class="setting-group" data-setting-group="favorite-appearance">
         <legend>Отображение строк избранного</legend>

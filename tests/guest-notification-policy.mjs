@@ -75,6 +75,12 @@ test('startup denies guest notifications on all four service partitions before f
     assert.ok(f.steps.findIndex(s => s[0] === 'check' && s[1] === 'persist:' + id) < f.steps.findIndex(s => s[0] === 'window'))
   }
 })
+test('P3-03: пока доставка не подключена, разрешение notifications остаётся запрещённым', t => {
+  const f = fixture(t)
+  const { DELIVERY_STATUS } = require('./notification-broker')
+  assert.equal(DELIVERY_STATUS.connected, false, 'статус доставки честно отрицателен')
+  for (const id of ['mm', 'tg', 'max', 'ydx']) assertDenied(f.sessions.get('persist:' + id), 'notifications')
+})
 test('startup clears the Windows taskbar overlay on the application window', t => {
   const f = fixture(t)
   const overlay = f.steps.findIndex(step => step[0] === 'overlay')
