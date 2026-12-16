@@ -533,8 +533,10 @@ function startupSandbox(interactive = false) {
   const noop = () => {}
   const ctx = sandbox(['init', 'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'buildSection', 'initialSvcUrl',
     'renderChatList', 'syncChatSelection', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'sameViewUrl', 'tgChatHash',
-    'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview', 'muteMessengerAudio',
-    'requestedUrlReached', 'waitForServiceLoad', 'settleTgDeepLink', 'openInServiceTab'], {
+    'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview',
+    'retireServiceView', 'recreateServiceView', 'replaceServiceView', 'mcpCollectionActive', 'muteMessengerAudio',
+    'requestedUrlReached', 'waitForServiceLoad', 'settleTgDeepLink', 'openInServiceTab',
+    'wireYdxHide', 'ydxHideCssFor', 'applyYdxHideCss', '__chatHubApplyCss'], {
     state, document,
     window: { hub: { getConfig: async () => ({ services, pinned, selectedPinId: pinned[0].id }), saveConfig: async () => {} } },
     ensureKeys: noop, sortFavoritesByActivity: noop, buildTabs: noop, applyTheme: noop, applyLayout: noop,

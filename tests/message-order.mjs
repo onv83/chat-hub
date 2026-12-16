@@ -90,9 +90,10 @@ test('startup sorts restored Telegram activity before the first background poll'
    window:{hub:{getConfig:async()=>cfg,saveConfig:async()=>{}}},
    document:{querySelector(){return null},getElementById(){return null},addEventListener(){}},
    setInterval(){return 0},setTimeout(){return 0},clearTimeout(){},
-   buildTabs(){},applyTheme(){},applyLayout(){},applyBadgeVisibility(){},applyFavouriteDensity(){},refreshTabIcons(){},refreshUnreadPresentation(){},activateTab(){},initListSplitter(){},
+   buildTabs(){},applyTheme(){},applyLayout(){},applyBadgeVisibility(){},applyFavouriteDensity(){},refreshTabIcons(){},refreshUnreadPresentation(){},activateTab(){},initListSplitter(){},scheduleUnreadPolling(){},
    renderChatList(){rendered++}});
- for(const n of ['cloneConfigForSave','configValuesEqual','configPatchAgainst','queueConfigSave','saveConfig','restorePreviewAuthor','ensureKeys','sortFavoritesByActivity','init'])vm.runInContext(fn(n),ctx);
+ for(const n of ['cloneConfigForSave','configValuesEqual','configPatchAgainst','queueConfigSave','saveConfig','restorePreviewAuthor','ensureKeys','sortFavoritesByActivity','initServiceOpenListener','init'])vm.runInContext(fn(n),ctx);
+ vm.runInContext('const UNREAD_POLL_BASE_MS = 5000', ctx);
  await ctx.init();
  assert.deepEqual(state.cfg.pinned.map(p=>p.id),['newer','older']);
  assert.equal(rendered,1);
