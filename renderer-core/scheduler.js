@@ -14,7 +14,7 @@
 //   state.unreadPollLastAt / state.unreadCounterTrustedAt,
 //   document, EVENT_FASTPATH_SERVICES, UNREAD_POLL_BASE_MS, UNREAD_POLL_MM_MS,
 //   eventFastpathSettings / eventFastpathArmed / eventFastpathBlindService /
-//   eventFastpathPartialService.
+//   eventFastpathPartialService / eventFastpathWatcherHealthy.
 // Так один файл обслуживает браузер и vm-стенды без копий расчёта, а обёртки
 // в renderer.js остаются тонкими.
 
@@ -69,12 +69,16 @@ function unreadServiceVisible(serviceId) {
 // Полное событийное покрытие ОДНОГО сервиса: наблюдатель взведён и видит не
 // меньше половины избранных (не слеп и не частичен). Это единственное условие
 // длинного интервала — состояние чужого списка на него не влияет.
+// Взведённый, но нездоровый наблюдатель покрытием не считается: на живом DEV
+// ydx «взводился» с watched-строками, но не отдал ни одного события и падал с
+// NO_CONTAINER — сервис не должен уходить на 30-секундную паузу.
 function unreadServiceCovered(serviceId) {
   if (EVENT_FASTPATH_SERVICES.indexOf(serviceId) < 0) return false
   if (!eventFastpathSettings().enabled) return false
   if (!eventFastpathArmed(serviceId)) return false
   if (eventFastpathBlindService(serviceId)) return false
   if (eventFastpathPartialService(serviceId)) return false
+  if (typeof eventFastpathWatcherHealthy === 'function' && !eventFastpathWatcherHealthy(serviceId)) return false
   return true
 }
 

@@ -29,7 +29,7 @@ function fixture(service, { windows = 3, realTime = false, interrupt = '', hungA
     getBoundingClientRect() { return { width: 200, height: 100 } }, dispatchEvent() {} }
   root.children = [element('aside', '', '', [recycled])]; render()
   const query = root.querySelectorAll.bind(root)
-  root.querySelectorAll = selector => selector === (service === 'tg' ? '.chatlist-parts' : service === 'max' ? '.scrollable.scrollListScrollable' : '.ui-scroller.ui-virtual-list__scroller') ? [scroller] : selector === 'a.row-clickable[href^="#"]' ? [recycled] : query(selector)
+  root.querySelectorAll = selector => selector.includes(service === 'tg' ? '.chatlist-parts' : service === 'max' ? '.scrollable.scrollListScrollable' : '.ui-virtual-list__scroller') ? [scroller] : selector === 'a.row-clickable[href^="#"]' ? [recycled] : query(selector)
   root.hasFocus = () => focused
   const window = {}
   const ctx = vm.createContext({ document: root, window, URL, getComputedStyle: () => ({ backgroundColor: 'rgb(112,117,121)' }), Event: class {}, Date: realTime ? Date : class extends Date { static now() { return now } },

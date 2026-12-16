@@ -1421,7 +1421,7 @@ async function __chatHubYdxUnread(favs, allowScroll) {
     else if (prior.count !== observation.count) ambiguousObservedIds.add(row.chatId)
   }
   const observedRows = [...observedById].filter(([chatId]) => !ambiguousObservedIds.has(chatId)).map(([, value]) => value.row)
-  const rows = await __chatHubScanRows(collect, '.ui-scroller.ui-virtual-list__scroller', 'ydx',
+  const rows = await __chatHubScanRows(collect, '.ui-scroller.ui-virtual-list__scroller, .yamb-sidebar__chat-list .ui-virtual-list__scroller', 'ydx',
     allowScroll && favs.some(f => f.needAvatar || f.needUnread))
   const items = rows.map(r => r.el)
   const out = []

@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import rendererCore from './renderer-core.cjs'
+import { element } from './synthetic-dom.mjs'
 const { loadRendererCore, rendererSourceWithGuests } = rendererCore
 const source = rendererSourceWithGuests()
 function extract(name) {
@@ -946,6 +947,7 @@ function cadenceHarness(options = {}) {
   const armed = Object.assign({}, options.armed || {})
   const blind = Object.assign({}, options.blind || {})
   const partial = Object.assign({}, options.partial || {})
+  const healthy = Object.assign({}, options.healthy || {})
   const visibleTabs = new Set(options.visibleTabs || [])
   const combinedVisible = options.combinedVisible === true
   const state = {
@@ -973,6 +975,7 @@ function cadenceHarness(options = {}) {
     eventFastpathArmed: id => armed[id] === true,
     eventFastpathBlindService: id => blind[id] === true,
     eventFastpathPartialService: id => partial[id] === true,
+    eventFastpathWatcherHealthy: id => healthy[id] !== false,
     eventFastpathEnsureArmed() {},
     pollUnreadService: async svc => { polls.push(svc.id) },
     refreshUnreadPresentation() {},
@@ -990,7 +993,7 @@ function cadenceHarness(options = {}) {
   ]
   for (const name of names) vm.runInContext(extract(name), ctx)
   return {
-    ctx, state, timers, polls, coverage: { armed, blind, partial },
+    ctx, state, timers, polls, coverage: { armed, blind, partial, healthy },
     async tick(ms) {
       now += ms
       for (const [id, timer] of [...timers]) if (timer.at <= now) { timers.delete(id); timer.fn() }
@@ -1066,6 +1069,184 @@ test('P2-06: видимая вкладка и открытый чат «Сбор
   assert.equal(c.ctx.unreadServiceIntervalMs('max'), 5000)
   c.state.activePinId = ''
   assert.equal(c.ctx.unreadServiceIntervalMs('max'), 30000, 'без выбранного чата — снова страховка')
+})
+
+test('P2-06: ydx без подтверждённого наблюдателя не уходит на страховочную паузу', () => {
+  const h = cadenceHarness({
+    services: ['tg', 'ydx'],
+    armed: { tg: true, ydx: true },
+    trustedAt: { tg: 1000000, ydx: 1000000 },
+    healthy: { tg: true, ydx: false }
+  })
+  h.state.unreadPollLastAt = { tg: 999000, ydx: 999000 }
+  // TG покрыт здоровым наблюдателем — страховочная пауза.
+  assert.equal(h.ctx.unreadServiceCovered('tg'), true)
+  assert.equal(h.ctx.unreadServiceIntervalMs('tg'), 30000)
+  // ydx взведён, но событий не даёт — короткий интервал, не больше 10 с.
+  assert.equal(h.ctx.unreadServiceCovered('ydx'), false)
+  assert.equal(h.ctx.unreadServiceIntervalMs('ydx'), 5000)
+  assert.ok(h.ctx.unreadServiceIntervalMs('ydx') <= 10000)
+  // Ближайший срок — ydx: он один просыпается каждые 5 с, TG ждёт свои 30 с.
+  assert.equal(h.ctx.unreadPollWaitMs(999000), 5000)
+  assert.deepEqual(Array.from(h.ctx.unreadPollDueServices(1004000)), ['ydx'])
+  // Наблюдатель подтвердил себя событием — сервис переходит на общую страховку.
+  h.coverage.healthy.ydx = true
+  assert.equal(h.ctx.unreadServiceCovered('ydx'), true)
+  assert.equal(h.ctx.unreadServiceIntervalMs('ydx'), 30000)
+})
+
+test('P2-06: здоровье наблюдателя — свежий ответ, отказ и первое событие ydx', () => {
+  let now = 1000000
+  class Clock extends Date { static now() { return now } }
+  const state = {
+    eventFastpath: {
+      tg: { active: true, armed: true, armedAt: now - 1000, lastOkAt: now - 500, events: 0 },
+      ydx: { active: true, armed: true, armedAt: now - 1000, lastOkAt: now - 500, events: 0 },
+      max: { active: true, armed: false, lastOkAt: now - 500, events: 5 }
+    }
+  }
+  const ctx = vm.createContext({ state, Date: Clock, EVENT_FASTPATH_DEFAULTS: { idleMs: 30000 } })
+  for (const name of ['eventFastpathEntries', 'eventFastpathEntry', 'eventFastpathWatcherHealthy']) vm.runInContext(extract(name), ctx)
+  assert.equal(ctx.eventFastpathWatcherHealthy('tg'), true, 'тихий TG с живым idle-ответом покрыт')
+  assert.equal(ctx.eventFastpathWatcherHealthy('ydx'), false, 'ydx без событий не подтверждён')
+  state.eventFastpath.ydx.events = 1
+  assert.equal(ctx.eventFastpathWatcherHealthy('ydx'), true, 'первая пачка событий подтверждает наблюдатель')
+  state.eventFastpath.ydx.lastOkAt = now - 61000
+  assert.equal(ctx.eventFastpathWatcherHealthy('ydx'), false, 'зависший цикл (молчит дольше 2×idle) не покрытие')
+  state.eventFastpath.tg.lastFailureAt = now
+  assert.equal(ctx.eventFastpathWatcherHealthy('tg'), false, 'отказ новее последнего ответа не покрытие')
+  assert.equal(ctx.eventFastpathWatcherHealthy('max'), false, 'невзведённый наблюдатель не покрыт')
+})
+
+test('P2-06: отказ наблюдателя снимает мёртвый entry и не глушит повторный арм', () => {
+  const state = { eventFastpath: { ydx: { active: true, armed: true, lastOkAt: 995000, events: 3 } } }
+  const retries = []
+  const ctx = vm.createContext({
+    state, Date, console,
+    setTimeout(fn, delay) { retries.push({ fn, delay }); return retries.length },
+    clearTimeout() {},
+    EVENT_FASTPATH_DEFAULTS: { retryMs: 3000 },
+    eventFastpathReschedule() {},
+    maxStallNoteScan() {}
+  })
+  for (const name of ['eventFastpathStats', 'eventFastpathEntries', 'eventFastpathEntry', 'eventFastpathUnavailable']) vm.runInContext(extract(name), ctx)
+  ctx.eventFastpathUnavailable('ydx', 'NO_CONTAINER')
+  // Раньше active/armed оставались true, повторный арм возвращал true и ничего
+  // не переустанавливал — событийный путь был мёртв, а coverage полным.
+  assert.equal(state.eventFastpath.ydx, undefined, 'мёртвый наблюдатель снят')
+  assert.equal(state.eventFastpathStats.failures, 1)
+  assert.equal(state.eventFastpathStats.lastFailure, 'NO_CONTAINER')
+  assert.equal(retries.length, 1, 'повторный арм запланирован')
+  assert.equal(retries[0].delay, 3000)
+})
+
+test('фокус окна, возврат видимости и вкладка «Избранное» дают немедленный опрос всех сервисов', async () => {
+  const timers = []
+  let sequence = 0
+  const polls = []
+  const listeners = { window: {}, document: {} }
+  const state = { cfg: { services: [{ id: 'tg' }, { id: 'max' }, { id: 'ydx' }] }, foregroundUnreadTimer: null }
+  const ctx = vm.createContext({
+    state, Date, console,
+    setTimeout(fn, delay) { const id = ++sequence; timers.push({ id, fn, delay }); return id },
+    clearTimeout(id) { const index = timers.findIndex(timer => timer.id === id); if (index >= 0) timers.splice(index, 1) },
+    pollUnread: async options => { polls.push(options.services) },
+    scheduleUnreadPolling() {},
+    eventFastpathEnsureArmed() {},
+    window: { addEventListener(type, fn) { listeners.window[type] = fn } },
+    document: { addEventListener(type, fn) { listeners.document[type] = fn }, visibilityState: 'visible', hidden: false }
+  })
+  for (const name of ['scheduleForegroundUnreadPoll', 'initForegroundUnreadPolling']) vm.runInContext(extract(name), ctx)
+  vm.runInContext('const UNREAD_FOREGROUND_DEBOUNCE_MS = 400', ctx)
+  ctx.initForegroundUnreadPolling()
+  // Возврат фокуса и visibilitychange приходят парой — debounce склеивает их
+  // в один проход, а не в два опроса всех сервисов.
+  listeners.window.focus()
+  listeners.document.visibilitychange()
+  assert.equal(timers.length, 1, 'серия событий даёт один опрос')
+  assert.ok(timers[0].delay >= 300 && timers[0].delay <= 500, 'debounce 300–500 мс')
+  state.foregroundUnreadTimer = null
+  timers.shift().fn()
+  await flush()
+  assert.equal(polls.length, 1)
+  assert.deepEqual(Array.from(polls[0]), ['tg', 'max', 'ydx'], 'опрос всех сервисов, без ожидания сроков')
+})
+
+test('переключение на вкладку «Избранное» запрашивает немедленный опрос', () => {
+  const calls = []
+  const section = { dataset: { tab: 'combined' }, classList: { toggle() {} } }
+  const content = {
+    children: [section],
+    querySelector: selector => selector === 'section[data-tab="combined"]' ? section : null,
+    appendChild(child) { this.children.push(child); return child }
+  }
+  const state = { cfg: { services: [], pinned: [] }, svcViews: {}, pinViews: {}, combinedBuilt: true, settingsActive: false }
+  const ctx = vm.createContext({
+    state, document: {
+      getElementById: id => id === 'content' ? content : null,
+      querySelectorAll: () => [],
+      querySelector: () => null
+    },
+    buildSection: id => ({ dataset: { tab: id }, classList: { toggle() {} } }),
+    buildSettings() {},
+    scheduleForegroundUnreadPoll: reason => calls.push(reason),
+    renderChatList() {}
+  })
+  vm.runInContext(extract('activateTab'), ctx)
+  ctx.activateTab('combined')
+  assert.deepEqual(calls, ['combined'])
+  // Переключение на вкладку сервиса ручной опрос не заказывает: это делает
+  // focus/visible или сама каденция сервиса.
+  calls.length = 0
+  ctx.activateTab('settings')
+  assert.deepEqual(calls, [])
+})
+
+test('гостевой код fastpath собирается с поиском контейнера и парсится', async () => {
+  let captured = ''
+  const entry = { view: { executeJavaScript: async source => { captured = source; return '{"ok":true,"rows":0}' } } }
+  const ctx = vm.createContext({ entry, JSON, Promise, console })
+  for (const name of ['__chatHubFastpathFindContainer', '__chatHubFastpathWait', 'eventFastpathGuestCall']) {
+    vm.runInContext(extract(name), ctx)
+  }
+  await ctx.eventFastpathGuestCall(entry, {
+    serviceId: 'ydx', containers: ['.x'], rows: ['.yamb-chat-list-item'],
+    rowProbe: '.yamb-chat-list-item', watch: { titles: ['chat'] }, installOnly: true
+  })
+  // Без сериализованного помощника гость падал бы ReferenceError уже после
+  // установки — событийный путь молчал бы, как на живом DEV.
+  assert.match(captured, /const __chatHubFastpathFindContainer = function/)
+  new vm.Script(captured)
+})
+
+test('ydx: контейнер списка находится и при смене класса (NO_CONTAINER не возвращается)', () => {
+  const ctx = vm.createContext({})
+  vm.runInContext(extract('__chatHubFastpathFindContainer'), ctx)
+  const cfg = {
+    containers: ['.ui-scroller.ui-virtual-list__scroller', '.yamb-sidebar__chat-list', '.ui-virtual-list__scroller'],
+    rows: ['.yamb-chat-list-item'],
+    rowProbe: '.yamb-chat-list-item'
+  }
+  const doc = root => ({ body: {}, documentElement: {}, querySelectorAll: selector => root.querySelectorAll(selector), querySelector: selector => root.querySelector(selector) })
+  // Живой DEV: в DOM есть .yamb-chat-list-item и .ui-virtual-list__scroller
+  // (без составного .ui-scroller.ui-virtual-list__scroller).
+  const rows = Array.from({ length: 4 }, (_, index) => element('div', 'yamb-chat-list-item', 'chat ' + index))
+  const scroller = element('div', 'ui-virtual-list__scroller', '', rows)
+  scroller.scrollHeight = 500; scroller.clientHeight = 300
+  const live = doc(element('document', '', '', [element('aside', '', '', [scroller])]))
+  assert.equal(ctx.__chatHubFastpathFindContainer(cfg, live), scroller, 'класс .ui-virtual-list__scroller найден')
+  // Разметка переименована: классы контейнера не совпадают ни с одним
+  // кандидатом. Раньше это давало NO_CONTAINER; теперь фолбэк поднимается от
+  // строки к прокручиваемому родителю.
+  const renamedRows = Array.from({ length: 4 }, (_, index) => element('div', 'yamb-chat-list-item', 'chat ' + index))
+  const renamed = element('div', 'yamb-chat-list', '', renamedRows)
+  renamed.scrollHeight = 800; renamed.clientHeight = 300
+  renamed.parentElement = element('aside')
+  for (const row of renamedRows) row.parentElement = renamed
+  const renamedDoc = doc(element('document', '', '', [renamed]))
+  assert.equal(ctx.__chatHubFastpathFindContainer(cfg, renamedDoc), renamed, 'фолбэк по строкам, а не NO_CONTAINER')
+  // Пустая страница (вход/скелет) — честный NO_CONTAINER, не выдуманный список.
+  assert.equal(ctx.__chatHubFastpathFindContainer(cfg, doc(element('document', '', '', [element('aside')]))), null)
 })
 
 test('P2-06: событие обновляет только свой сервис и не двигает чужой срок', async () => {

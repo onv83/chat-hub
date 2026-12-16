@@ -80,6 +80,25 @@ for(const service of ['mm','tg','max','ydx'])test(service+': date-only yesterday
  assert.deepEqual(h.state.cfg.pinned.map(p=>p.id),['newer','older']);
 });
 
+test('ydx: изменение только времени сообщения (счётчики 0) двигает порядок после опроса', async () => {
+  const h = harness('ydx');
+  const url = id => h.state.cfg.pinned.find(p => p.id === id).url;
+  h.state.lastMsgAt = { older: at(11, 15), newer: at(11, 22, 21) };
+  h.set([
+    { id: 'newer', found: true, count: 0, mentions: 0, time: null,
+      messageTime: { source: 'telemost-row-date', dayOnly: false, canonicalUrl: url('newer'), at: at(12, 8, 30) } },
+    { id: 'older', found: true, count: 0, mentions: 0, time: null,
+      messageTime: { source: 'telemost-row-date', dayOnly: false, canonicalUrl: url('older'), at: at(12, 8, 45) } }
+  ]);
+  await h.ctx.pollUnread();
+  // Счётчики не менялись (0/0), но время последнего сообщения у «older» стало
+  // новее — P2-08 обязан пересортировать список, а не только перекрасить строки.
+  assert.equal(h.state.lastMsgAt.older, at(12, 8, 45));
+  assert.equal(h.state.unreadTotals.older.c, 0);
+  assert.equal(h.state.unreadTotals.newer.c, 0);
+  assert.deepEqual(h.state.cfg.pinned.map(p => p.id), ['older', 'newer']);
+});
+
 test('startup sorts restored Telegram activity before the first background poll',async()=>{
  const cfg={services:[],pinned:[
    {id:'older',serviceId:'tg',url:'https://fixture.invalid/#1'},

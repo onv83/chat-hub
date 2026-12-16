@@ -264,6 +264,9 @@ async function init() {
   applyFavouriteDensity()
   refreshTabIcons()
   activateTab('combined')
+  // Возврат фокуса/видимости окна — немедленный опрос всех сервисов: порядок
+  // «Избранного» не должен ждать страховочной паузы покрытого сервиса.
+  if (typeof initForegroundUnreadPolling === 'function') initForegroundUnreadPolling()
   initServiceOpenListener()
   // Сразу очистить старый системный badge или восстановить сохранённый итог
   // избранного, не дожидаясь первого опроса через пять секунд.
@@ -910,6 +913,12 @@ function activateTab(id) {
   if (id === 'combined' && !state.combinedBuilt) {
     state.combinedBuilt = true
     renderChatList()
+  }
+  // Пользователь открыл «Избранное» — порядок должен быть свежим сразу, а не
+  // после страховочной паузы покрытого сервиса (до 30 с). Тот же debounce,
+  // что у focus/visibilitychange: клик по вкладке не множит опросы.
+  if (id === 'combined' && typeof scheduleForegroundUnreadPoll === 'function') {
+    scheduleForegroundUnreadPoll('combined')
   }
 }
 
@@ -4564,21 +4573,25 @@ const EVENT_FASTPATH_TARGETS = Object.freeze({
   // Яндекс (Телемост): проверено на Telemost 3.11.3. Контейнер — скроллер
   // виртуального списка (родитель .yamb-sidebar__chat-list). В строке два
   // .ui-entity-block-horizontal-layout: первый — имя и время, второй — превью
-  // и пустая ячейка. Счётчик непрочитанных в DOM не текст (иконка «уведомления
-  // выключены»), его читает экстрактор из React-пропсов; для отпечатка строки
-  // достаточно текста контейнера бейджей.
+  // и пустая ячейка. Имя строки в живом DOM — .yamb-chat-list-item__name,
+  // время — .ui-entity-block-date (см. экстрактор __chatHubYdxUnread).
+  // Счётчик непрочитанных в DOM не текст (иконка «уведомления выключены»),
+  // его читает экстрактор из React-пропсов; для отпечатка строки достаточно
+  // текста контейнера бейджей. Классы-фолбэки прежние: разметка меняется
+  // между сборками Telemost.
   ydx: {
     containers: ['.ui-scroller.ui-virtual-list__scroller', '.yamb-sidebar__chat-list', '.ui-virtual-list__scroller'],
     rows: ['.yamb-chat-list-item'],
     rowProbe: '.yamb-chat-list-item',
     titleSelectors: [
+      '.yamb-chat-list-item__name',
       '.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:first-child > div:first-child',
       '.ui-text'
     ],
     signature: [
-      ['.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:first-child > div:first-child', '.ui-text'],
-      ['.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:first-child > div:nth-child(2)'],
-      ['.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:nth-child(2) > div:first-child'],
+      ['.yamb-chat-list-item__name', '.ui-text'],
+      ['.ui-entity-block-date', '.yamb-chat-list-item__content .ui-entity-block-horizontal-layout:first-child > div:nth-child(2)'],
+      ['.yamb-chat-list-item__preview', '.yamb-chat-list-item__last-message', '.ui-entity-block-text'],
       ['.yamb-chat-list-item__badges']
     ]
   }
@@ -4653,6 +4666,47 @@ function eventFastpathBlindService(serviceId) {
   if (!eventFastpathArmed(serviceId)) return false
   const entry = eventFastpathEntry(serviceId)
   return !entry || !(Number(entry.watchedRows) > 0)
+}
+
+// Здоровье событийного наблюдателя: сам арм ничего не доказывает. Живой DEV
+// (Telemost): наблюдатель «взводился» с watched-строками, но не отдал ни
+// одного события (extractEvent=0) и падал с NO_CONTAINER — покрытие при этом
+// считалось полным, и сервис уходил на 30-секундную паузу. Правила:
+//   - отказ наблюдателя после установки снимает entry (см.
+//     eventFastpathUnavailable), поэтому живой entry с failure новее успеха
+//     тоже не покрытие;
+//   - наблюдатель обязан ОТВЕЧАТЬ: idle-подтверждение приходит не реже
+//     idleMs (30 с), молчание дольше двух периодов — зависший цикл;
+//   - ydx: пока наблюдатель не отдал ни одной пачки событий, арм не
+//     подтверждён — держим короткий интервал (≤10 с), как в 0.5.6. Для
+//     TG/MAX отсутствие событий нормально (в чатах просто тихо), их покрытие
+//     доказывается живым idle-ответом.
+function eventFastpathWatcherHealthy(serviceId) {
+  const entry = eventFastpathEntry(serviceId)
+  if (!entry || !entry.active || !entry.armed) return false
+  const now = Date.now()
+  const lastOk = Number(entry.lastOkAt) || 0
+  if (Number(entry.lastFailureAt) > lastOk) return false
+  if (!lastOk || now - lastOk > 2 * EVENT_FASTPATH_DEFAULTS.idleMs) return false
+  if (serviceId === 'ydx' && !(Number(entry.events) > 0)) return false
+  return true
+}
+
+// Диагностика наблюдателей: только агрегаты и код последнего отказа, без
+// названий и идентификаторов чатов.
+function eventFastpathWatchers() {
+  const out = {}
+  for (const serviceId of EVENT_FASTPATH_SERVICES) {
+    const entry = eventFastpathEntry(serviceId)
+    out[serviceId] = {
+      armed: eventFastpathArmed(serviceId),
+      healthy: eventFastpathWatcherHealthy(serviceId),
+      events: Math.max(0, Math.floor(Number(entry && entry.events) || 0)),
+      lastOkAgeMs: entry && entry.lastOkAt ? Math.max(0, Date.now() - Number(entry.lastOkAt)) : null,
+      failure: String((entry && entry.failureCode) || '').slice(0, 40)
+    }
+  }
+  return out
 }
 
 // entry.watchedRows ← число из ответа guest. true — сервис перешёл между
@@ -4886,6 +4940,7 @@ function eventFastpathConfigFor(serviceId, watch, extra) {
 
 function eventFastpathGuestCall(entry, config) {
   return Promise.resolve().then(() => entry.view.executeJavaScript(
+    'const __chatHubFastpathFindContainer = ' + __chatHubFastpathFindContainer.toString() + ';\n' +
     '(' + __chatHubFastpathWait.toString() + ')(' + JSON.stringify(config) + ')'
   ))
 }
@@ -4951,7 +5006,11 @@ async function eventFastpathWaitLoop(entry) {
       result = { ok: false, code: 'GUEST_FAILED' }
     }
     if (!entry.active || state.svcViews[serviceId] !== entry.view) return
-    if (!result || result.ok !== true) { eventFastpathUnavailable(serviceId, result && result.code); return }
+    if (!result || result.ok !== true) { eventFastpathUnavailable(serviceId, result && result.code, entry); return }
+    // Живой ответ (idle или пачка строк) — доказательство, что цикл наблюдения
+    // не завис. eventFastpathWatcherHealthy считает возраст именно этого
+    // подтверждения, а не отсутствие событий у тихого сервиса.
+    entry.lastOkAt = Date.now()
     // Число watched-строк из текущего DOM: 0 → сервис «слеп», coverage падает,
     // интервал возвращается к 5 с; появление строк — обратно к страховке.
     if (eventFastpathTrackWatchedRows(entry, result)) eventFastpathReschedule()
@@ -4967,6 +5026,10 @@ async function eventFastpathWaitLoop(entry) {
     stats.batches += 1
     stats.rows += rows.length
     stats.lastEventAt = Date.now()
+    // События ЭТОГО сервиса: ydx без единой пачки событий не получает
+    // страховочную паузу (см. eventFastpathWatcherHealthy).
+    entry.lastEventAt = stats.lastEventAt
+    entry.events = (Number(entry.events) || 0) + 1
     // MAX: список реально перерисовался — скан здоров, счётчик застоя сброшен.
     if (serviceId === 'max') maxStallNoteScan('max', 'data', 'event')
     const swept = await eventFastpathSweep(serviceId, rows, result.duplicateTitles)
@@ -5000,7 +5063,8 @@ async function eventFastpathArm(serviceId) {
   if (previous) eventFastpathDisarm(serviceId)
   const entry = {
     serviceId, view, active: true, armed: false, installing: true,
-    generation: ((state.eventFastpathGeneration || {})[serviceId] || 0) + 1, lastEventAt: 0
+    generation: ((state.eventFastpathGeneration || {})[serviceId] || 0) + 1,
+    lastEventAt: 0, armedAt: 0, lastOkAt: 0, events: 0, lastFailureAt: 0, failureCode: ''
   }
   if (!state.eventFastpathGeneration) state.eventFastpathGeneration = {}
   state.eventFastpathGeneration[serviceId] = entry.generation
@@ -5016,10 +5080,15 @@ async function eventFastpathArm(serviceId) {
   if (!result || result.ok !== true) {
     if (eventFastpathEntries()[serviceId] === entry) delete eventFastpathEntries()[serviceId]
     entry.active = false
-    eventFastpathUnavailable(serviceId, result && result.code)
+    eventFastpathUnavailable(serviceId, result && result.code, entry)
     return false
   }
   entry.armed = true
+  // Установка доказала, что контейнер найден и наблюдатель стоит. Отсчёт
+  // «молчания» цикла идёт от этого подтверждения; события ydx — отдельный
+  // счётчик, без них страховочная пауза не выдаётся.
+  entry.armedAt = Date.now()
+  entry.lastOkAt = entry.armedAt
   // installOnly вернул, сколько watched-строк реально в DOM. Ноль — взведён,
   // но слеп: coverage и страховочный интервал обязаны это учитывать.
   const installedRows = Number(result.rows)
@@ -5033,12 +5102,25 @@ async function eventFastpathArm(serviceId) {
   return true
 }
 
-function eventFastpathUnavailable(serviceId, code) {
+function eventFastpathUnavailable(serviceId, code, failedEntry) {
   const stats = eventFastpathStats()
   stats.failures += 1
   stats.lastFailure = String(code || 'UNKNOWN').slice(0, 40)
   const failures = state.eventFastpathFailures || (state.eventFastpathFailures = {})
   failures[serviceId] = (failures[serviceId] || 0) + 1
+  // Отказ после установки оставлял entry.active/armed = true: повторный
+  // eventFastpathArm() по таймеру возвращал true и НИЧЕГО не переустанавливал,
+  // то есть цикл наблюдения был мёртв навсегда, а покрытие оставалось полным.
+  // Снимаем ИМЕННО отказавший entry: если документ успел перевзвести
+  // наблюдатель, свежую запись не трогаем.
+  const entry = failedEntry || eventFastpathEntry(serviceId)
+  if (entry && (!failedEntry || eventFastpathEntries()[serviceId] === entry)) {
+    entry.lastFailureAt = Date.now()
+    entry.failureCode = String(code || 'UNKNOWN').slice(0, 40)
+    entry.active = false
+    entry.armed = false
+    if (eventFastpathEntries()[serviceId] === entry) delete eventFastpathEntries()[serviceId]
+  }
   // MAX: наблюдатель не встал или гость не ответил — это тоже плохой скан.
   // Событийный путь и страховочный опрос кормят один счётчик застоя.
   if (serviceId === 'max') maxStallNoteScan('max', 'error', 'event')
@@ -5116,12 +5198,17 @@ function eventFastpathCoverage() {
   const armed = relevant.filter(serviceId => eventFastpathArmed(serviceId))
   const blind = armed.filter(serviceId => eventFastpathBlindService(serviceId))
   const partial = armed.filter(serviceId => eventFastpathPartialService(serviceId))
+  // «Покрыт» — не только взведён: наблюдатель должен отвечать, а ydx ещё и
+  // реально отдавать события. Иначе eventDrivenActive=true врал бы при мёртвом
+  // наблюдателе (живой DEV: armed 2, extractEvent 0, NO_CONTAINER 12).
+  const healthy = armed.filter(serviceId => eventFastpathWatcherHealthy(serviceId))
   return {
     relevant,
     armed,
     blind,
     partial,
-    active: relevant.length > 0 && armed.length === relevant.length && blind.length === 0 && partial.length === 0
+    healthy,
+    active: relevant.length > 0 && healthy.length === relevant.length && blind.length === 0 && partial.length === 0
   }
 }
 
@@ -5210,6 +5297,53 @@ function scheduleUnreadPolling(delayMs) {
   }, wait)
 }
 
+/* ---------- немедленный опрос при возврате внимания ----------
+   Страховочная пауза покрытого сервиса — до 30 с (safetyPollSeconds). Пока
+   окно было свёрнуто/без фокуса, новый чат мог прийти и «не подняться» в
+   Избранном: пользователь возвращается, а порядок старый. Возврат фокуса,
+   visibilitychange=visible и открытие вкладки «Избранное» — это явный взгляд
+   пользователя на список, поэтому один раз опрашиваются ВСЕ сервисы, без
+   ожидания чьего-либо срока. Debounce 400 мс склеивает пару
+   focus+visibilitychange и клик по вкладке в один проход. */
+const UNREAD_FOREGROUND_DEBOUNCE_MS = 400
+
+function scheduleForegroundUnreadPoll(reason) {
+  if (!state.cfg || !Array.isArray(state.cfg.services) || !state.cfg.services.length) return false
+  // Уже запланирован: серия событий не должна множить опросы.
+  if (state.foregroundUnreadTimer) return false
+  state.foregroundUnreadAt = Date.now()
+  state.foregroundUnreadReason = String(reason || '')
+  state.foregroundUnreadTimer = setTimeout(() => {
+    state.foregroundUnreadTimer = null
+    const services = (state.cfg.services || []).map(svc => svc && svc.id).filter(Boolean)
+    if (!services.length) return
+    const work = typeof pollUnread === 'function' ? pollUnread({ services, foreground: true }) : Promise.resolve()
+    Promise.resolve().then(() => work).catch(() => {}).then(() => {
+      if (typeof eventFastpathEnsureArmed === 'function') eventFastpathEnsureArmed()
+      if (typeof scheduleUnreadPolling === 'function') scheduleUnreadPolling()
+    })
+  }, UNREAD_FOREGROUND_DEBOUNCE_MS)
+  return true
+}
+
+// Слушатели вешаются один раз из init(). visibilityState может отсутствовать в
+// старых стендах — тогда решает document.hidden === false.
+function initForegroundUnreadPolling() {
+  try {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', () => scheduleForegroundUnreadPoll('focus'))
+    }
+  } catch (e) {}
+  try {
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        const visible = document.visibilityState === 'visible' || document.hidden === false
+        if (visible) scheduleForegroundUnreadPoll('visible')
+      })
+    }
+  } catch (e) {}
+}
+
 // Единственная точка «пришло новое сообщение»: переход unread 0→N.
 // Это счётчик ПЕРЕХОДОВ для интерфейса, а не подтверждённых показов
 // системных уведомлений (доставка не подключена). Повторные наблюдения того
@@ -5268,6 +5402,9 @@ function eventFastpathReport() {
     // Взведённые, но слепые сервисы (watched-строк в DOM ноль) и число таких
     // строк по сервису. Только агрегаты: ни названий, ни идентификаторов чатов.
     blindServices: coverage.blind.length,
+    // Здоровье наблюдателей по сервисам: armed без событий/ответов — не
+    // покрытие. Только числа и код отказа, без названий чатов.
+    watchers: typeof eventFastpathWatchers === 'function' ? eventFastpathWatchers() : null,
     watchedRows: coverage.relevant.reduce((acc, serviceId) => {
       const entry = eventFastpathEntry(serviceId)
       const rows = Number(entry && entry.watchedRows)
@@ -5395,6 +5532,54 @@ function maxStallReport() {
 /* EVENT_FASTPATH_SHELL_END */
 
 /* EVENT_FASTPATH_GUEST_BEGIN */
+// Поиск контейнера списка ВНУТРИ webview мессенджера. Вынесен отдельной
+// функцией: сериализуется в гостя рядом с __chatHubFastpathWait и проверяется
+// vm-стендом без Electron. Кандидаты классов — первый, который реально
+// содержит строки. Если ни один класс не совпал (Telemost/MAX меняют разметку
+// между сборками), поднимаемся от первой строки к прокручиваемому родителю со
+// строками: раньше этот фолбэк был жёстко зашит под селекторы TG, и для ydx
+// любой переименованный контейнер давал NO_CONTAINER.
+function __chatHubFastpathFindContainer(cfg, doc) {
+  const asList = value => Array.isArray(value) ? value : (value ? [value] : [])
+  const rows = asList(cfg && cfg.rows)
+  const probe = cfg && cfg.rowProbe ? [cfg.rowProbe] : []
+  const selectors = rows.concat(probe.filter(selector => rows.indexOf(selector) < 0))
+  const countRows = node => {
+    let total = 0
+    for (const selector of selectors) {
+      try { total = Math.max(total, node ? node.querySelectorAll(selector).length : 0) } catch (e) {}
+    }
+    return total
+  }
+  const connected = node => !!node && node.isConnected !== false
+  for (const selector of asList(cfg && cfg.containers)) {
+    let nodes = []
+    try { nodes = Array.from(doc.querySelectorAll(selector)) } catch (e) { nodes = [] }
+    for (const node of nodes) {
+      if (!connected(node)) continue
+      if (countRows(node) > 0) return node
+    }
+  }
+  // Фолбэк: первая строка списка → вверх до прокручиваемого родителя, в
+  // котором есть строки. Работает при любых именах классов контейнера.
+  try {
+    let probeRow = null
+    for (const selector of selectors) {
+      try { probeRow = probeRow || doc.querySelector(selector) } catch (e) {}
+      if (probeRow) break
+    }
+    const parentOf = node => node && (node.parentElement || node.parentNode || null)
+    let walk = parentOf(probeRow)
+    while (walk && walk !== doc.body && walk !== doc.documentElement) {
+      if (countRows(walk) >= 3 && (walk.scrollHeight - walk.clientHeight) > 20) return walk
+      walk = parentOf(walk)
+    }
+    const parent = parentOf(probeRow)
+    if (parent && countRows(parent) >= 1) return parent
+  } catch (e) {}
+  return null
+}
+
 // Живёт ВНУТРИ webview мессенджера. Держит MutationObserver на контейнере
 // списка и разрешает ожидающий вызов шелла только когда меняется видимый
 // отпечаток строки ИЗБРАННОГО чата. Строки вне избранного игнорируются, поэтому
@@ -5587,37 +5772,7 @@ function __chatHubFastpathWait(config) {
         if (hub.timer) clearTimeout(hub.timer)
         hub.timer = setTimeout(flush, debounceMs)
       }
-      const findContainer = () => {
-        for (const selector of asList(cfg.containers)) {
-          let nodes = []
-          try { nodes = Array.from(document.querySelectorAll(selector)) } catch (e) { nodes = [] }
-          for (const node of nodes) {
-            if (!node || node.isConnected === false) continue
-            if (cfg.rowProbe) {
-              let hasRows = false
-              try { hasRows = !!node.querySelector(cfg.rowProbe) } catch (e) { hasRows = false }
-              if (!hasRows) continue
-            }
-            return node
-          }
-        }
-
-        // Фолбэк: классы контейнера в webk меняются между сборками. Берём первую
-        // строку чата и поднимаемся к реально прокручиваемому родителю со строками.
-        try {
-          const probeRow = document.querySelector('a.row-clickable[href^="#"], .chatlist-chat')
-          let walk = probeRow ? probeRow.parentElement : null
-          const rowCount = node => {
-            try { return node ? node.querySelectorAll('a.row-clickable[href^="#"], .chatlist-chat').length : 0 } catch (e) { return 0 }
-          }
-          while (walk && walk !== document.body && walk !== document.documentElement) {
-            if (rowCount(walk) >= 3 && (walk.scrollHeight - walk.clientHeight) > 20) return walk
-            walk = walk.parentElement
-          }
-          if (probeRow && probeRow.parentElement && rowCount(probeRow.parentElement) >= 1) return probeRow.parentElement
-        } catch (e) {}
-        return null
-      }
+      const findContainer = () => __chatHubFastpathFindContainer(cfg, document)
       const container = findContainer()
       if (!container) { resolve({ ok: false, code: 'NO_CONTAINER', rows: 0 }); return }
       if (!hub.observer || hub.container !== container || (hub.container && hub.container.isConnected === false)) {
@@ -5666,7 +5821,15 @@ if (typeof window !== 'undefined') {
       serviceId: item.serviceId, intervalMs: item.intervalMs, dueInMs: Math.max(0, item.nextAt - Date.now()),
       covered: unreadServiceCovered(item.serviceId)
     })),
-    counterAgeMs: () => unreadCounterAges(Date.now())
+    counterAgeMs: () => unreadCounterAges(Date.now()),
+    // Здоровье наблюдателей: арм без событий/ответов не считается покрытием.
+    watcherHealth: () => eventFastpathWatchers(),
+    // Немедленный опрос по возврату внимания: когда запланирован и почему.
+    foreground: () => ({
+      scheduled: !!state.foregroundUnreadTimer,
+      reason: state.foregroundUnreadReason || '',
+      at: state.foregroundUnreadAt || 0
+    })
   }
   // Живой замер P2-08: сколько запросов на пересчёт пришло, сколько реально
   // выполнено за кадр, сколько было полных пересборок списка и перестановок
