@@ -12,6 +12,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
+const { loadRendererCore } = require('./renderer-core.cjs')
 
 const ROOT = path.resolve(__dirname, '..')
 const SOURCE = fs.readFileSync(path.join(ROOT, 'renderer.js'), 'utf8')
@@ -206,6 +207,8 @@ function createEnv(pins = fixturePins()) {
     toast: () => {},
     confirm: () => true
   })
+
+  loadRendererCore(ctx)
 
   for (const name of ['renderPinRows', 'sortFavoritesByActivity', 'cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'removePinsTransaction']) {
     vm.runInContext(extractFunction(name), ctx)

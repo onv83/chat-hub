@@ -6,8 +6,10 @@ import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
+import rendererCore from './renderer-core.cjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const { coreSourceAll } = rendererCore
 const source = readFileSync(path.join(root, 'renderer.js'), 'utf8')
 const css = readFileSync(path.join(root, 'styles.css'), 'utf8')
 function extract(name) {
@@ -75,7 +77,7 @@ test('active highlight: real dark/light CSS preserves selection through hover an
     await call('Emulation.setDeviceMetricsOverride', { width: 900, height: 650, deviceScaleFactor: 1, mobile: false })
     await call('DOM.enable'); await call('CSS.enable')
     await evaluate(`document.head.innerHTML = '<style>' + ${JSON.stringify(css)} + '</style>'; document.body.innerHTML = '<div class="chat-list" id="chat-list" style="width:420px;height:180px !important;max-height:180px !important;overflow-y:scroll !important;display:block !important;scroll-behavior:auto !important;background:var(--panel)"></div>'`)
-    const functions = ['cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'showAnnotationDialog', 'closeAllRowMenus', 'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection', 'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePinsTransaction', 'removePin', 'removeServiceTransaction', 'applyFavouriteDensity', 'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows', 'favFocusSnapshot', 'restoreFavFocus', 'configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus', 'clearSettingStatus', 'saveSettingFrom', 'setPinRowWriteStatus'].map(extract).join('\n') + '\n' + source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
+    const functions = coreSourceAll() + '\n' + ['cloneConfigForSave', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'saveConfig', 'showAnnotationDialog', 'closeAllRowMenus', 'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection', 'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePinsTransaction', 'removePin', 'removeServiceTransaction', 'applyFavouriteDensity', 'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows', 'notificationDeliveryStatus', 'flushSettingsDrafts', 'favFocusSnapshot', 'restoreFavFocus', 'configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus', 'clearSettingStatus', 'saveSettingFrom', 'setPinRowWriteStatus'].map(extract).join('\n') + '\n' + source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
     await evaluate(`
       var state = { activePinId: '', cfg: { selectedPinId: 'pin-mm', services: ['mm','tg','max','ydx'].map(id => ({ id, name: id.toUpperCase() })), pinned: ['mm','tg','max','ydx'].map(id => ({ id: 'pin-'+id, serviceId: id, title: 'Synthetic '+id.toUpperCase(), url: 'https://fixture.invalid/'+id })) }, svcIcons: {}, lastMsgPreview: {}, lastMsgAt: {}, liveAct: {}, rankAct: {}, pinViews: {}, lastUsed: {} };
       window.hub = { saveConfig: async () => {}, configPath: async () => '', getVersion: async () => '0.0.0' };

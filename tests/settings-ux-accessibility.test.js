@@ -18,6 +18,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
+const { loadRendererCore } = require('./renderer-core.cjs')
 
 const ROOT = path.resolve(__dirname, '..')
 const SOURCE = fs.readFileSync(path.join(ROOT, 'renderer.js'), 'utf8')
@@ -392,6 +393,8 @@ function createSettingsEnv(options = {}) {
     badgeColor: () => '#000'
   })
 
+  loadRendererCore(ctx)
+
   for (const name of [
     'configWriteErrorText', 'settingStatusNode', 'setStatusText', 'showSettingStatus',
     'clearSettingStatus', 'saveSettingFrom', 'initSettingsTabs', 'buildSettings',
@@ -468,6 +471,7 @@ function createFavoritesEnv(pins) {
     cloneConfigForSave: cfg => JSON.parse(JSON.stringify(cfg)),
     escapeHtml: value => String(value == null ? '' : value)
   })
+  loadRendererCore(ctx)
   for (const name of [
     'makeChatRow', 'favFocusSnapshot', 'restoreFavFocus', 'renderChatList', 'sortFavoritesByActivity'
   ]) vm.runInContext(extractFunction(name), ctx)

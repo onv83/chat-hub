@@ -8,9 +8,12 @@ import vm from 'node:vm'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { element, listFixture, ydxIdentity } from './synthetic-dom.mjs'
+import rendererCore from './renderer-core.cjs'
 import './lifecycle.mjs'
 import './polling.mjs'
 import './virtualized.mjs'
+
+const { loadRendererCore } = rendererCore
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SRC = readFileSync(path.join(ROOT, 'renderer.js'), 'utf8')
@@ -25,14 +28,9 @@ const MCP_VERDICT_FUNCTIONS = [
 ]
 const MCP_REPORT_FUNCTIONS = ['mcpReportLines', ...MCP_VERDICT_FUNCTIONS]
 
-// Блок лимита сообщений объявлен константами и функциями рядом; харнесс панели
-// загружает его целиком, иначе renderMcpSettings падает на mcpChatLimitControl.
-function mcpChatLimitSource() {
-  const begin = SRC.indexOf('/* MCP_CHAT_LIMIT_BEGIN */')
-  const end = SRC.indexOf('/* MCP_CHAT_LIMIT_END */')
-  if (begin < 0 || end < begin) throw new Error('MCP_CHAT_LIMIT block not found')
-  return SRC.slice(begin, end + '/* MCP_CHAT_LIMIT_END */'.length)
-}
+// Блок лимита сообщений больше не вырезается из renderer.js: контракт и
+// нормализация живут в renderer-core/message-limit.js и загружаются sandbox()
+// как реальный файл.
 
 function extractFunction(name) {
   const re = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\([^)]*\\)\\s*\\{')
@@ -63,12 +61,18 @@ function extractConstValue(name) {
   return vm.runInNewContext(m[1].trim())
 }
 function sandbox(names, extra = {}) {
-  const ctx = { Date, Math, JSON, String, Number, parseInt, parseFloat, RegExp, console, ...extra }
+  const ctx = { Date, Math, JSON, String, Number, parseInt, parseFloat, RegExp, console }
+  vm.createContext(ctx)
+  // Реальные core-файлы, а не копии из текста: обёртки renderer.js и константы
+  // панели находят те же глобальные имена, что и в браузере.
+  loadRendererCore(ctx)
+  // Заглушки стенда важнее core: тест может подменить помощника (favoritesOf,
+  // state, document) и не должен получать реализацию из core поверх неё.
+  Object.assign(ctx, extra)
   // window — отдельный объект, как в renderer.js, загруженном модулем: объявления
   // верхнего уровня сами на него не попадают. Тест видит только явную привязку.
   // Если тест передал собственный window (MCP-панель) — не подменяем его.
   if (!ctx.window) ctx.window = {}
-  vm.createContext(ctx)
   for (const n of names) {
     // A helper may not exist yet (e.g. a regression test written before its
     // production seam): its absence then surfaces as a behavioural assertion
@@ -79,6 +83,37 @@ function sandbox(names, extra = {}) {
   }
   return ctx
 }
+
+test('renderer-core: index.html подключает общие файлы до renderer.js, глобальные имена совпадают', () => {
+  const html = readFileSync(path.join(ROOT, 'index.html'), 'utf8')
+  const scripts = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map(match => match[1])
+  assert.deepEqual(scripts, [
+    'renderer-core/message-limit.js',
+    'renderer-core/report-verdict.js',
+    'renderer-core/favorites.js',
+    'renderer.js'
+  ], 'core-файлы идут до renderer.js, CSP не требует inline-послаблений')
+  const ctx = vm.createContext({})
+  loadRendererCore(ctx)
+  for (const name of [
+    'mcpReportVerdict', 'mcpReportFileCheck', 'mcpMergeFileOutcomes', 'mcpReportProblemChats',
+    'mcpCodeTally', 'mcpFormatDuration', 'mcpErrorExplanation', 'mcpChatReasonText',
+    'normalizeMcpChatMessageLimit', 'mcpChatExportLimit', 'isValidChatMessageLimit', 'applyChatMessageLimit',
+    'favoritesOf', 'pinKeyOf', 'favoriteSortKey', 'sortFavoritesOrder'
+  ]) {
+    assert.equal(typeof ctx[name], 'function', 'глобальная функция renderer-core: ' + name)
+  }
+  assert.equal(ctx.ChatHubMessageLimit.normalizeMcpChatMessageLimit, ctx.normalizeMcpChatMessageLimit)
+  assert.equal(ctx.ChatHubReportVerdict.mcpReportVerdict, ctx.mcpReportVerdict)
+  assert.equal(ctx.ChatHubFavorites.sortFavoritesOrder, ctx.sortFavoritesOrder)
+  // UI-диапазон уже мостового, но целиком лежит внутри него.
+  assert.equal(ctx.UI_CHAT_MESSAGE_LIMIT.min, 10)
+  assert.equal(ctx.UI_CHAT_MESSAGE_LIMIT.max, 1000)
+  assert.equal(ctx.BRIDGE_CHAT_MESSAGE_LIMIT.min, 1)
+  assert.equal(ctx.BRIDGE_CHAT_MESSAGE_LIMIT.max, 10000)
+  assert.ok(ctx.BRIDGE_CHAT_MESSAGE_LIMIT.min <= ctx.UI_CHAT_MESSAGE_LIMIT.min)
+  assert.ok(ctx.UI_CHAT_MESSAGE_LIMIT.max <= ctx.BRIDGE_CHAT_MESSAGE_LIMIT.max)
+})
 
 test('taskbar badge mirrors unread only in favourites and clears at zero', () => {
   const calls = [], combined = []
@@ -2637,8 +2672,8 @@ function mcpPanel(cfg = {}, hub = {}) {
     window: { hub: api },
     Promise, Object, Array, String, Number, parseInt, Math, JSON
   })
-  // Константы и функции лимита сообщений: renderMcpSettings строит бегунок.
-  vm.runInContext(mcpChatLimitSource(), ctx)
+  // Константы и normalizeMcpChatMessageLimit уже загружены sandbox() из
+  // renderer-core/message-limit.js; mcpChatLimitControl извлечён из renderer.js.
   ctx.mcpProgressOff = null
   ctx.mcpRunTicker = null
   ctx.mcpExportRun = { running: false, startedAt: 0, progress: [], progressRepeat: null, report: null, runId: null, reattached: false, busyElsewhere: false }

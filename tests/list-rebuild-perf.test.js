@@ -20,6 +20,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
+const { loadRendererCore } = require('./renderer-core.cjs')
 
 const ROOT = path.resolve(__dirname, '..')
 const SOURCE = fs.readFileSync(path.join(ROOT, 'renderer.js'), 'utf8')
@@ -258,6 +259,7 @@ function createListEnv(count) {
     scheduleActSave: () => {},
     toast: () => {}
   })
+  loadRendererCore(ctx)
   for (const name of [
     'listPerfStats', 'listPerfReset', 'scheduleUnreadPresentation', 'chatRowIndex',
     'favoritesLabelIndex', 'reorderChatRows', 'favFocusSnapshot', 'restoreFavFocus',

@@ -976,6 +976,38 @@ test('chat-limit: разбор, порядок источников и «сам�
   assert.equal(result.omitted, 1)
 })
 
+test('chat-limit: UI и мост используют один контракт, диапазоны заданы явно', () => {
+  const ui = require('../renderer-core/message-limit.js')
+  const bridge = core('chat-limit')
+  // Мост — тот же модуль, а не копия правил: функции совпадают по ссылке.
+  assert.equal(bridge.isValidChatMessageLimit, ui.isValidChatMessageLimit)
+  assert.equal(bridge.parseChatMessageLimit, ui.parseChatMessageLimit)
+  assert.equal(bridge.resolveChatMessageLimit, ui.resolveChatMessageLimit)
+  assert.equal(bridge.applyChatMessageLimit, ui.applyChatMessageLimit)
+  assert.equal(bridge.DEFAULT_CHAT_MESSAGE_LIMIT, ui.DEFAULT_CHAT_MESSAGE_LIMIT)
+  assert.equal(bridge.MAX_CHAT_MESSAGE_LIMIT, ui.MAX_CHAT_MESSAGE_LIMIT)
+  // UI/экспортная сторона уже мостовой, но не выходит за её границы.
+  assert.equal(ui.MCP_CHAT_MESSAGE_LIMIT_MIN, 10)
+  assert.equal(ui.MCP_CHAT_MESSAGE_LIMIT_MAX, 1000)
+  assert.equal(ui.MCP_CHAT_MESSAGE_LIMIT_STEP, 10)
+  assert.equal(ui.MCP_CHAT_MESSAGE_LIMIT_DEFAULT, 200)
+  assert.ok(ui.BRIDGE_CHAT_MESSAGE_LIMIT.min <= ui.MCP_CHAT_MESSAGE_LIMIT_MIN)
+  assert.ok(ui.MCP_CHAT_MESSAGE_LIMIT_MAX <= ui.BRIDGE_CHAT_MESSAGE_LIMIT.max)
+  // Разные стороны сохраняют своё поведение: UI откатывается к прежнему,
+  // мост принимает явный CLI/env до ресурсного предела.
+  assert.equal(ui.normalizeMcpChatMessageLimit(10000, 300), 300)
+  assert.equal(ui.normalizeMcpChatMessageLimit(500), 500)
+  assert.equal(bridge.parseChatMessageLimit('10000'), 10000)
+  assert.equal(bridge.parseChatMessageLimit('10001'), null)
+  // main держит свою ветку clamp с предупреждениями, но числа обязаны совпадать
+  // с UI-контрактом; тест фиксирует это без исполнения main в этом стенде.
+  const mainSource = fs.readFileSync(path.join(root, 'main.js'), 'utf8')
+  const mainConst = name => Number(new RegExp('const ' + name + ' = (\\d+)').exec(mainSource)[1])
+  assert.equal(mainConst('MCP_CHAT_MESSAGE_LIMIT_MIN'), ui.MCP_CHAT_MESSAGE_LIMIT_MIN)
+  assert.equal(mainConst('MCP_CHAT_MESSAGE_LIMIT_MAX'), ui.MCP_CHAT_MESSAGE_LIMIT_MAX)
+  assert.equal(mainConst('MCP_CHAT_MESSAGE_LIMIT_DEFAULT'), ui.MCP_CHAT_MESSAGE_LIMIT_DEFAULT)
+})
+
 test('message-order: дедуп по id, хронология и undated-хвост', () => {
   const { buildChatWindow } = core('message-order')
   const entries = [

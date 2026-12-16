@@ -2,6 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
+import rendererCore from './renderer-core.cjs';
+const {loadRendererCore}=rendererCore;
 const src=readFileSync(new URL('../renderer.js',import.meta.url),'utf8');
 function fn(n){
  const m=new RegExp('(?:async )?function '+n+'\\s*\\([^)]*\\)\\s*\\{').exec(src);
@@ -25,6 +27,7 @@ function harness(service){
  let observations=pins.map(p=>({id:p.id,found:true,time:'вчера',count:0,mentions:0}));
  state.svcViews[service]={isConnected:true,addEventListener(){},executeJavaScript:async source=>{new vm.Script(source);return JSON.stringify({favs:observations,svcTotals:{total:0,mentions:0}})}};
  const ctx=vm.createContext({state,Date:Clock,console,setTimeout,clearTimeout,document:{querySelector(){return null}},favoritesOf:()=>state.cfg.pinned,svcViewFor:()=>state.svcViews[service],updateBadge(){},updateBadge2(){},renderChatList(){},scheduleActSave(){},mmTabCounts:async()=>{},mmLastPosts:async()=>{},tgSearchResolve:async()=>null,__chatHubGrabAvatar:function(){},formatMaxPreview:function(){},UNREAD_EXTRACTORS:{[service]:function(){}}});
+ loadRendererCore(ctx,['favorites.js']);
  for(const n of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','pollUnread','pollUnreadService','refreshUnreadPresentation','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','parseChatTime','fmtChatWhen','sortFavoritesByActivity','mergeLastMessageTime','activitySnapshot','ensureKeys','restorePreviewAuthor'])vm.runInContext(fn(n),ctx);
  return {ctx,state,set(rows){observations=rows}};
 }
@@ -92,6 +95,7 @@ test('startup sorts restored Telegram activity before the first background poll'
    setInterval(){return 0},setTimeout(){return 0},clearTimeout(){},
    buildTabs(){},applyTheme(){},applyLayout(){},applyBadgeVisibility(){},applyFavouriteDensity(){},refreshTabIcons(){},refreshUnreadPresentation(){},activateTab(){},initListSplitter(){},scheduleUnreadPolling(){},
    renderChatList(){rendered++}});
+ loadRendererCore(ctx,['favorites.js']);
  for(const n of ['cloneConfigForSave','configValuesEqual','configPatchAgainst','queueConfigSave','saveConfig','restorePreviewAuthor','ensureKeys','sortFavoritesByActivity','initServiceOpenListener','init'])vm.runInContext(fn(n),ctx);
  vm.runInContext('const UNREAD_POLL_BASE_MS = 5000', ctx);
  await ctx.init();
@@ -103,6 +107,7 @@ test('startup sorts restored Telegram activity before the first background poll'
  class Clock extends Date{constructor(...args){super(...(args.length?args:[clock]))}static now(){return clock}}
  const state={cfg:{pinned:[{id:'future'},{id:'today'}]},lastMsgAt:{future:at(16,18,6),today:at(16,16,33)},rankAct:{}};
  const ctx=vm.createContext({state,Date:Clock,renderChatList(){}});
+ loadRendererCore(ctx,['favorites.js']);
  vm.runInContext(fn('sortFavoritesByActivity'),ctx);
  ctx.sortFavoritesByActivity();
  assert.deepEqual(state.cfg.pinned.map(p=>p.id),['today','future']);

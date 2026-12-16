@@ -7,8 +7,10 @@ import { readFileSync, existsSync, mkdtempSync, mkdirSync, rmSync } from 'node:f
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
+import rendererCore from './renderer-core.cjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const { coreSourceAll } = rendererCore
 const source = readFileSync(path.join(root, 'renderer.js'), 'utf8')
 const css = readFileSync(path.join(root, 'styles.css'), 'utf8')
 const shell = readFileSync(path.join(root, 'index.html'), 'utf8')
@@ -96,6 +98,7 @@ before(async () => {
     'makeChatRow', 'setRowPreview', 'setRowAvatar', 'setRowBadge', 'applyFavFilter', 'syncChatSelection',
     'renderChatList', 'selectChat', 'sortFavoritesByActivity', 'removePinsTransaction', 'removePin', 'removeServiceTransaction', 'applyFavouriteDensity',
     'initSettingsTabs', 'buildSettings', 'renderSvcRows', 'renderCssRows', 'renderZoomRows', 'renderPinRows',
+    'notificationDeliveryStatus', 'flushSettingsDrafts',
     'favFocusSnapshot', 'restoreFavFocus', 'configWriteErrorText', 'settingStatusNode', 'setStatusText',
     'showSettingStatus', 'clearSettingStatus', 'saveSettingFrom', 'setPinRowWriteStatus',
     'mcpEl', 'normalizeMcpDepth', 'mcpDepthText', 'mcpShortText', 'mcpConnectorStatusText', 'mcpErrorExplanation',
@@ -105,6 +108,7 @@ before(async () => {
     'mcpIsProofCode', 'mcpReportProofNote', 'mcpReportLimitValue', 'mcpReportMessages',
     'mcpChatReasonText', 'mcpFormatDuration', 'mcpReportFileCheck', 'mcpMergeFileOutcomes', 'mcpReportVerdict',
     'mcpReportSummaryLine', 'mcpReportLimitInfo', 'mcpRetryMergeNote', 'mcpAppendRetryErrors', 'mcpVerdictStyle', 'mcpChatIsOk',
+    'mcpChatLimitControl',
     'mcpPanelNode', 'mcpProgressRemember', 'mcpProgressAppend', 'mcpProgressBlock', 'renderMcpRunning',
     'mcpRunningStatusLine', 'mcpRunTickerStart', 'mcpRunTickerStop',
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpSyncRunControls', 'mcpRenderRunResult',
@@ -113,7 +117,7 @@ before(async () => {
     'mcpCommitExportSettings', 'mcpConfirmBeforeRun',
     'renderMcpSettings', 'initMcpSettings', 'pollUnread'
   ].map(extract).join('\n') + '\n' +
-    source.slice(source.indexOf('/* MCP_CHAT_LIMIT_BEGIN */'), source.indexOf('/* MCP_CHAT_LIMIT_END */') + '/* MCP_CHAT_LIMIT_END */'.length) + '\n' +
+    coreSourceAll() + '\n' +
     source.slice(source.indexOf('const escapeHtml ='), source.indexOf('let toastTimer ='))
 
   await evaluate(`
