@@ -21,12 +21,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import rendererCore from './renderer-core.cjs'
 
 const { loadRendererCore } = rendererCore
-const source = readFileSync(new URL('../renderer.js', import.meta.url), 'utf8')
+const source = rendererCore.rendererSourceWithGuests()
 
 function block(begin, end) {
   const start = source.indexOf(begin)

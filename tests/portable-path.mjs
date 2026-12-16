@@ -38,6 +38,9 @@ test('portable distribution keeps its data beside ChatHub.exe', () => {
 test('portable packager validates the branded x64 launcher before archiving', () => {
   const packager = fs.readFileSync(new URL('../scripts/package-portable.mjs', import.meta.url), 'utf8')
   assert.match(packager, /process\.platform !== 'win32' \|\| process\.arch !== 'x64'/)
+  // renderer-core копируется каталогом: гостевые скрипты P2-16 входят в поставку.
+  assert.match(packager, /'renderer-core'/)
+  assert.ok(fs.existsSync(new URL('../renderer-core/guest-scripts.js', import.meta.url)))
   const launcherProbe = extractFrom(packager, 'installedLauncher')
   assert.match(launcherProbe, /for \(const name of \['electron\.exe'\]\)/)
   assert.doesNotMatch(launcherProbe, /ChatHub\.exe/)

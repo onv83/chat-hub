@@ -13,10 +13,10 @@ import './lifecycle.mjs'
 import './polling.mjs'
 import './virtualized.mjs'
 
-const { loadRendererCore } = rendererCore
+const { loadRendererCore, rendererSourceWithGuests, guestSource } = rendererCore
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const SRC = readFileSync(path.join(ROOT, 'renderer.js'), 'utf8')
+const SRC = rendererSourceWithGuests()
 
 // Зависимости единого вердикта выгрузки: табличные тесты и mcpReportLines
 // исполняют реальные функции renderer.js, а не их копии.
@@ -92,6 +92,7 @@ test('renderer-core: index.html подключает общие файлы до 
     'renderer-core/report-verdict.js',
     'renderer-core/favorites.js',
     'renderer-core/scheduler.js',
+    'renderer-core/guest-scripts.js',
     'renderer.js'
   ], 'core-файлы идут до renderer.js, CSP не требует inline-послаблений')
   const ctx = vm.createContext({})
@@ -107,6 +108,18 @@ test('renderer-core: index.html подключает общие файлы до 
   ]) {
     assert.equal(typeof ctx[name], 'function', 'глобальная функция renderer-core: ' + name)
   }
+  // P2-16: гостевые экстракторы — отдельный core-файл, но те же глобальные имена.
+  const guest = vm.createContext({})
+  vm.runInContext(guestSource(), guest)
+  for (const name of [
+    '__chatHubGrabAvatar', 'parseChatTime', '__chatHubScanRows', '__chatHubBoundedAvatar',
+    'formatMaxPreview', '__chatHubMmAuthScreen', '__chatHubMmUnread', '__chatHubTgAuthScreen',
+    '__chatHubTgUnread', '__chatHubMaxSession', '__chatHubMaxUnread',
+    '__chatHubYdxAuthScreen', '__chatHubYdxUnread'
+  ]) {
+    assert.equal(typeof guest[name], 'function', 'глобальная функция guest-scripts: ' + name)
+  }
+  assert.equal(guest.ChatHubGuestScripts.__chatHubTgUnread, guest.__chatHubTgUnread)
   assert.equal(ctx.ChatHubMessageLimit.normalizeMcpChatMessageLimit, ctx.normalizeMcpChatMessageLimit)
   assert.equal(ctx.ChatHubReportVerdict.mcpReportVerdict, ctx.mcpReportVerdict)
   assert.equal(ctx.ChatHubFavorites.sortFavoritesOrder, ctx.sortFavoritesOrder)

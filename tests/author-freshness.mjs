@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-const src = readFileSync(new URL('../renderer.js', import.meta.url), 'utf8')
+import rendererCore from './renderer-core.cjs'
+const { rendererSourceWithGuests } = rendererCore
+const src = rendererSourceWithGuests()
 function fn(name) {
   const start = src.search(new RegExp('^(?:async )?function ' + name + '\\(', 'm'))
   assert.notEqual(start, -1, name)

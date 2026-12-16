@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
-import { readFileSync } from 'node:fs'
 import { element } from './synthetic-dom.mjs'
-const source = readFileSync(new URL('../renderer.js', import.meta.url), 'utf8')
+import rendererCore from './renderer-core.cjs'
+const source = rendererCore.rendererSourceWithGuests()
 function load(ctx, name) {
   const start = source.search(new RegExp('(?:async )?function ' + name + '\\('))
   if (start < 0) return

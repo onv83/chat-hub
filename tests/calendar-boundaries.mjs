@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-const src=readFileSync(new URL('../renderer.js',import.meta.url),'utf8')
+import rendererCore from './renderer-core.cjs'
+const { rendererSourceWithGuests } = rendererCore
+const src = rendererSourceWithGuests()
 const start=src.indexOf('function parseChatTime(')
 const code=src.slice(start,src.indexOf('\n}',start)+2)
 function parse(text, now) {

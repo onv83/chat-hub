@@ -11,7 +11,8 @@ const path = require('node:path')
 const vm = require('node:vm')
 
 const ROOT = path.resolve(__dirname, '..')
-const SOURCE = fs.readFileSync(path.join(ROOT, 'renderer.js'), 'utf8')
+const { rendererSourceWithGuests } = require('./renderer-core.cjs')
+const SOURCE = rendererSourceWithGuests()
 
 function extractFunction(name) {
   const re = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\([^)]*\\)\\s*\\{')

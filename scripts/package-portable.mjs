@@ -44,6 +44,8 @@ const appFiles = [
   'package.json', 'main.js', 'preload.js', 'app-delivery-check.js', 'renderer.js', 'renderer-core', 'styles.css', 'index.html',
   'guest-notification-policy.js', 'mcp-export', 'build', 'LICENSE', 'NOTICE', 'README.md'
 ]
+// renderer-core копируется каталогом: guest-scripts.js (P2-16) попадает в
+// поставку тем же правилом, что message-limit/report-verdict/favorites.
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function rmWithRetry(target, attempts = 20) {

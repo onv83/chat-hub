@@ -31,13 +31,13 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import rendererCore from './renderer-core.cjs'
 
 const RENDERER = process.env.CHATHUB_RENDERER
   ? new URL('file://' + process.env.CHATHUB_RENDERER.replace(/\\/g, '/'))
   : new URL('../renderer.js', import.meta.url)
-const source = readFileSync(RENDERER, 'utf8')
+const source = rendererCore.rendererSourceWithGuests(RENDERER)
 
 function extractFunction(name) {
   const start = source.search(new RegExp('(?:async )?function ' + name + '\\('))

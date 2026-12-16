@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import rendererCore from './renderer-core.cjs';
-const {loadRendererCore}=rendererCore;
-const src=readFileSync(new URL('../renderer.js',import.meta.url),'utf8');
+const {loadRendererCore, rendererSourceWithGuests}=rendererCore;
+const src=rendererSourceWithGuests();
 function fn(n){
  const m=new RegExp('(?:async )?function '+n+'\\s*\\([^)]*\\)\\s*\\{').exec(src);
  if(!m)return '';
