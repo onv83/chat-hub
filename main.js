@@ -1340,6 +1340,7 @@ function mcpExportPlan(request) {
       scope: 'all_history',
       cutoffMs: Date.now(),
       runId: 'plan',
+      depthDays: mcpDepthDays(),
       exportAll: confirmed.exportAll
     })
     if (pinsMode) {
@@ -1641,7 +1642,7 @@ async function collectMaxPrefetchedOne(sender, chats, control) {
   if (!chat || !control || !Number.isSafeInteger(control.cutoffMs) || typeof control.runId !== 'string' || !control.runId) return done('error', 'MAX_CUTOFF_REQUIRED')
   if (!sender || typeof sender.executeJavaScript !== 'function') return done('error', 'MAX_COLLECT_FAILED')
   const request = maxPrefetchedRequest(chats, { hostBatch: true, cutoffMs: control.cutoffMs, runId: control.runId,
-    generation: crypto.randomBytes(16).toString('hex'), chatMessageLimit: control.chatMessageLimit })
+    windowStartMs: control.windowStartMs, generation: crypto.randomBytes(16).toString('hex'), chatMessageLimit: control.chatMessageLimit })
   const script = value => 'window.__chatHubCollectMaxHistory(' + JSON.stringify(value) + ')'
   const cancelGuest = () => {
     try { Promise.resolve(sender.executeJavaScript(script({ ...request, action: 'cancel' }))).catch(() => {}) } catch (e) {}
@@ -1774,7 +1775,7 @@ async function collectMaxPrefetchedOneLegacy(sender, chats, control) {
   }
   if (!sender || typeof sender.executeJavaScript !== 'function') return done()
   const request = maxPrefetchedRequest(chats, { hostBatch: true, cutoffMs: control.cutoffMs, runId: control.runId,
-    generation: crypto.randomBytes(16).toString('hex'), chatMessageLimit: control.chatMessageLimit })
+    windowStartMs: control.windowStartMs, generation: crypto.randomBytes(16).toString('hex'), chatMessageLimit: control.chatMessageLimit })
   const script = 'window.__chatHubCollectMaxHistory(' + JSON.stringify(request) + ')'
   const host = await mcpHostExecuteJavaScript(sender, script, request.timeoutMs, control)
   if (host.status === 'cancelled' || host.status === 'timeout') {
@@ -2156,6 +2157,7 @@ async function telegramPrefetchedAllHistory(sender, chat, control) {
   }
   const messageLimit = mcpChatMessageLimitValue(spec.chatMessageLimit)
   const base = { schemaVersion: 2, scope: 'all_history', cutoffMs: spec.cutoffMs, runId: spec.runId,
+    windowStartMs: spec.windowStartMs,
     chats: [{ pinId, url: chat.url, title: chat.title }], hostBatch: true,
     // Терпеливое открытие peer: бюджет по умолчанию 25 с, конфигурируется.
     peerReadyMs: mcpTgPeerReadyMs(),
@@ -2726,7 +2728,7 @@ ipcMain.handle('mcp:probe', async (event, service) => {
 function qaVisibleTgManifest(request, exportDir, cutoffMs, runId) {
   if (!qaMvpIsTargetDev() || process.env.CHATHUB_QA_EXPLICIT_MM_TEST || config.mcpExportAll !== false) return { ok: false, code: 'QA_SCOPE_BLOCKED' }
   try {
-    const full = mcpModules().plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, exportAll: true })
+    const full = mcpModules().plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays: mcpDepthDays(), exportAll: true })
     return require('./qa-tg-scope.cjs').selectOneTelegram(full, config.pinned, request, { dev: true, all: false, filter: false })
   } catch { return { ok: false, code: 'QA_SCOPE_PLAN_FAILED' } }
 }
@@ -2806,6 +2808,7 @@ ipcMain.handle('mcp:export-settings', async (event, patch) => {
         scope: 'all_history',
         cutoffMs: Date.now(),
         runId: 'settings',
+        depthDays: mcpDepthDays(),
         exportAll: false
       })
       if (!Array.isArray(manifest.chats) || !manifest.chats.length) {
@@ -2903,7 +2906,11 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
   if (pinsMode && !pinsWanted.length) return { ok: false, code: 'PINS_EMPTY' }
   const cutoffMs = Date.now()
   const runId = crypto.randomBytes(16).toString('hex')
-  let manifest = modules.plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, exportAll: config.mcpExportAll === true })
+  // Глубина и лимит — два независимых бюджета запуска. Обе границы считаются
+  // один раз здесь, чтобы MAX/TG-сборщик и мост отсекали по одному окну.
+  const depthDays = mcpDepthDays()
+  const windowStartMs = cutoffMs - depthDays * 24 * 60 * 60 * 1000
+  let manifest = modules.plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays, exportAll: config.mcpExportAll === true })
   if (pinsMode) {
     const selected = modules.plan.selectPins(manifest, pinsWanted)
     if (!selected.ok) return { ok: false, code: selected.code }
@@ -2930,7 +2937,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
   // было принять вне запуска и чтобы второй экспорт не пересёкся с первым.
   // Владелец запуска — проверенный event.sender: ему адресуются все события и
   // только его отмена/статус относятся к этому запуску.
-  const active = { phase: 'prefetch', service: '', chats: manifest.chats, runId, cutoffMs, scope: 'all_history', chatMessageLimit, startedAt: Date.now(), reattached: false }
+  const active = { phase: 'prefetch', service: '', chats: manifest.chats, runId, cutoffMs, depthDays, windowStartMs, scope: 'all_history', chatMessageLimit, startedAt: Date.now(), reattached: false }
   mcpExportActive = active
   mcpExportOwner = event.sender
   exportAudioStates = muteAllGuestsForExport()
@@ -2976,7 +2983,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
       active.service = 'max'
       const control = maxPrefetchControl(active)
       const checkpoint = new Map()
-      Object.assign(control, { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit, exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit } })
+      Object.assign(control, { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays, windowStartMs, chatMessageLimit, exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays, windowStartMs, chatMessageLimit } })
       // Дедлайн прогона для host-повтора: остаток бюджета проверяется перед
       // вторым вызовом сборщика.
       const maxRetryDeadlineMs = Date.now() + MAX_PREFETCH_TOTAL_MS
@@ -3053,7 +3060,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
       active.service = 'tg'
       const control = tgPrefetchControl(active)
       const checkpoint = new Map()
-      Object.assign(control, { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit, exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, chatMessageLimit } })
+      Object.assign(control, { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays, windowStartMs, chatMessageLimit, exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays, windowStartMs, chatMessageLimit } })
       // Дедлайн прогона TG для host-повтора: < 5 с остатка — без второго вызова.
       const tgRetryDeadlineMs = Date.now() + TG_PREFETCH_TOTAL_MS
       control.capture = (chat, entry) => {
@@ -3148,7 +3155,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     const { buildReport } = require('./mcp-export/bridge/report')
     const report = buildReport({ exportedAt: manifest.exportedAt, files: aggregate.files, chats: aggregate.chats, errors: aggregate.errors, notes: [...new Set(aggregate.notes)] })
     const complete = !active.cancelled && report.chats.length > 0 && report.errors.length === 0 && report.chats.every(chat => chat.status === 'ok' && chat.complete === true) && report.files.length > 0 && aggregate.fileOutcomes.length === report.files.length && aggregate.fileOutcomes.every(file => file.readback === 'verified')
-    Object.assign(report, { schemaVersion: 2, scope: 'all_history', runId, cutoffMs, fileOutcomes: aggregate.fileOutcomes, complete, truncated: !complete })
+    Object.assign(report, { schemaVersion: 2, scope: 'all_history', runId, cutoffMs, depthDays, fileOutcomes: aggregate.fileOutcomes, complete, truncated: !complete })
     if (aggregate.warnings.length) report.warnings = aggregate.warnings
     if (active.cancelled) Object.assign(report, { ok: false, code: 'EXPORT_CANCELLED', cancelled: true })
     outcome = { ok: report.ok === true, code: typeof report.code === 'string' ? report.code : '' }

@@ -5473,6 +5473,23 @@ test('MCP вердикт: таблица состояний — ok/complete, п�
       excludes: 'Выгружено полностью'
     },
     {
+      name: 'глубина выгрузки',
+      report: {
+        ok: true, complete: false, truncated: true, depthDays: 3,
+        files: [file('C:/out/a.md')],
+        chats: [{
+          service: 'mm', status: 'ok', complete: false, code: 'DEPTH_WINDOW',
+          depthDays: 3, depth: { days: 3, windowStartMs: 1763700000000, clipped: true, excluded: 4, undated: 0 },
+          reasons: ['DEPTH_WINDOW'], count: 2
+        }],
+        fileOutcomes: [outcome('C:/out/a.md')],
+        errors: []
+      },
+      state: 'depth', level: 'ok',
+      includes: 'за 3 дн',
+      excludes: 'Выгружено полностью'
+    },
+    {
       name: 'complete=true, но файл не подтверждён',
       report: {
         ok: true, complete: true, truncated: false,

@@ -102,6 +102,44 @@ function mcpReportLimitValue(report) {
   return unique.length === 1 ? unique[0] : 0
 }
 
+// DEPTH_WINDOW — пользовательское окно: история за пределами окна не
+// выгружалась, это не ошибка. DEPTH_UNDATED — сохранённое сообщение с
+// недоказуемой датой: полнота окна не подтверждена, вердикт остаётся
+// «не подтверждено», а не зелёным «ограничено глубиной».
+function mcpIsDepthCode(code) {
+  const value = code === null || code === undefined ? '' : String(code)
+  return value === 'DEPTH_WINDOW' || value === 'DEPTH_UNDATED'
+}
+
+function mcpChatIsDepthWindow(chat) {
+  if (!chat || typeof chat !== 'object') return false
+  if (chat.depth && typeof chat.depth === 'object' && chat.depth.clipped === true) return true
+  if (String(chat.code || '') === 'DEPTH_WINDOW') return true
+  return Array.isArray(chat.reasons) && chat.reasons.includes('DEPTH_WINDOW')
+}
+
+function mcpChatHasDepthUndated(chat) {
+  if (!chat || typeof chat !== 'object') return false
+  if (String(chat.code || '') === 'DEPTH_UNDATED') return true
+  return Array.isArray(chat.reasons) && chat.reasons.includes('DEPTH_UNDATED')
+}
+
+// Дни глубины: отчёт моста несёт depthDays, старые/синтетические отчёты —
+// только depth.days у чатов. Разные значения в одном прогоне не схлопываем.
+function mcpReportDepthDays(report) {
+  if (Number.isInteger(report && report.depthDays) && report.depthDays >= 1 && report.depthDays <= 30) return report.depthDays
+  const chats = report && Array.isArray(report.chats) ? report.chats : []
+  const values = []
+  for (const chat of chats) {
+    if (!mcpChatIsDepthWindow(chat)) continue
+    const value = chat && chat.depth && Number.isInteger(chat.depth.days)
+      ? chat.depth.days
+      : (Number.isInteger(chat && chat.depthDays) ? chat.depthDays : null)
+    if (value && !values.includes(value)) values.push(value)
+  }
+  return values.length === 1 ? values[0] : 0
+}
+
 function mcpReportMessages(report) {
   const chats = report && Array.isArray(report.chats) ? report.chats : []
   let fromChats = 0
@@ -223,9 +261,13 @@ function mcpReportVerdict(report) {
     return code === 'CHAT_MESSAGE_LIMIT' || code === 'TG_MESSAGE_LIMIT'
   }
   const limited = chats.filter(chat => chat && (chat.limited === true || limitCode(chat)))
+  const depthChats = chats.filter(mcpChatIsDepthWindow)
   const nonComplete = chats.filter(chat => !(chat && chat.status === 'ok' && chat.complete === true))
-  // Неполнота, которую нельзя объяснить штатным лимитом пользователя.
-  const nonCompleteUnlimited = nonComplete.filter(chat => !(chat && chat.limited === true) && !limitCode(chat))
+  // Неполнота, которую нельзя объяснить штатным лимитом пользователя или
+  // выбранным окном глубины: только она делает вердикт «не подтверждено».
+  // DEPTH_UNDATED сюда не входит: недоказуемая дата — это неизвестность.
+  const nonCompleteUnlimited = nonComplete.filter(chat =>
+    !(chat && chat.limited === true) && !limitCode(chat) && !mcpChatIsDepthWindow(chat))
   const cancelled = report.cancelled === true || topCode === 'EXPORT_CANCELLED'
   const proof = mcpReportProofNote(report)
   // Длительность известна после завершения прогона (report.durationMs): суффикс
@@ -328,6 +370,33 @@ function mcpReportVerdict(report) {
       'Коды: ' + mcpCodeTally(warnings))
   }
 
+  // Глубина выгрузки — штатное окно пользователя, а не ошибка. Но «Выгружено
+  // полностью» здесь запрещено: за границей окна история не читалась/отсечена.
+  // Ветка стоит до verified: даже если источник доказал EOF, выгружено окно.
+  if (depthChats.length && !nonCompleteUnlimited.length && fileCheck.complete && report.ok !== false) {
+    const depthDays = mcpReportDepthDays(report)
+    const depthText = depthDays ? ' за ' + depthDays + ' дн.' : ' с ограничением глубины'
+    const limitText = limited.length
+      ? '; лимит' + (limit ? ' ' + limit + ' сообщений на чат' : ' пользователя')
+      : ''
+    // Причина DEPTH_WINDOW/DEPTH_UNDATED должна быть видна и в вердикте, а не
+    // только в полном отчёте по чатам.
+    const depthCodes = []
+    for (const chat of depthChats) {
+      for (const code of Array.isArray(chat.reasons) ? chat.reasons : []) {
+        if (mcpIsDepthCode(code) && !depthCodes.includes(code)) depthCodes.push(code)
+      }
+      if (mcpIsDepthCode(chat.code) && !depthCodes.includes(String(chat.code))) depthCodes.push(String(chat.code))
+    }
+    const noteLead = depthCodes.length ? depthCodes.join(', ') + ': ' : ''
+    return result('depth', 'ограничено глубиной', 'ok',
+      'Выгружено' + depthText + ': ' + files.length + ' файлов, ' + messages +
+        ' сообщений — файлы записаны и проверены' + limitText + '; ограничение глубины — не ошибка' + spent,
+      'Выгружено' + depthText + ': файлов ' + files.length + ', сообщений ' + messages +
+        ' — файлы записаны и проверены; полнота истории ограничена глубиной выгрузки.' + limitText + '.',
+      (noteLead + 'Глубина' + (depthDays ? ' ' + depthDays + ' дн.' : '') + ' задана пользователем — это не ошибка. ' + proof).trim())
+  }
+
   // Полный успех: файлы записаны и проверены, все чаты complete, не усечено.
   if (report.ok !== false && report.complete === true && report.truncated !== true &&
       fileCheck.complete && !nonComplete.length) {
@@ -422,6 +491,10 @@ function mcpChatReasonText(chat) {
     mcpReportExtraErrors,
     mcpCodeTally,
     mcpReportLimitValue,
+    mcpReportDepthDays,
+    mcpIsDepthCode,
+    mcpChatIsDepthWindow,
+    mcpChatHasDepthUndated,
     mcpReportMessages,
     mcpIsProofCode,
     mcpReportProofNote,

@@ -25,6 +25,15 @@ const { readUtf8Stream, limitFromEnv, DEFAULT_MAX_MANIFEST_BYTES } = require('..
 const { normalizeEntryName, prepareEntries, findOwnedName, hasOwnerMarker } = require('../core/naming-plan')
 
 const DAY_MS = 24 * 60 * 60 * 1000
+// v2 без depthDays — пакет старой сборки: сохраняем прежний дефолт глубины,
+// чтобы окно не стало внезапно бесконечным.
+const DEFAULT_DEPTH_DAYS = 7
+
+// Глубина окна из manifest: только целое 1..30 (assertManifest уже проверил
+// явное значение); отсутствие даёт дефолт.
+function depthDaysOf(manifest) {
+  return Number.isInteger(manifest && manifest.depthDays) ? manifest.depthDays : DEFAULT_DEPTH_DAYS
+}
 // Fixed TG diagnostics that may cross the report boundary. A code is a label,
 // never proof of the source: identity and feed-owner checks remain authoritative.
 const TG_BRIDGE_CODES = new Set([
@@ -169,18 +178,19 @@ function assertManifest(manifest) {
   if (manifest.chatMessageLimit !== undefined && !isValidChatMessageLimit(manifest.chatMessageLimit)) {
     throw makeError('MANIFEST_INVALID', `chatMessageLimit должен быть целым числом от 1 до 10000`)
   }
-  if (manifest.schemaVersion === 2) {
-    if (manifest.scope !== 'all_history' || !Number.isSafeInteger(manifest.cutoffMs) || !Number.isFinite(new Date(manifest.cutoffMs).getTime()) || typeof manifest.runId !== 'string' || !manifest.runId || manifest.runId.length > 128) {
-      throw makeError('MANIFEST_INVALID', 'некорректный запрос v2')
-    }
-    return
-  }
   // depthDays — только целое 1..30; отсутствие допустимо (дефолт 7).
+  // Проверка общая для legacy и v2: глубина — часть контракта обоих форматов.
   if (manifest.depthDays !== undefined) {
     const depthDays = manifest.depthDays
     if (typeof depthDays !== 'number' || !Number.isInteger(depthDays) || depthDays < 1 || depthDays > 30) {
       throw makeError('MANIFEST_INVALID', 'depthDays должен быть целым числом от 1 до 30')
     }
+  }
+  if (manifest.schemaVersion === 2) {
+    if (manifest.scope !== 'all_history' || !Number.isSafeInteger(manifest.cutoffMs) || !Number.isFinite(new Date(manifest.cutoffMs).getTime()) || typeof manifest.runId !== 'string' || !manifest.runId || manifest.runId.length > 128) {
+      throw makeError('MANIFEST_INVALID', 'некорректный запрос v2')
+    }
+    return
   }
 }
 
@@ -376,9 +386,15 @@ async function runExportInner(manifest, options = {}) {
   if (chats.some(chat => chat && chat.limited === true)) {
     notes.push(`CHAT_MESSAGE_LIMIT: в части чатов сохранены только самые новые ${chatLimit} сообщений; документ ограничен.`)
   }
+  if (chats.some(chat => chat && chat.depth && chat.depth.clipped === true)) {
+    notes.push(`DEPTH_WINDOW: сохранены сообщения за последние ${depthDaysOf(manifest)} дн.; документ ограничен глубиной выгрузки.`)
+  }
+  if (chats.some(chat => chat && Number(chat.depthUndated) > 0)) {
+    notes.push('DEPTH_UNDATED: часть сообщений без доказуемой даты сохранена; попадание в окно глубины не подтверждено.')
+  }
   const report = buildReport({ exportedAt, files, chats, errors, notes })
   const complete = chats.length > 0 && errors.length === 0 && chats.every(chat => chat.status === 'ok' && chat.complete === true) && files.length > 0 && fileOutcomes.length === files.length && fileOutcomes.every(file => file.readback === 'verified')
-  Object.assign(report, { schemaVersion: 2, scope: 'all_history', cutoffMs: manifest.cutoffMs, runId: manifest.runId, fileOutcomes, complete, truncated: !complete })
+  Object.assign(report, { schemaVersion: 2, scope: 'all_history', cutoffMs: manifest.cutoffMs, runId: manifest.runId, depthDays: depthDaysOf(manifest), fileOutcomes, complete, truncated: !complete })
   if (warnings.length) report.warnings = warnings
   return report
 }
@@ -388,11 +404,13 @@ async function runExportBatch(manifest, options = {}) {
 
   const isV2 = manifest.schemaVersion === 2
   const now = isV2 ? new Date(manifest.cutoffMs) : (options.now instanceof Date ? options.now : new Date())
-  const depthDays = isV2 ? null : (Number.isFinite(manifest.depthDays) ? manifest.depthDays : 7)
+  const depthDays = depthDaysOf(manifest)
   const limit = Number.isFinite(options.limit) ? options.limit : 200
   const chatLimit = resolveChatMessageLimit(options.chatMessageLimit, manifest.chatMessageLimit, process.env.CHATHUB_CHAT_MESSAGE_LIMIT)
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30000
-  const windowStartMs = isV2 ? undefined : now.getTime() - depthDays * DAY_MS
+  // Единая граница глубины: для v2 она отсчитывается от cutoff запуска, а не от
+  // часов моста, чтобы сборщик MAX и фильтр сообщений не разъезжались.
+  const windowStartMs = now.getTime() - depthDays * DAY_MS
   const exportedAt = typeof manifest.exportedAt === 'string' && manifest.exportedAt
     ? manifest.exportedAt
     : formatExportedAt(now)
@@ -750,6 +768,10 @@ async function runExportBatch(manifest, options = {}) {
       let characterCount = 0
       let processed = 0
       let excludedAfterCutoff = 0
+      // Отсечённые сообщения старше окна. Сообщения без доказуемой даты не
+      // отсекаются: их возраст неизвестен, поэтому они сохраняются и
+      // помечаются DEPTH_UNDATED (см. ниже).
+      let excludedByDepth = 0
       for (const rawMessage of deduped) {
         if (isV2 && rawMessage && Array.isArray(rawMessage.links) && rawMessage.links.length > 1024) { resourceLimited = true; break }
         const explicitMs = !!(isV2 && rawMessage && typeof rawMessage === 'object' && Object.prototype.hasOwnProperty.call(rawMessage, 'timestampMs'))
@@ -798,21 +820,35 @@ async function runExportBatch(manifest, options = {}) {
           const ambiguousUnits = !explicitMs && (typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw)))) && Math.abs(value) >= 1e9 && Math.abs(value) < 1e11
           if ((message && message.dayOnly === true) || (explicitMs && !Number.isSafeInteger(raw)) || ambiguousUnits || (typeof raw === 'string' && !Number.isFinite(Number(raw)) && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(raw.trim())) || !Number.isFinite(new Date(value).getTime())) value = NaN
         }
-        if (isV2 && (!Number.isFinite(value) || value <= manifest.cutoffMs)) {
+        if (isV2) {
           // The current Markdown table normalizes whitespace, merges links into
           // text and renders timestamps to minutes. Report such losses explicitly.
           const normalizes = v => typeof v === 'string' && (v !== v.trim() || /[\r\n]|[ \t]{2,}/.test(v))
+          // День без времени и недоказуемая метка: возраст сообщения неизвестен,
+          // поэтому окно глубины для него не доказано. Сообщение сохраняем (не
+          // теряем данные), но чат получает DEPTH_UNDATED и не может быть
+          // «полным». Исключать его молча — значит выдать неизвестное за старое.
+          if (!Number.isFinite(value)) {
+            if (normalizes(message.text) || normalizes(message.author) || normalizes(message.messageId) ||
+                (Array.isArray(message.links) && message.links.length > 0)) displayFieldsNormalized = true
+            collected.push({ message: { ...message, cutoffUncertain: true }, time: NaN })
+            continue
+          }
+          if (value > manifest.cutoffMs) { excludedAfterCutoff += 1; continue }
+          // Строгая граница: ровно N дней назад включается, на миллисекунду
+          // старше — уже вне окна.
+          if (value < windowStartMs) { excludedByDepth += 1; continue }
           if (normalizes(message.text) || normalizes(message.author) || normalizes(message.messageId) ||
               (Array.isArray(message.links) && message.links.length > 0) ||
-              (Number.isFinite(value) && message.dayOnly !== true && value % 60000 !== 0)) displayFieldsNormalized = true
-        }
-        if (!Number.isFinite(value)) {
-          const uncertain = isV2 && message && typeof message === 'object' ? { ...message, cutoffUncertain: true } : message
-          collected.push({ message: uncertain, time: NaN })
+              (message.dayOnly !== true && value % 60000 !== 0)) displayFieldsNormalized = true
+          collected.push({ message, time: value })
           continue
         }
-        if (isV2 && value > manifest.cutoffMs) { excludedAfterCutoff++; continue }
-        if (!isV2 && value < windowStartMs) continue
+        if (!Number.isFinite(value)) {
+          collected.push({ message, time: NaN })
+          continue
+        }
+        if (value < windowStartMs) continue
         collected.push({ message, time: value })
       }
       // Единый предел сообщений на чат (все сервисы): берём самые новые.
@@ -834,6 +870,9 @@ async function runExportBatch(manifest, options = {}) {
       const chatLimited = chatWindow.limited || adapterLimited
       const limitReason = `лимит: сохранены самые новые ${chatLimit} сообщений чата, документ ограничен`
       const undatedCount = chatWindow.undated
+      // В отчёт идёт только сохранённое в документе: undated, отброшенные
+      // лимитом, уже покрыты причиной CHAT_MESSAGE_LIMIT.
+      const depthUndatedCount = isV2 ? undatedCount : 0
       const count = messages.length
       let fromTs = null
       let toTs = null
@@ -862,6 +901,14 @@ async function runExportBatch(manifest, options = {}) {
       }
       const sourceClaim = isV2 ? { ...(attestation || {}), acquisition: result.acquisition, reasons: result.reasons } : null
       const acquisition = isV2 ? classifyAcquisition(sourceClaim, undatedCount, identityValid) : null
+      // Глубина: отсечение сообщений старше окна и сохранённые сообщения с
+      // недоказуемой датой — обе причины запрещают «полный» результат, даже
+      // если источник доказал EOF по всей истории. Пользователь просил окно,
+      // значит выгружено ровно окно, а не вся история.
+      const depthClipped = isV2 && excludedByDepth > 0
+      const depthWindowLimited = depthClipped || depthUndatedCount > 0
+      if (acquisition && depthClipped && !acquisition.reasons.includes('DEPTH_WINDOW')) acquisition.reasons.push('DEPTH_WINDOW')
+      if (acquisition && isV2 && depthUndatedCount > 0 && !acquisition.reasons.includes('DEPTH_UNDATED')) acquisition.reasons.push('DEPTH_UNDATED')
       // TG: preserve the concrete failure cause instead of letting the report
       // code fall back to SOURCE_ERROR. Only the fixed set crosses; arbitrary
       // renderer text never becomes a code.
@@ -971,7 +1018,7 @@ async function runExportBatch(manifest, options = {}) {
         acquisition.acquisition = 'cancelled'
         if (!acquisition.reasons.includes('SOURCE_CANCELLED')) acquisition.reasons.push('SOURCE_CANCELLED')
       }
-      const coverage = chatLimited ? 'truncated' : (isV2 ? (acquisition.acquisition === 'complete' ? 'full' : 'truncated') : (typeof result.coverage === 'string' && result.coverage
+      const coverage = (chatLimited || depthWindowLimited) ? 'truncated' : (isV2 ? (acquisition.acquisition === 'complete' ? 'full' : 'truncated') : (typeof result.coverage === 'string' && result.coverage
         ? result.coverage
         : classifyCoverage({ kind: result.kind, limit, count, oldestTs: oldestTimestamp(finalDated), windowStartMs })))
 
@@ -1056,16 +1103,27 @@ async function runExportBatch(manifest, options = {}) {
               : (chatLimited ? limitReason : '')),
         messages
       }
+      const depthCode = depthClipped ? 'DEPTH_WINDOW' : (depthUndatedCount > 0 ? 'DEPTH_UNDATED' : null)
       const okEntry = {
         pinId: chat.pinId,
         service: chat.service,
         status: 'ok',
-        code: chatLimited ? 'CHAT_MESSAGE_LIMIT' : (runMismatch ? 'RUN_MISMATCH' : (tgDiagnosticCode || maxDiagnosticCode || (resourceLimited ? 'RESOURCE_LIMIT' : null))),
+        code: chatLimited ? 'CHAT_MESSAGE_LIMIT' : (depthCode || (runMismatch ? 'RUN_MISMATCH' : (tgDiagnosticCode || maxDiagnosticCode || (resourceLimited ? 'RESOURCE_LIMIT' : null)))),
         coverage: isV2 ? 'truncated' : coverage,
         count,
         undated: undatedCount,
         ...(chatLimited ? { limited: true, messageLimit: chatLimit, ...(chatWindow.limited && !adapterLimited && chatWindow.omitted > 0 ? { omitted: chatWindow.omitted } : {}) } : {}),
-        ...(isV2 ? { ...acquisition, sourceCoverage: coverage, excludedAfterCutoff, complete: false } : {})
+        ...(isV2 ? {
+          ...acquisition,
+          depthDays,
+          windowStartMs,
+          depth: { days: depthDays, windowStartMs, clipped: depthClipped, excluded: excludedByDepth, undated: depthUndatedCount },
+          excludedByDepth,
+          depthUndated: depthUndatedCount,
+          sourceCoverage: coverage,
+          excludedAfterCutoff,
+          complete: false
+        } : {})
       }
       if (!isV2 && typeof result.reason === 'string' && result.reason.trim() !== '') {
         okEntry.reason = safe(result.reason.trim()) + (chatLimited ? '; ' + limitReason : '')
@@ -1722,7 +1780,7 @@ async function runExportBatch(manifest, options = {}) {
     const report = buildReport({ exportedAt, files, chats, errors, notes, requiredNotes })
     if (isV2) {
       const complete = chats.length > 0 && errors.length === 0 && chats.every(chat => chat.status === 'ok' && chat.complete === true) && groups.size > 0 && fileOutcomes.length === groups.size && fileOutcomes.every(file => file.readback === 'verified')
-      Object.assign(report, { schemaVersion: 2, scope: 'all_history', cutoffMs: manifest.cutoffMs, runId: manifest.runId, fileOutcomes, complete, truncated: !complete })
+      Object.assign(report, { schemaVersion: 2, scope: 'all_history', cutoffMs: manifest.cutoffMs, runId: manifest.runId, depthDays, fileOutcomes, complete, truncated: !complete })
     }
     if (warnings.length) report.warnings = warnings
     return report

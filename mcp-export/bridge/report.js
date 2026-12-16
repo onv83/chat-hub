@@ -104,6 +104,22 @@ function buildReport({ exportedAt, files, chats, errors, notes, requiredNotes } 
       entry.reasons = chat.reasons
       entry.dimensions = chat.dimensions
       entry.excludedAfterCutoff = chat.excludedAfterCutoff || 0
+      // Окно глубины: дни, граница, отсечённые старые сообщения и сохранённые
+      // сообщения без доказуемой даты. Без этой проекции вердикт не смог бы
+      // отличить «полную историю» от честно ограниченного окна.
+      if (Number.isInteger(chat.depthDays)) entry.depthDays = chat.depthDays
+      if (Number.isSafeInteger(chat.windowStartMs)) entry.windowStartMs = chat.windowStartMs
+      if (Number.isFinite(chat.excludedByDepth)) entry.excludedByDepth = chat.excludedByDepth
+      if (Number.isFinite(chat.depthUndated)) entry.depthUndated = chat.depthUndated
+      if (chat.depth && typeof chat.depth === 'object' && !Array.isArray(chat.depth)) {
+        entry.depth = {
+          days: Number.isInteger(chat.depth.days) ? chat.depth.days : null,
+          windowStartMs: Number.isSafeInteger(chat.depth.windowStartMs) ? chat.depth.windowStartMs : null,
+          clipped: chat.depth.clipped === true,
+          excluded: Number.isFinite(chat.depth.excluded) ? chat.depth.excluded : 0,
+          undated: Number.isFinite(chat.depth.undated) ? chat.depth.undated : 0
+        }
+      }
       entry.complete = chat.complete === true
     }
     if (chat && chat.title !== undefined) {

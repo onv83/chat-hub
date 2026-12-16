@@ -7,6 +7,13 @@ const { parseProjects } = require('./projects')
 // Сервисы, которые экспорт умеет выгружать. ydx адресуется точным названием из
 // пина (адаптер ищет чат в избранном коннектора), поэтому chatId из URL не нужен.
 const EXPORT_SERVICES = new Set(['mm', 'max', 'ydx', 'tg'])
+const DAY_MS = 24 * 60 * 60 * 1000
+
+// Глубина окна v2: та же граница в днях, что у MAX/Телемоста и моста.
+// Недопустимое значение не попадает в manifest: безопасный дефолт 7.
+function normalizeV2DepthDays(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 30 ? value : 7
+}
 
 const localDateTime = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Novosibirsk',
@@ -128,6 +135,7 @@ function buildManifest(pins, options) {
     }
     chats.push(hasProject ? { ...base, projects, ...pinMeta } : { ...base, projects, projectless: true, ...pinMeta })
   }
+  const depthDays = normalizeV2DepthDays(options.depthDays)
   return {
     exportedAt: formatExportedAt(options.now),
     ...(options.schemaVersion === 2 ? {
@@ -135,7 +143,10 @@ function buildManifest(pins, options) {
       scope: 'all_history',
       cutoffMs: options.cutoffMs,
       runId: options.runId,
-      depthDays: null
+      depthDays,
+      // Граница окна считается от cutoff запуска: мост и сборщик MAX обязаны
+      // видеть одну и ту же миллисекундную границу.
+      windowStartMs: Number.isSafeInteger(options.cutoffMs) ? options.cutoffMs - depthDays * DAY_MS : null
     } : { depthDays: options.depthDays }),
     exportDir: options.exportDir,
     ...(options.schemaVersion === 2 ? { selectedChats: selectedChatRefs(chats) } : {}),

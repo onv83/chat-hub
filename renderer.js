@@ -11155,6 +11155,7 @@ function mcpChatLimitControl(options = {}) {
     max: String(MCP_CHAT_MESSAGE_LIMIT_MAX),
     step: String(MCP_CHAT_MESSAGE_LIMIT_STEP),
     value: String(committed),
+    title: 'Сколько самых новых сообщений сохранять на чат после фильтра по глубине',
     attrs: {
       'aria-label': 'Лимит сообщений на чат',
       'aria-valuemin': String(MCP_CHAT_MESSAGE_LIMIT_MIN),
@@ -11470,6 +11471,9 @@ function mcpReportLines(report) {
     }
   }
   let undated = 0
+  let depthExcluded = 0
+  let depthUndated = 0
+  let depthDays = 0
   let incomplete = report.truncated === true
   if (!chats.length) {
     lines.push('Чатов в отчёте нет.')
@@ -11483,6 +11487,12 @@ function mcpReportLines(report) {
       const count = Number.isFinite(chat && chat.count) ? ', сообщений: ' + chat.count : ''
       const noDate = Number.isFinite(chat && chat.undated) ? chat.undated : 0
       if (noDate > 0) undated += noDate
+      const depthInfo = chat && chat.depth && typeof chat.depth === 'object' ? chat.depth : null
+      if (depthInfo) {
+        if (Number.isFinite(depthInfo.excluded)) depthExcluded += depthInfo.excluded
+        if (Number.isFinite(depthInfo.undated)) depthUndated += depthInfo.undated
+        if (Number.isInteger(depthInfo.days)) depthDays = Math.max(depthDays, depthInfo.days)
+      }
       if (chat && (chat.coverage === 'truncated' || chat.coverage === 'window')) incomplete = true
       const reason = chat && (chat.status === 'error' || chat.status === 'skipped') ? reasonOf(chat) : ''
       const codes = Array.isArray(chat && chat.reasons) ? chat.reasons.filter(code => typeof code === 'string' && /^[A-Z_]{1,40}$/.test(code)).slice(0, 12) : []
@@ -11538,8 +11548,16 @@ function mcpReportLines(report) {
     }
   }
   if (undated > 0) lines.push('Сообщений без даты: ' + undated + '. Они сохранены, но их время неизвестно.')
+  // Окно глубины: сколько отсечено и сколько сохранено с недоказуемой датой.
+  // Отдельная строка не даёт принять ограничение пользователя за ошибку.
+  if (depthExcluded > 0 || depthUndated > 0) {
+    lines.push('Глубина: ' + (depthDays ? depthDays + ' дн.' : 'окно') +
+      (depthExcluded > 0 ? '; исключено старше окна: ' + depthExcluded : '') +
+      (depthUndated > 0 ? '; без доказуемой даты: ' + depthUndated : '') +
+      '. Ограничение глубины — не ошибка.')
+  }
   if (files.length && chats.some(chat => chat && chat.service === 'tg')) lines.push('Telegram: файлы изображений не выгружаются; обнаруженное фото без текста отмечается в MD.')
-  if (incomplete && verdict.state !== 'verified' && verdict.state !== 'limit') {
+  if (incomplete && verdict.state !== 'verified' && verdict.state !== 'limit' && verdict.state !== 'depth') {
     lines.push('Полнота истории не подтверждена или выгрузка прервана; сведения о тредах, вложениях и типах проверяйте в отчёте.')
   }
   // Окно MAX могло быть закрыто или сеанс завершён: один совет на весь отчёт,
@@ -12565,8 +12583,9 @@ function renderMcpSettings(host) {
   })
   const dirRow = mcpEl('div', { class: 'mcp-row' }, [dirLabel, dirInput, chooseBtn, openBtn, dirStatus])
 
-  // Глубина выгрузки: граница окна depthDays (main превращает её в
-  // windowStartMs для MAX/Телемоста). Значение — целое 1..30, живёт в конфиге.
+  // Глубина выгрузки: окно depthDays от cutoff запуска. Main передаёт ту же
+  // границу (windowStartMs) сборщику MAX/TG, а мост отсекает по ней сообщения
+  // до применения лимита. Значение — целое 1..30, живёт в конфиге.
   const depth = normalizeMcpDepth(state.cfg && state.cfg.mcpExportDepthDays)
   const depthLabel = mcpEl('label', { class: 'mcp-label', text: 'Глубина выгрузки', attrs: { for: 'mcp-depth' } })
   const depthInput = mcpEl('input', {
@@ -12577,12 +12596,13 @@ function renderMcpSettings(host) {
     max: '30',
     step: '1',
     value: String(depth),
-    attrs: { 'aria-valuetext': mcpDepthText(depth) }
+    title: 'Сколько дней истории выгружать: сообщения старше окна не попадут в файл',
+    attrs: { 'aria-valuetext': mcpDepthText(depth), 'aria-describedby': 'mcp-depth-note' }
   })
   const depthValue = mcpEl('span', { id: 'mcp-depth-label', class: 'mcp-depth-label', text: mcpDepthText(depth), attrs: { 'aria-live': 'polite' } })
   const depthRow = mcpEl('div', { class: 'mcp-row mcp-depth' }, [depthLabel, depthInput, depthValue])
 
-  const historyNote = mcpEl('div', { text: 'Цель — вся доступная история до начала запуска. Проектные MD сохраняются частями по чатам с общим номером запуска. Ограничения источников могут сократить выгрузку; проверяйте отчёт.' })
+  const historyNote = mcpEl('div', { id: 'mcp-depth-note', text: 'Цель — история за выбранную глубину; внутри окна на чат сохраняются самые новые сообщения из лимита. Проектные MD сохраняются частями по чатам с общим номером запуска. Ограничения источников могут сократить выгрузку; проверяйте отчёт.' })
 
   // Бегунок лимита сообщений на чат: значение живёт в конфиге рядом с
   // mcpExportAll и попадает в каждый запуск выгрузки.

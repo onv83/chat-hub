@@ -479,10 +479,12 @@ test('mcpExport: manifest содержит только пины с проект
   const f = fixture(t, { config: exportConfig(exportDir) })
   const pending = f.invoke('mcp:export')
   const manifest = sentManifest(f.children[0])
-  // v2 идёт по всей истории: глубины в днях в пакете нет, граница — cutoffMs.
+  // v2 идёт по всей истории, но окно глубины задано явно: дни из конфига
+  // переносятся в manifest вместе с той же миллисекундной границей.
   assert.equal(manifest.schemaVersion, 2)
   assert.equal(manifest.scope, 'all_history')
-  assert.equal(manifest.depthDays, null)
+  assert.equal(manifest.depthDays, 30)
+  assert.equal(manifest.windowStartMs, manifest.cutoffMs - 30 * 24 * 60 * 60 * 1000)
   assert.ok(Number.isSafeInteger(manifest.cutoffMs) && manifest.cutoffMs > 0)
   assert.equal(manifest.exportDir, exportDir)
   // v2 запускает мост на каждый чат: в пакете ровно один выбранный чат,
@@ -1452,6 +1454,11 @@ test('mcpExport: MAX coverage и граница глубины доходят и
   assert.ok(Math.abs(Date.now() - 30 * 24 * 60 * 60 * 1000 - request.windowStartMs) < 60000,
     'граница глубины — 30 дней от текущего момента')
   assert.ok(Number.isSafeInteger(request.cutoffMs), 'у запуска общий cutoff')
+  // Оба бюджета уходят сборщику и в manifest: окно глубины и лимит сообщений.
+  assert.equal(request.chatMessageLimit, 200, 'лимит сообщений на чат — в запросе MAX')
+  assert.equal(request.windowStartMs, request.cutoffMs - 30 * 24 * 60 * 60 * 1000, 'граница глубины — от cutoff запуска')
+  assert.equal(sentManifest(f.children[0]).depthDays, 30)
+  assert.equal(sentManifest(f.children[0]).windowStartMs, request.windowStartMs)
   const maxChat = sentManifest(f.children[0]).chats[0]
   // Собранное окно доезжает до manifest; «full» MAX не выдаёт.
   assert.equal(maxChat.prefetched.coverage, 'truncated')
