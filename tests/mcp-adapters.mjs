@@ -582,11 +582,38 @@ test('ydx: вложения и пересланные сообщения не в
   const { ctx } = ydxCtx(ydxFavoriteChats, [ydxPageThreeMessages])
   const { messages } = await adapter('ydx')(ydxChat(), ctx)
   for (const message of messages) {
-    assert.deepEqual(Object.keys(message).sort(), ['author', 'chatId', 'links', 'messageId', 'service', 'text', 'timestamp'])
+    assert.deepEqual(Object.keys(message).sort(), ['author', 'chatId', 'kind', 'links', 'messageId', 'service', 'text', 'timestamp'])
   }
   const dump = JSON.stringify(messages)
   assert.equal(dump.includes('план.pdf'), false, 'имя вложения не должно попасть в выгрузку')
   assert.equal(dump.includes('пересланное сообщение'), false, 'пересланный текст не выгружается')
+})
+
+test('ydx: текстовое сообщение отдаёт текст, вложение — отдельную пометку', async () => {
+  const page = {
+    items: [
+      // Живая форма коннектора: у вложения поля text нет вовсе.
+      ydxItem({
+        id: 401,
+        type: 'image',
+        text: undefined,
+        attachments: [{ id: 'disk/1', name: 'screenshot-2026-09-22-16-28-21.png', size: 24965 }],
+        forwarded_messages: []
+      }),
+      ydxItem({ id: 402, text: 'обычный текст сообщения', attachments: [], forwarded_messages: [] })
+    ],
+    next_cursor: null
+  }
+  const { ctx } = ydxCtx(ydxFavoriteChats, [page])
+  const { messages } = await adapter('ydx')(ydxChat(), ctx)
+  const attachment = messages.find(message => message.messageId === '401')
+  const text = messages.find(message => message.messageId === '402')
+  assert.equal(text.kind, 'text')
+  assert.equal(text.text, 'обычный текст сообщения')
+  assert.equal(attachment.kind, 'attachment')
+  assert.equal(attachment.text, '[вложение: screenshot-2026-09-22-16-28-21.png]')
+  assert.equal(attachment.text.includes('[Source did not return text]'), false)
+  assert.deepEqual(attachment.links, [])
 })
 
 test('ydx: две страницы по next_cursor собираются в один список', async () => {

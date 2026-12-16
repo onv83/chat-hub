@@ -189,6 +189,49 @@ test('P2-13 ydx: полный путь без исчерпания бюджет�
   assert.ok(result.reasons.includes('EOF_UNPROVEN'))
 })
 
+test('P2-13 ydx: текстовое сообщение сохраняет текст, вложение помечено отдельно', async () => {
+  const pages = [page([
+    ydxItem(1, CUTOFF_MS - 1000, 'живой текст сообщения'),
+    {
+      id: 2,
+      chat: { id: CHAT_ID, type: 'group' },
+      author: { id: 'u-1', chat_id: CHAT_ID, display_name: 'Тест', is_bot: false },
+      // У вложения живого коннектора поля text нет вовсе.
+      type: 'image',
+      attachments: [{ id: 'disk/1', name: 'screenshot-2026-09-22-16-28-21.png', size: 24965 }],
+      forwarded_messages: [],
+      created_at: new Date(CUTOFF_MS - 2000).toISOString()
+    }
+  ], null)]
+  const { ctx } = ydxCtx(pages)
+  const result = await ydx({ title: TITLE }, ctx)
+  const text = result.messages.find(message => message.messageId === '1')
+  const attachment = result.messages.find(message => message.messageId === '2')
+  assert.equal(text.kind, 'text')
+  assert.equal(text.text, 'живой текст сообщения')
+  assert.equal(attachment.kind, 'attachment')
+  assert.equal(attachment.text, '[вложение: screenshot-2026-09-22-16-28-21.png]')
+  assert.equal(result.reasons.includes('YDX_TEXT_MISSING'), false, 'вложение без текста — не потеря текста')
+  assert.equal(JSON.stringify(result.messages).includes('[Source did not return text]'), false)
+})
+
+test('P2-13 ydx: type=text без текста остаётся сигналом YDX_TEXT_MISSING', async () => {
+  const broken = {
+    id: 3,
+    chat: { id: CHAT_ID, type: 'group' },
+    author: { id: 'u-1', chat_id: CHAT_ID, display_name: 'Тест', is_bot: false },
+    type: 'text',
+    attachments: [],
+    forwarded_messages: [],
+    created_at: new Date(CUTOFF_MS - 3000).toISOString()
+  }
+  const { ctx } = ydxCtx([page([broken], null)])
+  const result = await ydx({ title: TITLE }, ctx)
+  assert.equal(result.messages.length, 1, 'битая текстовая запись не теряется')
+  assert.equal(result.messages[0].kind, 'text')
+  assert.ok(result.reasons.includes('YDX_TEXT_MISSING'))
+})
+
 function ydxBridgeChat() {
   return {
     pinId: 'y1',
@@ -265,6 +308,60 @@ test('P2-13 bridge: частичный Телемост не помечаетс�
   assert.ok(chat.reasons.includes('RESOURCE_LIMIT'))
   assert.equal(report.complete, false)
   assert.equal(report.truncated, true)
+})
+
+test('P2-13 bridge: вложение в MD помечено отдельно, время — местное со смещением', async t => {
+  const dir = tempDir(t)
+  const manifest = ydxManifest(dir, 10)
+  const items = [
+    ydxItem(1, CUTOFF_MS - 60000, 'живой текст сообщения'),
+    {
+      id: 2,
+      chat: { id: CHAT_ID, type: 'group' },
+      author: { id: 'u-1', chat_id: CHAT_ID, display_name: 'Тест', is_bot: false },
+      type: 'image',
+      attachments: [{ id: 'disk/1', name: 'screenshot-2026-09-22-16-28-21.png', size: 24965 }],
+      forwarded_messages: [],
+      created_at: new Date(CUTOFF_MS - 120000).toISOString()
+    }
+  ]
+  const client = {
+    async request(method, params) {
+      assert.equal(method, 'tools/call')
+      if (params.name === 'favorite_chats_list') {
+        return { structuredContent: { chats: [{ chat_id: CHAT_ID, title: TITLE }] } }
+      }
+      if (params.name === 'favorite_chat_messages_list') {
+        return { structuredContent: { items, next_cursor: null } }
+      }
+      throw new Error('unexpected tool')
+    },
+    async close() {}
+  }
+  const report = await bridgeMain.runExport(manifest, {
+    adapters: { ydx },
+    chatLimit: 10,
+    chatMessageLimit: 10,
+    now: new Date(CUTOFF_MS),
+    registry: {
+      version: 1,
+      connectors: {
+        ydx: {
+          mode: 'existing', command: process.execPath, args: [], env: {},
+          tools: ['favorite_chats_list', 'favorite_chat_messages_list']
+        }
+      }
+    },
+    createClient: () => client,
+    ydxToken: 'p213-test-token'
+  })
+  assert.equal(report.files.length, 1)
+  const content = fs.readFileSync(report.files[0].path, 'utf8')
+  // Тот же вид строки времени, что у MM/MAX: местные часы файла и +07:00.
+  assert.ok(content.includes('| 2026-11-23 11:59 +07:00 | Тест | живой текст сообщения | 1 |'), content)
+  assert.ok(content.includes('| 2026-11-23 11:58 +07:00 | Тест | [вложение: screenshot-2026-09-22-16-28-21.png] | 2 |'), content)
+  assert.equal(content.includes('[Source did not return text]'), false, 'у вложения своя пометка')
+  assert.equal(content.includes('YDX_TEXT_MISSING'), false, 'вложение не считается потерей текста')
 })
 
 test('P2-13 bridge: бюджет уходит в адаптер до чтения', async t => {

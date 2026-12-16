@@ -1,8 +1,10 @@
 'use strict'
 
 const SERVICE_NAMES = { mm: 'Mattermost', max: 'MAX', tg: 'Telegram', ydx: 'Яндекс' }
+// Зона файла: шапка (exported_at_timezone), имя файла и местное время строк.
+const FILE_TIME_ZONE = 'Asia/Novosibirsk'
 const localDateTime = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Novosibirsk',
+  timeZone: FILE_TIME_ZONE,
   year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit',
   hourCycle: 'h23'
@@ -15,6 +17,53 @@ function dateParts(value) {
     if (part.type !== 'literal') parts[part.type] = part.value
   }
   return parts
+}
+
+// Стенные часы произвольной зоны для конкретного момента. Нужны, чтобы
+// посчитать смещение самой зоны, а не машины пользователя. Форматтер кешируется:
+// в файле тысячи строк, и создавать Intl.DateTimeFormat на каждую незачем.
+const zoneFormatters = new Map()
+function zoneFormat(timeZone) {
+  let formatter = zoneFormatters.get(timeZone)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    })
+    zoneFormatters.set(timeZone, formatter)
+  }
+  return formatter
+}
+
+function zoneParts(date, timeZone) {
+  const parts = {}
+  for (const part of zoneFormat(timeZone).formatToParts(date)) {
+    if (part.type !== 'literal') parts[part.type] = part.value
+  }
+  return parts
+}
+
+// Смещение зоны в минутах для этого момента: стенные часы зоны переводим
+// обратно в UTC — разница и есть ISO-смещение (включая исторические сдвиги).
+function zoneOffsetMinutes(date, timeZone) {
+  const parts = zoneParts(date, timeZone)
+  const wall = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+    Number(parts.hour), Number(parts.minute), Number(parts.second))
+  return Math.round((wall - Math.floor(date.getTime() / 1000) * 1000) / 60000)
+}
+
+function offsetStamp(minutes) {
+  const sign = minutes < 0 ? '-' : '+'
+  const absolute = Math.abs(minutes)
+  return `${sign}${String(Math.floor(absolute / 60)).padStart(2, '0')}:${String(absolute % 60).padStart(2, '0')}`
+}
+
+// Телемост присылает created_at в UTC. Файл живёт в зоне FILE_TIME_ZONE,
+// поэтому печатаем те же местные часы и явное смещение, что у MM/MAX
+// (`2026-11-23 11:05 +07:00`), а не другой вид с суффиксом Z.
+function localStamp(date, timeZone) {
+  const parts = zoneParts(date, timeZone)
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${offsetStamp(zoneOffsetMinutes(date, timeZone))}`
 }
 
 function localDateStamp(date) {
@@ -51,6 +100,8 @@ function toDate(value) {
 function formatTimestamp(value, timeZone, service) {
   const date = toDate(value)
   if (!date) return '—'
+  // Яндекс: единый вид с MM/MAX — местное время файла и явное смещение.
+  if (service === 'ydx') return localStamp(date, FILE_TIME_ZONE)
   if (typeof timeZone === 'string' && timeZone) {
     try {
       const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -66,9 +117,6 @@ function formatTimestamp(value, timeZone, service) {
     return match ? `${match[1]} ${match[2]} ${match[3].toUpperCase()}` : '—'
   }
   // ISO расширенного года длиннее обычного; срез по 16 символам теряет минуты.
-  if (service === 'ydx' && typeof value === 'number') {
-    return `${date.toISOString().replace(/:\d{2}\.\d{3}Z$/, '').replace('T', ' ')} UTC (исходная зона неизвестна)`
-  }
   return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC (исходная зона неизвестна)`
 }
 

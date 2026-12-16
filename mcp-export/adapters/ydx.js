@@ -1,7 +1,10 @@
 'use strict'
 
 // Адаптер Яндекс Телемоста: нормализует ответы готового коннектора избранного
-// (favorite_chats_list / favorite_chat_messages_list). Вложения и пересланные
+// (favorite_chats_list / favorite_chat_messages_list). Текст берётся из поля
+// text (живой коннектор 3.11.3): у type=text оно есть всегда, а у вложений,
+// системных событий и удалённых сообщений его нет вовсе. Такие строки не
+// теряются и не выдают себя за текст — у них отдельная пометка. Пересланные
 // сообщения не выгружаются — только текст, автор и время.
 
 // Адресация — точным названием из пина: chat_id в конфиге ChatHub не хранится.
@@ -112,13 +115,57 @@ function matchChatId(chats, title) {
   return chatId
 }
 
-function toMessage(chatId, item) {
+// Описание вложения: имя файла (или тип, если имени нет), одной строкой и с
+// ограничением длины — пометка не должна раздувать ячейку и ломать таблицу.
+const ATTACHMENT_TYPE_LABELS = {
+  image: 'изображение', gallery: 'галерея', file: 'файл', video: 'видео',
+  audio: 'аудио', voice: 'голосовое сообщение', sticker: 'стикер'
+}
+const MARKER_NAME_LIMIT = 120
+
+function markerText(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.replace(/\s+/g, ' ').trim()
+  return text.length > MARKER_NAME_LIMIT ? `${text.slice(0, MARKER_NAME_LIMIT - 1)}…` : text
+}
+
+function attachmentMarker(item) {
+  const attachments = Array.isArray(item.attachments) ? item.attachments : []
+  const names = []
+  for (const attachment of attachments) {
+    if (!attachment || typeof attachment !== 'object') continue
+    const type = typeof attachment.type === 'string' ? attachment.type.trim().toLowerCase() : ''
+    const name = markerText(attachment.name) || ATTACHMENT_TYPE_LABELS[type] || markerText(type)
+    if (name && !names.includes(name)) names.push(name)
+  }
+  if (!names.length) return '[вложение]'
+  return `${names.length > 1 ? '[вложения' : '[вложение'}: ${names.join(', ')}]`
+}
+
+// Текст сообщения и его вид. text — поле живого коннектора, content — его алиас
+// в мосте: читаем оба, чтобы текст не терялся при смене имени поля. Отсутствие
+// текста у вложения/системного события/удалённого сообщения — норма, а не
+// потеря: у такой строки своя пометка. YDX_TEXT_MISSING остаётся только для
+// настоящего текстового сообщения, у которого текст пропал.
+function messageContent(item) {
+  if (!item || typeof item !== 'object') return { text: '[Source did not return text]', kind: 'text', textMissing: true }
+  const value = typeof item.text === 'string' ? item.text : (typeof item.content === 'string' ? item.content : null)
+  if (typeof value === 'string' && value.trim() !== '') return { text: value, kind: 'text', textMissing: false }
+  const type = typeof item.type === 'string' ? item.type.trim().toLowerCase() : ''
+  if (Array.isArray(item.attachments) && item.attachments.length > 0) {
+    return { text: attachmentMarker(item), kind: 'attachment', textMissing: false }
+  }
+  if (type === 'system') return { text: '[системное сообщение]', kind: 'system', textMissing: false }
+  if (type === 'deleted') return { text: '[сообщение удалено]', kind: 'deleted', textMissing: false }
+  if (!type || type === 'text') return { text: '[Source did not return text]', kind: 'text', textMissing: true }
+  return { text: `[сообщение без текста: ${markerText(type)}]`, kind: 'other', textMissing: false }
+}
+
+function toMessage(chatId, item, content) {
   if (!item || typeof item !== 'object' || item.id === undefined || item.id === null || String(item.id).trim() === '') {
     throw fail('MALFORMED_RESPONSE', 'В ответе Телемоста сообщение без id.')
   }
-  if (typeof item.text !== 'string') {
-    throw fail('MALFORMED_RESPONSE', 'В ответе Телемоста сообщение без text.')
-  }
+  const body = content || messageContent(item)
   const displayName = item.author && typeof item.author.display_name === 'string'
     ? item.author.display_name.trim()
     : ''
@@ -126,10 +173,11 @@ function toMessage(chatId, item) {
     service: 'ydx',
     chatId,
     messageId: String(item.id),
+    kind: body.kind,
     author: displayName || '—',
     timestamp: timestampOf(item),
-    text: item.text,
-    links: extractLinks(item.text)
+    text: body.text,
+    links: extractLinks(body.text)
   }
 }
 
@@ -283,10 +331,11 @@ async function allHistory(target, ctx) {
       for (const item of items) {
         const hasId = !!(item && ((typeof item.id === 'string' && item.id.trim() !== '') || (typeof item.id === 'number' && Number.isFinite(item.id))))
         if (!hasId || !seen.has(String(item.id))) progress = true
-        const missingText = item && (item.text === null || item.text === undefined)
-        if (missingText) reasons.add('YDX_TEXT_MISSING')
-        const normalizedItem = missingText ? { ...item, text: '[Source did not return text]' } : item
-        const message = toMessage(chatId, hasId ? normalizedItem : { ...normalizedItem, id: '__undetermined__' })
+        // Вложение/системное событие без текста — нормальная запись источника;
+        // YDX_TEXT_MISSING ставится только когда текст пропал у type=text.
+        const content = messageContent(item)
+        if (content.textMissing) reasons.add('YDX_TEXT_MISSING')
+        const message = toMessage(chatId, hasId ? item : { ...item, id: '__undetermined__' }, content)
         if (!hasId) { message.messageId = null; reasons.add('MESSAGE_ID_UNPROVEN') }
         // A timezone-less string is not a proven absolute instant.
         if (typeof message.timestamp === 'string' && !Number.isFinite(Number(message.timestamp)) && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(message.timestamp.trim())) message.timestamp = null

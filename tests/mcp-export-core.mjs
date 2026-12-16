@@ -338,6 +338,31 @@ test('Метка времени сохраняет смещение ISO и яв�
   assert.equal(formatTimestamp(Date.parse(iso)), '2026-11-23 04:05 UTC (исходная зона неизвестна)')
 })
 
+test('Телемост печатает местное время файла с явным смещением, как MM/MAX', () => {
+  const { formatTimestamp, renderProjectFile } = core('markdown')
+  // created_at коннектора — UTC; в файле он должен стать местным +07:00.
+  assert.equal(formatTimestamp('2026-11-23T04:05:09Z', null, 'ydx'), '2026-11-23 11:05 +07:00')
+  assert.equal(formatTimestamp('2026-11-23T04:05:09.123Z', null, 'ydx'), '2026-11-23 11:05 +07:00')
+  assert.equal(formatTimestamp(Date.parse('2026-11-23T04:05:09Z'), null, 'ydx'), '2026-11-23 11:05 +07:00')
+  // Чужое смещение тоже приводится к зоне файла, а не печатается как есть.
+  assert.equal(formatTimestamp('2026-11-23T09:35:09+05:30', null, 'ydx'), '2026-11-23 11:05 +07:00')
+  const output = renderProjectFile({
+    project: '14544', exportedAt: '2026-11-23T11:45:00+07:00', depthDays: 1,
+    chatSections: [section({
+      service: 'ydx', title: 'Команда',
+      from: '2026-11-23T04:05:09Z', to: '2026-11-23T04:06:00Z',
+      messages: [
+        { service: 'ydx', chatId: 'c', messageId: '1', kind: 'text', author: 'Иван', timestamp: '2026-11-23T04:05:09Z', text: 'привет', links: [] },
+        { service: 'ydx', chatId: 'c', messageId: '2', kind: 'attachment', author: 'Иван', timestamp: '2026-11-23T04:06:00Z', text: '[вложение: photo.png]', links: [] }
+      ]
+    })]
+  })
+  assert.ok(output.includes('| 2026-11-23 11:05 +07:00 | Иван | привет | 1 |'), output)
+  assert.ok(output.includes('| 2026-11-23 11:06 +07:00 | Иван | [вложение: photo.png] | 2 |'), output)
+  assert.ok(output.includes('Диапазон: 2026-11-23 11:05 +07:00 — 2026-11-23 11:06 +07:00'))
+  assert.equal(output.includes('[Source did not return text]'), false)
+})
+
 test('Диапазоны глубины 1, 3, 7 и 30 дней форматируются на границе включительно', () => {
   const { formatTimestamp, renderProjectFile } = core('markdown')
   const now = Date.parse('2026-11-23T04:45:00Z')
