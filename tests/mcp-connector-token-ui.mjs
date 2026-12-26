@@ -78,7 +78,7 @@ test('чипы: «Не установлен», «Нужен токен», «По
   }
   const tokens = {
     mm: { ok: true, present: false, protection: 'dpapi', warning: '', user: '' },
-    ydx: { ok: true, present: true, protection: 'file', warning: 'SECRETS_PLAINTEXT', user: 'noparin' }
+    ydx: { ok: true, present: true, protection: 'file', warning: 'SECRETS_PLAINTEXT', user: 'demo-user' }
   }
   const { host, ctx } = panel({
     mcpConnectorStatus: async service => statuses[service],
@@ -87,7 +87,7 @@ test('чипы: «Не установлен», «Нужен токен», «По
   await settle()
   assert.equal(host.querySelector('#mcp-status-mm').textContent, 'Нужен токен')
   assert.match(host.querySelector('#mcp-status-mm').className, /mcp-status-warn/)
-  assert.equal(host.querySelector('#mcp-status-ydx').textContent, 'Подключён: noparin')
+  assert.equal(host.querySelector('#mcp-status-ydx').textContent, 'Подключён: demo-user')
   assert.match(host.querySelector('#mcp-status-ydx').className, /mcp-status-ok/)
   assert.equal(host.querySelector('#mcp-status-tg').textContent, 'Встроенное чтение')
   assert.equal(host.querySelector('#mcp-status-max').textContent, 'Встроенное чтение')
@@ -134,7 +134,7 @@ test('диалог: успешная проверка показывает по�
   const { host, doc } = panel({
     mcpConnectorTokenSet: async (service, token) => {
       calls.push([service, token])
-      return { ok: true, protection: 'dpapi', warning: '', user: 'noparin' }
+      return { ok: true, protection: 'dpapi', warning: '', user: 'demo-user' }
     }
   })
   host.querySelector('#mcp-token-ydx').click()
@@ -147,7 +147,7 @@ test('диалог: успешная проверка показывает по�
   assert.deepEqual(calls, [['ydx', 'synthetic-yandex-token']], 'значение уходит одним вызовом в main')
   const statusLine = dialog.querySelector('.connector-token-status')
   assert.match(statusLine.textContent, /Проверка пройдена/)
-  assert.match(statusLine.textContent, /noparin/)
+  assert.match(statusLine.textContent, /demo-user/)
   assert.match(statusLine.className, /connector-token-status-ok/)
   assert.equal(input.value, '', 'поле очищено после сохранения')
   assert.equal(dialog.querySelectorAll('.annotation-dialog-actions button')[1].textContent, 'Готово')

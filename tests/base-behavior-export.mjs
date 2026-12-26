@@ -30,8 +30,8 @@ function pin(overrides = {}) {
   return {
     id: 'p1',
     serviceId: 'tg',
-    title: 'Саша',
-    url: 'https://web.telegram.org/k/#@sasha',
+    title: 'Алекс',
+    url: 'https://web.telegram.org/k/#@alex',
     ...overrides
   }
 }
@@ -39,10 +39,10 @@ function pin(overrides = {}) {
 function message(overrides = {}) {
   return {
     service: 'tg',
-    chatId: '@sasha',
+    chatId: '@alex',
     messageId: 'm1',
     timestamp: '2026-12-15T10:00:00+07:00',
-    author: 'Саша',
+    author: 'Алекс',
     text: 'привет',
     links: [],
     ...overrides
@@ -54,7 +54,7 @@ function plain(value) { return JSON.parse(JSON.stringify(value)) }
 test('0.5.6 export plan: exportAll takes every chat of every messenger, each with its own id', () => {
   const pins = [
     pin({ id: 'mm1', serviceId: 'mm', url: 'https://im.example.test/team/channels/room', title: 'Канал' }),
-    pin({ id: 'tg1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@sasha', title: 'Саша' }),
+    pin({ id: 'tg1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@alex', title: 'Алекс' }),
     pin({ id: 'tg2', serviceId: 'tg', url: 'https://web.telegram.org/k/#-100200300', title: 'Группа' }),
     pin({ id: 'max1', serviceId: 'max', url: 'https://web.max.ru/-7672', title: 'Макс' }),
     pin({ id: 'ydx1', serviceId: 'ydx', url: 'https://telemost.yandex.ru/chats/aaa', title: 'Телемост' }),
@@ -65,7 +65,7 @@ test('0.5.6 export plan: exportAll takes every chat of every messenger, each wit
   assert.deepEqual(plain(manifest.chats.map(chat => chat.pinId)), [], 'без exportAll выгружаются только пины с проектом')
   const all = plan.buildManifest(pins, { exportDir: 'C:/exports', depthDays: 7, now: NOW, exportAll: true })
   assert.deepEqual(plain(all.chats.map(chat => chat.pinId)), ['mm1', 'tg1', 'tg2', 'max1', 'ydx1'])
-  assert.deepEqual(plain(all.chats.map(chat => chat.chatId)), ['team/room', '@sasha', '-100200300', '-7672', null],
+  assert.deepEqual(plain(all.chats.map(chat => chat.chatId)), ['team/room', '@alex', '-100200300', '-7672', null],
     'ydx адресуется названием пина, остальные — идентификатором из URL')
   assert.deepEqual(plain(all.chats.filter(chat => chat.projectless).map(chat => chat.pinId)), ['mm1', 'tg1', 'tg2', 'max1', 'ydx1'])
   assert.deepEqual(plain(all.skipped.map(chat => [chat.pinId, chat.code])), [['bad1', 'bad_url'], ['other1', 'unsupported_service']])
@@ -73,7 +73,7 @@ test('0.5.6 export plan: exportAll takes every chat of every messenger, each wit
 
 test('0.5.6 export names: messenger prefix, Novosibirsk date, sanitized title and -2 collisions', () => {
   const date = new Date('2026-11-24T20:30:00Z') // 25.11.2026 03:30 в Новосибирске
-  assert.equal(naming.fileNameFromTitle('Саша', date, { service: 'tg' }), 'Telegram_Саша_25112026.md')
+  assert.equal(naming.fileNameFromTitle('Алекс', date, { service: 'tg' }), 'Telegram_Алекс_25112026.md')
   assert.equal(naming.fileNameFromTitle('Общий', date, { service: 'mm' }), 'Mattermost_Общий_25112026.md')
   assert.equal(naming.fileNameFromTitle('Макс', date, { service: 'max' }), 'MAX_Макс_25112026.md')
   assert.equal(naming.fileNameFromTitle('Телемост', date, { service: 'ydx' }), 'Yandex_Телемост_25112026.md')
@@ -108,12 +108,12 @@ test('0.5.6 export limit: default 200 messages per chat, resolved once and appli
 test('0.5.6 export: all chats of one messenger produce one file per chat', async t => {
   const dir = tempDir(t)
   const pins = [
-    pin({ id: 'tg1', title: 'Саша', url: 'https://web.telegram.org/k/#@sasha' }),
+    pin({ id: 'tg1', title: 'Алекс', url: 'https://web.telegram.org/k/#@alex' }),
     pin({ id: 'tg2', title: 'Группа', url: 'https://web.telegram.org/k/#-100200300' }),
     pin({ id: 'tg3', title: 'Работа', url: 'https://web.telegram.org/k/#@work' })
   ]
   const manifest = plan.buildManifest(pins, { exportDir: dir, depthDays: 7, now: NOW, exportAll: true })
-  const ids = { tg1: '@sasha', tg2: '-100200300', tg3: '@work' }
+  const ids = { tg1: '@alex', tg2: '-100200300', tg3: '@work' }
   const adapters = {
     tg: async chat => ({ messages: [message({ chatId: ids[chat.pinId], messageId: 'm-' + chat.pinId, text: 'текст ' + chat.pinId })] })
   }
@@ -167,7 +167,7 @@ test('0.5.6 export: identical titles get -2 and a re-run keeps the previous gene
 test('0.5.6 export report: skipped chats are listed, a failed chat makes the run not ok', async t => {
   const dir = tempDir(t)
   const pins = [
-    pin({ id: 'tg1', title: 'Саша', url: 'https://web.telegram.org/k/#@sasha' }),
+    pin({ id: 'tg1', title: 'Алекс', url: 'https://web.telegram.org/k/#@alex' }),
     pin({ id: 'bad1', serviceId: 'mm', title: 'Корень', url: 'https://im.example.test/' })
   ]
   const manifest = plan.buildManifest(pins, { exportDir: dir, depthDays: 7, now: NOW, exportAll: true })
@@ -214,7 +214,7 @@ test('0.5.6 export: one run writes a prefixed file for every messenger', async t
   const dir = tempDir(t)
   const pins = [
     pin({ id: 'mm1', serviceId: 'mm', title: 'Канал', url: 'https://im.example.test/team/channels/room' }),
-    pin({ id: 'tg1', serviceId: 'tg', title: 'Саша', url: 'https://web.telegram.org/k/#@sasha' }),
+    pin({ id: 'tg1', serviceId: 'tg', title: 'Алекс', url: 'https://web.telegram.org/k/#@alex' }),
     pin({ id: 'max1', serviceId: 'max', title: 'Макс', url: 'https://web.max.ru/-7672' }),
     pin({ id: 'ydx1', serviceId: 'ydx', title: 'Телемост', url: 'https://telemost.yandex.ru/chats/aaa' })
   ]
@@ -222,7 +222,7 @@ test('0.5.6 export: one run writes a prefixed file for every messenger', async t
   const one = (service, chatId) => message({ service, chatId, messageId: 'm-' + service, text: 'текст ' + service })
   const adapters = {
     mm: async () => ({ messages: [one('mm', 'team/room')] }),
-    tg: async () => ({ messages: [one('tg', '@sasha')] }),
+    tg: async () => ({ messages: [one('tg', '@alex')] }),
     max: async () => ({ messages: [one('max', '-7672')] }),
     ydx: async () => ({ messages: [one('ydx', 'aaa')] })
   }
@@ -234,7 +234,7 @@ test('0.5.6 export: one run writes a prefixed file for every messenger', async t
   assert.equal(report.ok, true)
   assert.equal(report.files.length, 4)
   const names = report.files.map(file => path.basename(file.path)).sort()
-  assert.deepEqual(names, ['MAX_Макс_16122026.md', 'Mattermost_Канал_16122026.md', 'Telegram_Саша_16122026.md', 'Yandex_Телемост_16122026.md'])
+  assert.deepEqual(names, ['MAX_Макс_16122026.md', 'Mattermost_Канал_16122026.md', 'Telegram_Алекс_16122026.md', 'Yandex_Телемост_16122026.md'])
   assert.deepEqual(plain(report.chats.map(chat => chat.status)), ['ok', 'ok', 'ok', 'ok'])
   for (const service of ['mm', 'tg', 'max', 'ydx']) {
     const file = report.files.find(item => fs.readFileSync(item.path, 'utf8').includes('текст ' + service))

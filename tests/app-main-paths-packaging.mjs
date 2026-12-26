@@ -8,9 +8,9 @@ const plain = value => JSON.parse(JSON.stringify(value))
 const read = relative => fs.readFileSync(path.join(ROOT, relative), 'utf8')
 const pkg = JSON.parse(read('package.json'))
 
-const portableServiceUrl = 'https://im.astralinux.ru/team/channels/general'
+const portableServiceUrl = 'https://mattermost.example.com/team/channels/general'
 const portableConfig = {
-  services: [{ id: 'mm', name: 'Mattermost', url: 'https://im.astralinux.ru', partition: 'persist:mm' }],
+  services: [{ id: 'mm', name: 'Mattermost', url: 'https://mattermost.example.com', partition: 'persist:mm' }],
   pinned: []
 }
 
@@ -108,9 +108,9 @@ test('журнал window.open: только origin, без пути/query, и �
   f.emitApp('web-contents-created', {}, guest)
   assert.equal(typeof guest.windowOpenHandler, 'function')
 
-  assert.deepEqual(plain(guest.windowOpenHandler({ url: 'https://im.astralinux.ru/team/channels/other?token=SECRET#frag' })), { action: 'deny' })
+  assert.deepEqual(plain(guest.windowOpenHandler({ url: 'https://mattermost.example.com/team/channels/other?token=SECRET#frag' })), { action: 'deny' })
   f.runImmediates()
-  assert.equal(guest.url, 'https://im.astralinux.ru/team/channels/other?token=SECRET#frag', 'навигация остаётся в том же webview')
+  assert.equal(guest.url, 'https://mattermost.example.com/team/channels/other?token=SECRET#frag', 'навигация остаётся в том же webview')
 
   const authInView = plain(guest.windowOpenHandler({ url: 'https://passport.yandex.ru/auth?token=SECRET' }))
   assert.deepEqual(authInView, { action: 'deny' }, 'логин открывается в текущем webview, а не всплывающим окном')
@@ -123,9 +123,9 @@ test('журнал window.open: только origin, без пути/query, и �
   assert.deepEqual(plain(guest.windowOpenHandler({ url: 'mailto:user@example.com' })), { action: 'deny' })
 
   const log = fs.readFileSync(path.join(f.configDir, 'window-open.log'), 'utf8')
-  assert.match(log, /in-view https:\/\/im\.astralinux\.ru <- https:\/\/im\.astralinux\.ru/)
-  assert.match(log, /in-view-auth https:\/\/passport\.yandex\.ru <- https:\/\/im\.astralinux\.ru/)
-  assert.match(log, /browser https:\/\/jira\.example\.com <- https:\/\/(im\.astralinux\.ru|passport\.yandex\.ru)/)
+  assert.match(log, /in-view https:\/\/mattermost\.example\.com <- https:\/\/mattermost\.example\.com/)
+  assert.match(log, /in-view-auth https:\/\/passport\.yandex\.ru <- https:\/\/mattermost\.example\.com/)
+  assert.match(log, /browser https:\/\/jira\.example\.com <- https:\/\/(mattermost\.example\.com|passport\.yandex\.ru)/)
   assert.match(log, /deny/)
   assert.equal(log.includes('SECRET'), false, 'query-строка не пишется в журнал')
   assert.equal(log.includes('/team/channels'), false, 'путь не пишется в журнал')

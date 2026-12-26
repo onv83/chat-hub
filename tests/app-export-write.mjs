@@ -39,7 +39,7 @@ function chat(overrides = {}) {
 }
 
 function projectless(overrides = {}) {
-  return chat({ pinId: 'tg1', service: 'tg', chatId: '@sasha', title: 'Одинаковый', url: 'https://web.telegram.org/k/#@sasha', projects: [], projectless: true, ...overrides })
+  return chat({ pinId: 'tg1', service: 'tg', chatId: '@alex', title: 'Одинаковый', url: 'https://web.telegram.org/k/#@alex', projects: [], projectless: true, ...overrides })
 }
 
 function message(overrides = {}) {
@@ -215,7 +215,7 @@ test('runExport: две одинаковые projectless-темы дают -2 б
   const dir = tempDir(t)
   const chats = [projectless(), projectless({ pinId: 'tg2', chatId: '@other', url: 'https://web.telegram.org/k/#@other' })]
   const messages = [
-    message({ service: 'tg', chatId: '@sasha', messageId: 't1', text: 'первый' }),
+    message({ service: 'tg', chatId: '@alex', messageId: 't1', text: 'первый' }),
     message({ service: 'tg', chatId: '@other', messageId: 't2', text: 'второй' })
   ]
   const report = await bridge().runExport(manifest(dir, chats), {
@@ -234,7 +234,7 @@ test('runExport: чужой файл с тем же именем не перез
   fs.writeFileSync(foreign, 'чужой файл без маркера', 'utf8')
   const report = await bridge().runExport(manifest(dir, [projectless()]), {
     now: NOW,
-    adapters: { tg: async () => ({ messages: [message({ service: 'tg', chatId: '@sasha', messageId: 't1' })], coverage: 'full' }) }
+    adapters: { tg: async () => ({ messages: [message({ service: 'tg', chatId: '@alex', messageId: 't1' })], coverage: 'full' }) }
   })
   assert.equal(fs.readFileSync(foreign, 'utf8'), 'чужой файл без маркера')
   assert.equal(path.basename(report.files[0].path), 'Telegram_Одинаковый_23112026-2.md')
@@ -245,7 +245,7 @@ test('runExport: свой файл переиспользуется, прежн�
   const dir = tempDir(t)
   const run = text => bridge().runExport(manifest(dir, [projectless()]), {
     now: NOW,
-    adapters: { tg: async () => ({ messages: [message({ service: 'tg', chatId: '@sasha', messageId: 't1', text })], coverage: 'full' }) }
+    adapters: { tg: async () => ({ messages: [message({ service: 'tg', chatId: '@alex', messageId: 't1', text })], coverage: 'full' }) }
   })
   const first = await run('первая версия')
   const second = await run('вторая версия')
@@ -262,7 +262,7 @@ test('runExport: имя с «..» в названии чата пишется, �
   // поэтому «a..b» больше не ломает запись.
   const report = await bridge().runExport(manifest(dir, [projectless({ title: 'a..b' })]), {
     now: NOW,
-    adapters: { tg: async () => ({ messages: [message({ service: 'tg', chatId: '@sasha', messageId: 't1' })], coverage: 'full' }) }
+    adapters: { tg: async () => ({ messages: [message({ service: 'tg', chatId: '@alex', messageId: 't1' })], coverage: 'full' }) }
   })
   assert.equal(report.ok, true)
   assert.equal(report.files.length, 1)
@@ -305,13 +305,13 @@ const retryable = () => Object.assign(new Error('peer not ready'), { code: 'TG_P
 test('retry: TG_PEER_NOT_READY адаптера доходит до повтора и спасает чат', async t => {
   const dir = tempDir(t)
   let attempts = 0
-  const report = await bridge().runExport(manifest(dir, [chat({ service: 'tg', chatId: '@sasha', url: 'https://web.telegram.org/k/#@sasha', title: 'Саша' })]), {
+  const report = await bridge().runExport(manifest(dir, [chat({ service: 'tg', chatId: '@alex', url: 'https://web.telegram.org/k/#@alex', title: 'Алекс' })]), {
     now: NOW,
     adapters: {
       tg: async () => {
         attempts += 1
         if (attempts === 1) throw retryable()
-        return { messages: [message({ service: 'tg', chatId: '@sasha', messageId: 't1', text: 'после повтора' })], coverage: 'full' }
+        return { messages: [message({ service: 'tg', chatId: '@alex', messageId: 't1', text: 'после повтора' })], coverage: 'full' }
       }
     }
   })

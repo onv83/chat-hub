@@ -609,7 +609,7 @@ test('TG offscreen top-message cache projects exact UTC seconds without body acc
   assert.equal(r.messageTime?.peerId,'22')
   assert.equal(r.messageTime?.messageId,'42')
 })
-test('TG timestamp serialized scheduler restores missing Dmitry/Sasha-like times and retains them on missing observations',async()=>{
+test('TG timestamp serialized scheduler restores missing author/Alex-like times and retains them on missing observations',async()=>{
   const h=timestampHarness(),host=dialogHost(h)
   for(const n of ['mergeLastMessageTime','fmtChatWhen','parseChatTime','activitySnapshot','ensureKeys'])load(host.ctx,n)
   await host.ctx.pollUnread()

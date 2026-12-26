@@ -1,7 +1,7 @@
 [project]
 name = "astra-mattermost-dc-mcp"
 version = "0.1.0"
-description = "Read-first MCP server for Mattermost 10.11 (im.astralinux.ru) — channels, threads, unreads, day summary, search; write off by default"
+description = "Read-first MCP server for Mattermost 10.11 (mattermost.example.com) — channels, threads, unreads, day summary, search; write off by default"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

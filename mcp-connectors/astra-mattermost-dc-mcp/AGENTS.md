@@ -5,7 +5,7 @@
 
 ## 1. What we're building
 
-A thin **read-first MCP server (stdio)** over the **Mattermost REST API v4** of `im.astralinux.ru`
+A thin **read-first MCP server (stdio)** over the **Mattermost REST API v4** of `mattermost.example.com`
 (Mattermost **10.11**). It lets an AI agent read chats as one specific user: browse channels/threads,
 track unreads, surface mentions and DMs awaiting a reply, produce a **per-day summary of a single
 named channel or DM (threaded)**, and search **within a named channel or DM**. Sending messages is

@@ -39,7 +39,7 @@ export const ydxPageThreeMessages = {
     ydxItem({ id: 101 }),
     ydxItem({
       id: 102,
-      author: ydxAuthor('Анна Смирнова'),
+      author: ydxAuthor('Автор А'),
       text: 'Ответ по задаче.',
       created_at: '2026-11-22T18:30:00Z',
       edited_at: '2026-11-22T18:35:00Z'

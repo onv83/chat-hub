@@ -84,8 +84,8 @@ test('Проекты нормализуются с сохранением пор
 
 test('Буквенные и смешанные проекты нормализуются вместе с числовыми', () => {
   const { parseProjects } = core('projects')
-  assert.deepEqual(parseProjects(' ткачева , НЭСК   Портал-ЮГ , 9421,9422,9423 '), {
-    projects: ['ткачева', 'НЭСК Портал-ЮГ', '9421', '9422', '9423'],
+  assert.deepEqual(parseProjects(' проект а , НЭСК   Портал-ЮГ , 9421,9422,9423 '), {
+    projects: ['проект а', 'НЭСК Портал-ЮГ', '9421', '9422', '9423'],
     rejected: []
   })
   assert.deepEqual(parseProjects('12345678901,14 544, 0'), {
@@ -97,8 +97,8 @@ test('Буквенные и смешанные проекты нормализу
 
 test('Опасные для имени файла метки попадают в rejected', () => {
   const { parseProjects } = core('projects')
-  assert.deepEqual(parseProjects('ткачева,<bad>,a/b,a\\\\b,..,CON,https://example.test/x,\u0000project'), {
-    projects: ['ткачева'],
+  assert.deepEqual(parseProjects('проект а,<bad>,a/b,a\\\\b,..,CON,https://example.test/x,\u0000project'), {
+    projects: ['проект а'],
     rejected: ['<bad>', 'a/b', 'a\\\\b', '..', 'CON', 'https://example.test/x', '\u0000project']
   })
 })
@@ -132,7 +132,7 @@ test('Имя файла для чата без проекта: санитиза�
   const { fileNameFromTitle } = core('naming')
   const date = new Date('2026-11-24T12:00:00+07:00')
   const used = new Set()
-  assert.equal(fileNameFromTitle('Саша Любимый сын', date, { used }), 'Саша Любимый сын_24112026.md')
+  assert.equal(fileNameFromTitle('Алекс (сын)', date, { used }), 'Алекс (сын)_24112026.md')
   assert.equal(fileNameFromTitle('a/b:c*d?', date), 'a-b-c-d_24112026.md')
   assert.equal(fileNameFromTitle('   ', date, { pinId: 'p9' }), 'chat-p9_24112026.md')
   const first = fileNameFromTitle('Дубль', date, { used })
@@ -145,7 +145,7 @@ test('Имя файла включает мессенджер: Telegram/Mattermo
   const { fileNameFromTitle } = core('naming')
   const { fileName } = core('markdown')
   const date = new Date('2026-11-24T12:00:00+07:00')
-  assert.equal(fileNameFromTitle('Саша', date, { service: 'tg' }), 'Telegram_Саша_24112026.md')
+  assert.equal(fileNameFromTitle('Алекс', date, { service: 'tg' }), 'Telegram_Алекс_24112026.md')
   assert.equal(fileNameFromTitle('Общий', date, { service: 'mm' }), 'Mattermost_Общий_24112026.md')
   assert.equal(fileNameFromTitle('Яндекс', date, { service: 'ydx' }), 'Yandex_Яндекс_24112026.md')
   assert.equal(fileNameFromTitle('Чат', date), 'Чат_24112026.md', 'без сервиса — прежнее имя')
@@ -210,24 +210,24 @@ test('Текстовая метка MAX проходит манифест, гр�
   const { buildManifest, groupByProject } = core('plan')
   const { fileName } = core('markdown')
   const result = buildManifest([
-    { id: 'text', serviceId: 'max', title: 'Ткачева', url: 'https://web.max.ru/-81388753948039', mcpProject: '  ткачева  ' }
+    { id: 'text', serviceId: 'max', title: 'Проект А', url: 'https://web.max.ru/-81388753948039', mcpProject: '  проект а  ' }
   ], {
     exportDir: 'C:/exports',
     depthDays: 7,
     now: new Date('2026-12-03T12:00:00+07:00')
   })
-  assert.deepEqual(result.chats[0].projects, ['ткачева'])
+  assert.deepEqual(result.chats[0].projects, ['проект а'])
   assert.deepEqual(result.skipped, [])
   const groups = groupByProject(result.chats)
-  assert.deepEqual([...groups.keys()], ['ткачева'])
-  assert.equal(fileName('ткачева', new Date('2026-12-03T12:00:00+07:00')), 'ткачева_03122026.md')
-  assert.equal(fileName('ткачева', new Date('2026-12-03T12:00:00+07:00'), 'max'), 'MAX_ткачева_03122026.md')
+  assert.deepEqual([...groups.keys()], ['проект а'])
+  assert.equal(fileName('проект а', new Date('2026-12-03T12:00:00+07:00')), 'проект а_03122026.md')
+  assert.equal(fileName('проект а', new Date('2026-12-03T12:00:00+07:00'), 'max'), 'MAX_проект а_03122026.md')
 })
 
 test('Группировка сохраняет числовую и текстовую метки одного чата', () => {
   const { groupByProject } = core('plan')
-  const groups = groupByProject([{ chatId: 'c', projects: ['9421', 'ткачева', '9422'] }])
-  assert.deepEqual([...groups.keys()], ['9421', 'ткачева', '9422'])
+  const groups = groupByProject([{ chatId: 'c', projects: ['9421', 'проект а', '9422'] }])
+  assert.deepEqual([...groups.keys()], ['9421', 'проект а', '9422'])
 })
 test('Группировка по проектам сохраняет порядок первого появления', () => {
   const { groupByProject } = core('plan')
@@ -375,13 +375,13 @@ test('Telegram печатает местное время файла со сме
       service: 'tg', title: 'Рабочий чат', url: 'https://web.telegram.org/k/#-1001',
       from: '2026-12-16T07:43:00Z', to: '2026-12-16T08:41:00Z',
       messages: [
-        { service: 'tg', chatId: '-1001', messageId: 'tg:id:1', author: 'Опарин Николай', timestamp: '2026-12-16T07:43:00Z', text: 'добрый день', links: [] },
+        { service: 'tg', chatId: '-1001', messageId: 'tg:id:1', author: 'Иванов Иван', timestamp: '2026-12-16T07:43:00Z', text: 'добрый день', links: [] },
         // Автор не пришёл из данных сообщения — ячейка не должна быть пустой.
         { service: 'tg', chatId: '-1001', messageId: 'tg:id:2', author: '', timestamp: '2026-12-16T08:41:00Z', text: 'без автора', links: [] }
       ]
     })]
   })
-  assert.ok(output.includes('| 2026-12-16 14:43 +07:00 | Опарин Николай | добрый день | tg:id:1 |'), output)
+  assert.ok(output.includes('| 2026-12-16 14:43 +07:00 | Иванов Иван | добрый день | tg:id:1 |'), output)
   assert.ok(output.includes('| 2026-12-16 15:41 +07:00 | — | без автора | tg:id:2 |'), output)
   assert.ok(output.includes('Диапазон: 2026-12-16 14:43 +07:00 — 2026-12-16 15:41 +07:00'))
   assert.equal(output.includes('исходная зона неизвестна'), false)
@@ -598,7 +598,7 @@ test('LINK-DEDUP: повторяющиеся ссылки внутри links п�
   const output = renderProjectFile({
     project: '14544', exportedAt: '2026-11-23T11:45:00+07:00', depthDays: 7,
     chatSections: singleMessage([{
-      service: 'mm', chatId: 'team/general', messageId: 'm3', author: 'Аня',
+      service: 'mm', chatId: 'team/general', messageId: 'm3', author: 'Автор А',
       timestamp: Date.parse('2026-11-23T04:05:09Z'),
       text: 'обычный текст',
       links: ['https://example.test/a', 'https://example.test/a', 'https://example.test/b']

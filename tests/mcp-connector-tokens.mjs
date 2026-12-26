@@ -195,7 +195,7 @@ test('UI-правила: чипы состояний и расшифровка �
   )
   assert.equal(ui.connectorTokenChip('mm', { installed: false }, null).text, 'Не установлен')
   assert.equal(ui.connectorTokenChip('mm', installed, { present: false }).text, 'Нужен токен')
-  assert.equal(ui.connectorTokenChip('mm', installed, { present: true, user: 'noparin' }).text, 'Подключён: noparin')
+  assert.equal(ui.connectorTokenChip('mm', installed, { present: true, user: 'demo-user' }).text, 'Подключён: demo-user')
   assert.equal(ui.connectorTokenChip('ydx', installed, { present: true }).text, 'Подключён')
   const broken = ui.connectorTokenChip('mm', { installed: false, code: 'REGISTRY_INVALID' }, null)
   assert.equal(broken.text, 'Ошибка: REGISTRY_INVALID')

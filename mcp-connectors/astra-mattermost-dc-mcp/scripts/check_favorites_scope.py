@@ -38,7 +38,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--favorites-file", default=_default_favorites())
     parser.add_argument(
-        "--base-url", default=os.environ.get("MMCHAT_BASE_URL", "https://im.astralinux.ru")
+        "--base-url", default=os.environ.get("MMCHAT_BASE_URL", "https://mattermost.example.com")
     )
     parser.add_argument("--check-channel", default=None)
     parser.add_argument("--team", default=None)

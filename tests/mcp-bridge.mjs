@@ -544,25 +544,25 @@ test('runExport: чаты без проекта пишутся отдельны�
   const { runExport } = bridge('main')
   const dir = tempDir(t)
   const chats = [
-    chat({ pinId: 'tg1', service: 'tg', chatId: '@sasha', title: 'Саша Любимый сын',
-      url: 'https://web.telegram.org/k/#@sasha', projects: [], projectless: true }),
+    chat({ pinId: 'tg1', service: 'tg', chatId: '@alex', title: 'Алекс (сын)',
+      url: 'https://web.telegram.org/k/#@alex', projects: [], projectless: true }),
     chat({ pinId: 'max1', service: 'max', chatId: '-123', title: 'Рабочий/чат: тест',
       url: 'https://web.max.ru/-123', projects: [], projectless: true })
   ]
   const adapters = {
-    tg: async () => ({ messages: [message({ service: 'tg', chatId: '@sasha', messageId: 't1', text: 'привет' })] }),
+    tg: async () => ({ messages: [message({ service: 'tg', chatId: '@alex', messageId: 't1', text: 'привет' })] }),
     max: async () => ({ messages: [message({ service: 'max', chatId: '-123', messageId: 'x1', text: 'второй' })] })
   }
   const report = await runExport(manifest(dir, chats), { adapters, now: FIXTURE_NOW })
   assert.equal(report.ok, true)
   assert.equal(report.files.length, 2)
   const entries = report.files.map(file => [path.basename(file.path), fs.readFileSync(file.path, 'utf8')])
-  const sasha = entries.find(([name]) => name.startsWith('Telegram_Саша Любимый сын_'))
+  const alex = entries.find(([name]) => name.startsWith('Telegram_Алекс (сын)_'))
   const work = entries.find(([name]) => name.startsWith('MAX_Рабочий-чат-'))
-  assert.ok(sasha, 'файл чата без проекта должен называться по названию чата')
+  assert.ok(alex, 'файл чата без проекта должен называться по названию чата')
   assert.ok(work)
-  assert.match(sasha[1], /^source_kind: chat$/m)
-  assert.ok(sasha[1].includes('привет'))
+  assert.match(alex[1], /^source_kind: chat$/m)
+  assert.ok(alex[1].includes('привет'))
   assert.equal(work[0].includes('/'), false)
   assert.equal(work[0].includes(':'), false)
 })
@@ -1607,7 +1607,7 @@ test('prefetched TG: окно 30 дней и лимит 500 дают файл с
       service: 'tg', chatId: '-1001', sourceMessageId: String(1000 + index),
       messageId: 'tg:v3:id:4:' + String(1000 + index) + ':1',
       timestamp: at.toISOString(), timestampMs: at.getTime(),
-      text: 'сообщение ' + index, author: index % 3 === 0 ? 'Вы' : 'Опарин Николай'
+      text: 'сообщение ' + index, author: index % 3 === 0 ? 'Вы' : 'Иванов Иван'
     })
   }
   const prefetched = {
@@ -2003,7 +2003,7 @@ test('ШОВ: prefetched реальной формы (дата-время, dayOn
           service: 'max',
           chatId: '/777',
           messageId: 'max:/777:2',
-          author: 'Аня',
+          author: 'Автор А',
           timestamp: null,
           dayOnly: false,
           text: 'без даты',
@@ -2041,7 +2041,7 @@ test('ШОВ: prefetched реальной формы (дата-время, dayOn
   )
   // Прочерк — для сообщения без даты.
   assert.ok(
-    content.includes('| — | Аня | без даты | max:/777:2 |'),
+    content.includes('| — | Автор А | без даты | max:/777:2 |'),
     'сообщение без даты должно получить прочерк:\n' + content
   )
   // Служебные ярлыки сбора не протекают в Markdown.

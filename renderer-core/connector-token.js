@@ -102,8 +102,8 @@ function connectorTokenErrorText(result) {
 function connectorTokenSteps(service) {
   if (service === 'mm') {
     return [
-      [{ text: 'Откройте ' }, { code: 'https://im.astralinux.ru' }, { text: ' в браузере и войдите под своей учётной записью.' }],
-      [{ text: 'Нажмите F12 → вкладка ' }, { text: 'Application' }, { text: ' → ' }, { text: 'Cookies' }, { text: ' → ' }, { code: 'im.astralinux.ru' }, { text: '.' }],
+      [{ text: 'Откройте ' }, { code: 'https://mattermost.example.com' }, { text: ' в браузере и войдите под своей учётной записью.' }],
+      [{ text: 'Нажмите F12 → вкладка ' }, { text: 'Application' }, { text: ' → ' }, { text: 'Cookies' }, { text: ' → ' }, { code: 'mattermost.example.com' }, { text: '.' }],
       [{ text: 'Скопируйте значение cookie ' }, { code: 'MMAUTHTOKEN' }, { text: ' и вставьте его ниже.' }]
     ]
   }

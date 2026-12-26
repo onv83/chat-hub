@@ -6,7 +6,7 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 const config = {
   services: [
-    { id: 'mm', name: 'Mattermost', url: 'https://im.astralinux.ru', partition: 'persist:mm' },
+    { id: 'mm', name: 'Mattermost', url: 'https://mattermost.example.com', partition: 'persist:mm' },
     { id: 'max', name: 'MAX', url: 'https://web.max.ru', partition: 'persist:max' }
   ],
   pinned: []
@@ -30,7 +30,7 @@ function attach(shell, params, prefs = { preload: '/evil/preload.js', nodeIntegr
 // session.fromPartition(service.partition) (P2-10), а политика навигации и
 // запрос согласия на redirect требуют известного раздела. Стенд обязан
 // повторить это, иначе он проверяет несуществующего «гостя без сервиса».
-function mmGuest(f, shell, url = 'https://im.astralinux.ru/team/channels/general') {
+function mmGuest(f, shell, url = 'https://mattermost.example.com/team/channels/general') {
   const guest = contentsStub('webview', url)
   guest.session = f.fromPartition('persist:mm')
   f.emitApp('web-contents-created', {}, guest)
@@ -40,7 +40,7 @@ function mmGuest(f, shell, url = 'https://im.astralinux.ru/team/channels/general
 
 test('guest: shell вкладывает только настроенный partition, prefs принудительно ужесточаются', t => {
   const { shell } = withShell(t)
-  const { event, prefs } = attach(shell, { partition: 'persist:mm', src: 'https://im.astralinux.ru/team/channels/general' })
+  const { event, prefs } = attach(shell, { partition: 'persist:mm', src: 'https://mattermost.example.com/team/channels/general' })
   assert.equal(event.prevented, false)
   assert.equal('preload' in prefs, false, 'preload из renderer удалён')
   assert.equal(prefs.partition, 'persist:mm')
@@ -60,9 +60,9 @@ test('guest: shell вкладывает только настроенный part
 test('guest: чужой partition, чужой origin и http-служба отвергаются до изменения prefs', t => {
   const { f, shell } = withShell(t)
   const cases = [
-    [{ partition: 'persist:unknown', src: 'https://im.astralinux.ru/' }],
+    [{ partition: 'persist:unknown', src: 'https://mattermost.example.com/' }],
     [{ partition: 'persist:mm', src: 'https://evil.example/' }],
-    [{ partition: 'persist:mm', src: 'http://im.astralinux.ru/' }],
+    [{ partition: 'persist:mm', src: 'http://mattermost.example.com/' }],
     [{ partition: '', src: 'about:blank' }],
     [{ partition: 'persist:mm', src: 'not a url' }]
   ]
@@ -78,7 +78,7 @@ test('guest: не-shell contents не может вложить webview даже
   const { f } = withShell(t)
   const foreignHost = contentsStub('window', 'https://evil.example/')
   f.emitApp('web-contents-created', {}, foreignHost)
-  const { event, prefs } = attach(foreignHost, { partition: 'persist:mm', src: 'https://im.astralinux.ru/' })
+  const { event, prefs } = attach(foreignHost, { partition: 'persist:mm', src: 'https://mattermost.example.com/' })
   assert.equal(event.prevented, true)
   assert.equal('partition' in prefs, false)
 })
@@ -102,7 +102,7 @@ test('guest: навигация разрешена только в свой се
   const { f, shell } = withShell(t)
   const guest = mmGuest(f, shell)
 
-  for (const allowed of ['https://im.astralinux.ru/team/channels/other', 'https://passport.yandex.ru/auth', 'https://login.microsoftonline.com/common/oauth2']) {
+  for (const allowed of ['https://mattermost.example.com/team/channels/other', 'https://passport.yandex.ru/auth', 'https://login.microsoftonline.com/common/oauth2']) {
     const event = eventStub()
     guest.emit('will-navigate', event, allowed, false, true)
     assert.equal(event.prevented, false, allowed + ' должен оставаться внутри webview')
@@ -159,7 +159,7 @@ test('guest: явное согласие на redirect загружает тол
 test('guest↔service: привязка только по точной идентичности session.fromPartition', t => {
   const { f, shell } = withShell(t)
   f.electron.app.getAppMetrics = () => [{ pid: 4242, memory: { privateBytes: 3 * 1024 } }]
-  const guest = contentsStub('webview', 'https://im.astralinux.ru/team/channels/general')
+  const guest = contentsStub('webview', 'https://mattermost.example.com/team/channels/general')
   guest.getOSProcessId = () => 4242
   guest.session = f.fromPartition('persist:mm')
   f.electron.webContents.getAllWebContents = () => [guest]
@@ -193,7 +193,7 @@ test('guest↔service: чужая и неоднозначная сессия н�
 
   const unknown = loadMain(t, { config })
   unknown.runReady()
-  const guest = contentsStub('webview', 'https://im.astralinux.ru/')
+  const guest = contentsStub('webview', 'https://mattermost.example.com/')
   guest.getOSProcessId = () => 4242
   guest.session = { fake: true }
   unknown.windows[0].webContents.emit('did-attach-webview', {}, guest)

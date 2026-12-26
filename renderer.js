@@ -3007,7 +3007,7 @@ function makeChatRow(p, labels) {
   badge.title = svcName
   const ttl = row.querySelector('.chat-row-title')
   // п.19: одинаковые названия в одном сервисе различаем автоматически —
-  // суффикс из ссылки (@username или id), чтобы два «Агасиева» были видны
+  // суффикс из ссылки (@username или id), чтобы два «Иванова» были видны
   // как разные чаты без ручного переименования
   const pinDraft = (state.pinDrafts || {})[p.id] || null
   const draftHas = key => !!pinDraft && Object.prototype.hasOwnProperty.call(pinDraft, key)
@@ -3838,7 +3838,7 @@ function ensurePinView(p) {
     // wireYdxHide, здесь — applyColumnTweaks с ydxHideCssFor).
     if (svc.id === 'ydx') wv.addEventListener('did-finish-load', () => applyColumnTweaks(wv, p), { once: true })
     // MAX: реальное имя чата из шапки — локальная подпись пина может быть
-    // переименована («Саша Любимый сын» против «Саша»), и строка списка
+    // переименована («Алекс (сын)» против «Алекс»), и строка списка
     // иначе не находится. Карта живёт в state.maxRemoteTitle вместе с
     // проверенным pathname и сохраняется в activity.
     if (svc.id === 'max' && typeof readMaxRemoteTitle === 'function') readMaxRemoteTitle(p.id).catch(() => {})
@@ -5490,7 +5490,7 @@ function fillFavMenu(svcId, bar) {
 // (точное соответствие) или заголовок строки содержит значимое слово
 // заголовка пина — иначе в кэш попадают чужие pid (один бот «обслуживал»
 // 25 пинов: у всех его время и бейдж непрочитанных). Заголовок пина бывает
-// обрезан («Абду» ← «Абдурахимов») — ищем вхождение фрагмента.
+// обрезан («Ивано» ← «Иванов») — ищем вхождение фрагмента.
 function applyTgIdentityObservation(pin, result) {
   if (/^https:\/\/web\.telegram\.org\/k\/#-?[1-9]\d*$/.test(pin.url || '')) {
     const numeric = result.dialogIdentity
@@ -7921,7 +7921,7 @@ function noteMaxRemoteTitleScan(row, res, resView, eventMode) {
 }
 
 // Реальное имя MAX-чата из шапки открытой пин-вьюхи. Локальная подпись пина
-// («Саша Любимый сын») часто не совпадает с именем в MAX («Саша»). Карта
+// («Алекс (сын)») часто не совпадает с именем в MAX («Алекс»). Карта
 // сохраняется в activity вместе с pathname: после рестарта строка снова
 // находится без открытия пин-вьюхи. Если вьюха ушла на другой чат, чужой
 // заголовок не записывается; при смене pin.url прежняя привязка снимается.
@@ -9919,7 +9919,7 @@ function __chatHubMaxClickRow(name, remoteName) {
     return title && (title === wanted || (remote && title === remote))
   })
   if (!matches.length && wanted) {
-    // Локальная подпись длиннее удалённого имени: «Саша Любимый сын» → «Саша».
+    // Локальная подпись длиннее удалённого имени: «Алекс (сын)» → «Алекс».
     const first = wanted.split(/\s+/)[0]
     matches = rows.filter(row => {
       const title = titleOf(row)
@@ -10609,7 +10609,7 @@ async function __chatHubMaxWaitSwitch(wv, expectedTitle, deadline) {
         title: actual
       }
     }
-    // Локальная подпись длиннее удалённого: «Саша Любимый сын» → «Саша».
+    // Локальная подпись длиннее удалённого: «Алекс (сын)» → «Алекс».
     // Принимаем её как открытый чат, только если она — префикс по границе слова.
     if (wanted && actual && wanted.startsWith(actual + ' ')) {
       return {
@@ -14752,7 +14752,7 @@ async function applyColumnTweaks(wv, p, attempt) {
       const nm = String(name || '').trim()
       const generic = /^(telegram web|веб-версия max|mattermost|max|чаты|чат|новый чат|messenger|dialogs)$/i.test(nm)
         || /^astra team chat/i.test(nm) || /присоедин[ися]*\s*к\s*команд/i.test(nm)
-      // username-фолбэк («Astra lin») не является именем чата: пока webk
+      // username-фолбэк («Example Brand») не является именем чата: пока webk
       // не отдал строку/шапку, пользовательское название не перезаписываем
       const isUsernameFallback = svc.id === 'tg' && isUsernameFallbackName(p.url, nm)
       // titleCustom: имя задал человек в Настройках → Избранное — не перезаписываем

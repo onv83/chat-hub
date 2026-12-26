@@ -265,14 +265,14 @@ export function makeClock() {
 /* ---------------- fixtures ---------------- */
 
 export const DEFAULT_SERVICES = [
-  { id: 'mm', name: 'Mattermost', url: 'https://im.astralinux.ru/astralinux', partition: 'persist:mm', proxy: '' },
+  { id: 'mm', name: 'Mattermost', url: 'https://mattermost.example.com/example', partition: 'persist:mm', proxy: '' },
   { id: 'tg', name: 'Telegram', url: 'https://web.telegram.org/k/#@work', partition: 'persist:tg', proxy: '' },
   { id: 'max', name: 'MAX', url: 'https://max.ru/self', partition: 'persist:max', proxy: '' },
   { id: 'ydx', name: 'Телемост', url: 'https://telemost.yandex.ru/', partition: 'persist:ydx', proxy: '' }
 ]
 
 export const DEFAULT_PINS = [
-  { id: 'p-mm', serviceId: 'mm', title: 'Astra Team', url: 'https://im.astralinux.ru/astralinux/channels/general' },
+  { id: 'p-mm', serviceId: 'mm', title: 'Astra Team', url: 'https://mattermost.example.com/example/channels/general' },
   { id: 'p-tg', serviceId: 'tg', title: 'Иван', url: 'https://web.telegram.org/k/#@ivan' },
   { id: 'p-max', serviceId: 'max', title: 'Рабочий чат', url: 'https://max.ru/chat/42' },
   { id: 'p-ydx', serviceId: 'ydx', title: 'Кубани', url: 'https://telemost.yandex.ru/j/123' }

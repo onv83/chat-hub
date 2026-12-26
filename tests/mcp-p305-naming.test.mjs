@@ -128,9 +128,9 @@ test('P3-05 имя: длинные имена укладываются в пре
 
 test('P3-05 имя: существующие имена не меняются', () => {
   const { fileNameFromTitle, MAX_BASE } = naming
-  assert.equal(fileNameFromTitle('Саша Любимый сын', DATE, {}), 'Саша Любимый сын' + STAMP)
+  assert.equal(fileNameFromTitle('Алекс (сын)', DATE, {}), 'Алекс (сын)' + STAMP)
   assert.equal(fileNameFromTitle('a/b:c*d?', DATE, {}), 'a-b-c-d' + STAMP)
-  assert.equal(fileNameFromTitle('Саша', DATE, { service: 'tg' }), 'Telegram_Саша' + STAMP)
+  assert.equal(fileNameFromTitle('Алекс', DATE, { service: 'tg' }), 'Telegram_Алекс' + STAMP)
   assert.equal(fileNameFromTitle('Общий', DATE, { service: 'mm' }), 'Mattermost_Общий' + STAMP)
   assert.equal(fileNameFromTitle('Яндекс', DATE, { service: 'ydx' }), 'Yandex_Яндекс' + STAMP)
   assert.equal(fileNameFromTitle('Чат', DATE, {}), 'Чат' + STAMP)

@@ -84,7 +84,7 @@ test('config: неизвестные поля верхнего уровня и �
 test('config: миграция — отсутствующие ключи заполняются дефолтами, службы достраиваются по id', t => {
   const old = {
     services: [
-      { id: 'mm', url: 'https://im.astralinux.ru' },
+      { id: 'mm', url: 'https://mattermost.example.com' },
       { id: 'tg', url: 'https://web.telegram.org/k/' },
       { id: 'custom', url: 'https://example.test/', partition: 'persist:custom' }
     ],
@@ -187,7 +187,7 @@ test('config: валидация колонок CSS, zoom, избранного 
 test('config: legacy null в необязательных полях пина удаляется при загрузке и не возвращается', async t => {
   const legacy = {
     services: [],
-    pinned: [{ id: 'p1', serviceId: 'mm', url: 'https://im.astralinux.ru/x', annotation: null, mcpProject: null, titleCustom: null }]
+    pinned: [{ id: 'p1', serviceId: 'mm', url: 'https://mattermost.example.com/x', annotation: null, mcpProject: null, titleCustom: null }]
   }
   const f = loadMain(t, { config: legacy })
   const pin = f.config().pinned[0]

@@ -282,7 +282,7 @@ test('activateTab: автовозврат через 10 минут после у
   })
   ctx.buildTabs()
   doc.getElementById('content').appendChild(ctx.buildSection('svc:mm'))
-  let current = 'https://im.astralinux.ru/astralinux/messages/@user'
+  let current = 'https://mattermost.example.com/example/messages/@user'
   const wv = state.svcViews.mm
   wv.getURL = () => current
   const calls = []
@@ -308,7 +308,7 @@ test('activateTab: автовозврат через 10 минут после у
 
   assert.equal(calls.length, 1)
   assert.equal(calls[0].view, wv)
-  assert.equal(calls[0].target, 'https://im.astralinux.ru/astralinux/threads')
+  assert.equal(calls[0].target, 'https://mattermost.example.com/example/threads')
   assert.equal(state.svcOriginReturnTimers?.mm, undefined)
 })
 
@@ -319,7 +319,7 @@ test('activateTab: автовозврат не перезагружает сер
   })
   ctx.buildTabs()
   doc.getElementById('content').appendChild(ctx.buildSection('svc:mm'))
-  const current = 'https://im.astralinux.ru/astralinux/threads'
+  const current = 'https://mattermost.example.com/example/threads'
   state.svcViews.mm.getURL = () => current
   const calls = []
   ctx.reloadOriginalView = async (view, target) => { calls.push({ view, target }); return true }
@@ -440,10 +440,10 @@ test('renderChatList: сохранённая прокрутка не улета�
 
 test('makeChatRow: одинаковые названия различаются @username или id из ссылки', () => {
   const basePins = makeState().cfg.pinned
-  basePins[0].url = 'https://im.astralinux.ru/astralinux/channels/general#@astra_team'
+  basePins[0].url = 'https://mattermost.example.com/example/channels/general#@astra_team'
   const pins = [
     ...basePins,
-    { id: 'p-mm2', serviceId: 'mm', title: 'Astra Team', url: 'https://im.astralinux.ru/astralinux/channels/astra#@astra_team' },
+    { id: 'p-mm2', serviceId: 'mm', title: 'Astra Team', url: 'https://mattermost.example.com/example/channels/astra#@astra_team' },
     { id: 'p-tg2', serviceId: 'tg', title: 'Иван', url: 'https://web.telegram.org/k/#-100200' }
   ]
   const { ctx, doc } = tabsSandbox({ stubRenderChatList: false, state: { cfg: { pinned: pins } } })
@@ -505,7 +505,7 @@ test('makeChatRow: URL в превью не принимается за авто
     stubRenderChatList: false,
     state: {
       lastMsgPreview: { 'p-mm': 'https://example.com:8080/x', 'p-tg': 'привет' },
-      msgAuth: { 'p-tg': { source: 'webk-top-message-cache', preview: 'привет', author: 'Мария', text: 'привет' } }
+      msgAuth: { 'p-tg': { source: 'webk-top-message-cache', preview: 'привет', author: 'Автор Б', text: 'привет' } }
     }
   })
   mountCombined(ctx, doc)
@@ -514,7 +514,7 @@ test('makeChatRow: URL в превью не принимается за авто
   assert.equal(mmPreview.querySelector('b'), null)
   assert.equal(mmPreview.textContent, 'https://example.com:8080/x')
   const tgPreview = doc.querySelector('.chat-row[data-pin="p-tg"] .chat-row-preview')
-  assert.equal(tgPreview.querySelector('b').textContent, 'Мария:')
+  assert.equal(tgPreview.querySelector('b').textContent, 'Автор Б:')
   assert.match(tgPreview.textContent, /привет$/)
 })
 
@@ -656,7 +656,7 @@ test('removePin: чистит конфиг, состояние и кэши, со
 test('добавление в избранное: ⭐ закрепляет открытый чат, сохраняет и сообщает', async () => {
   const { ctx, state, records, calls } = tabsSandbox({ chatNameFor: 'Astra General' })
   const svc = state.cfg.services[0]
-  const url = 'https://im.astralinux.ru/astralinux/channels/astra-general'
+  const url = 'https://mattermost.example.com/example/channels/astra-general'
   state.svcViews.mm = { getURL: () => url, executeJavaScript: async () => url }
   await ctx.pinCurrentChat(svc)
   const added = state.cfg.pinned.find(pin => pin.serviceId === 'mm' && pin.url === url)
@@ -678,14 +678,14 @@ test('добавление в избранное: отказы — чат не �
   await ctx.pinCurrentChat(svc)
   assert.equal(records.toasts.at(-1), 'Чат ещё не открыт')
   const before = state.cfg.pinned.length
-  state.svcViews.mm = { getURL: () => 'https://im.astralinux.ru/astralinux', executeJavaScript: async () => 'https://im.astralinux.ru/astralinux' }
+  state.svcViews.mm = { getURL: () => 'https://mattermost.example.com/example', executeJavaScript: async () => 'https://mattermost.example.com/example' }
   const pending = ctx.pinCurrentChat(svc)
   await flushMicrotasks()
   clock.advance(1500)
   await pending
   assert.equal(records.toasts.at(-1), 'Сначала откройте конкретный чат, а не список')
   assert.equal(state.cfg.pinned.length, before)
-  const url = 'https://im.astralinux.ru/astralinux/channels/general'
+  const url = 'https://mattermost.example.com/example/channels/general'
   state.svcViews.mm = { getURL: () => url, executeJavaScript: async () => url }
   await ctx.pinCurrentChat(svc)
   assert.equal(records.toasts.at(-1), 'Этот чат уже в избранном')
@@ -695,7 +695,7 @@ test('добавление в избранное: отказы — чат не �
 test('добавление в избранное: Mattermost permalink /pl/ отклоняется', async () => {
   const { ctx, state, records } = tabsSandbox({ chatNameFor: 'Astra' })
   const svc = state.cfg.services[0]
-  const url = 'https://im.astralinux.ru/astralinux/pl/abcdefghijklmnopqrstuvwxyz'
+  const url = 'https://mattermost.example.com/example/pl/abcdefghijklmnopqrstuvwxyz'
   state.svcViews.mm = { getURL: () => url, executeJavaScript: async () => url }
   const before = state.cfg.pinned.length
   await ctx.pinCurrentChat(svc)
@@ -704,7 +704,7 @@ test('добавление в избранное: Mattermost permalink /pl/ от
 })
 
 test('добавление в избранное: дубль определяется через pinMatches', async () => {
-  const existing = 'https://im.astralinux.ru/astralinux/channels/general'
+  const existing = 'https://mattermost.example.com/example/channels/general'
   const { ctx, state, records } = tabsSandbox({
     chatNameFor: 'Astra',
     pinMatches: (pin, svc, url) => String(url).split('?')[0] === existing
@@ -909,7 +909,7 @@ test('updateSvcBar: about:blank, «В избранное» и «★ Убрать
   wv.getURL = () => url
   await ctx.updateSvcBar('mm')
   assert.equal(btn.textContent, '⭐ В избранное')
-  url = 'https://im.astralinux.ru/astralinux/channels/general'
+  url = 'https://mattermost.example.com/example/channels/general'
   ctx.pinMatches = () => false
   await ctx.updateSvcBar('mm')
   assert.equal(btn.textContent, '⭐ В избранное')

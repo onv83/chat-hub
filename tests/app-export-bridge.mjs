@@ -62,13 +62,13 @@ function v2Manifest(dir, chats, extra = {}) {
 
 function prefetchedChat(service, overrides = {}) {
   const { prefetched: prefetchedOverride, ...rest } = overrides
-  const chatId = service === 'max' ? '777' : '@sasha'
+  const chatId = service === 'max' ? '777' : '@alex'
   return {
     pinId: 'p' + service,
     service,
     chatId,
-    title: service === 'max' ? 'MAX чат' : 'Саша',
-    url: service === 'max' ? 'https://web.max.ru/777' : 'https://web.telegram.org/k/#@sasha',
+    title: service === 'max' ? 'MAX чат' : 'Алекс',
+    url: service === 'max' ? 'https://web.max.ru/777' : 'https://web.telegram.org/k/#@alex',
     projects: ['14544'],
     prefetched: {
       messages: [message({
@@ -236,8 +236,8 @@ test('prefetch: TG пустой деактивированный чат — ok/e
   assert.equal(report.errors.length, 0)
   assert.ok(report.notes.some(line => line.startsWith('EMPTY_CONFIRMED:')))
   const content = fs.readFileSync(report.files[0].path, 'utf8')
-  assert.ok(content.includes('## Telegram · Саша'), 'файл содержит шапку чата')
-  assert.ok(content.includes('URL: https://web.telegram.org/k/#@sasha'))
+  assert.ok(content.includes('## Telegram · Алекс'), 'файл содержит шапку чата')
+  assert.ok(content.includes('URL: https://web.telegram.org/k/#@alex'))
   assert.equal(result_messages(content), 0, 'строк сообщений нет — окно пустое')
 })
 
@@ -270,9 +270,9 @@ test('prefetch: TG-окно с обычными сообщениями прох�
   const chatTg = prefetchedChat('tg', {
     prefetched: {
       messages: [message({
-        service: 'tg', chatId: '@sasha', messageId: 'tg:1', kind: 'text',
+        service: 'tg', chatId: '@alex', messageId: 'tg:1', kind: 'text',
         timestamp: CUTOFF - 3600000, timestampMs: CUTOFF - 3600000,
-        author: 'Саша', text: 'телеграм-сообщение', links: ['https://t.me/x']
+        author: 'Алекс', text: 'телеграм-сообщение', links: ['https://t.me/x']
       })],
       status: 'ok', acquisition: 'partial', coverage: 'truncated'
     }
@@ -283,7 +283,7 @@ test('prefetch: TG-окно с обычными сообщениями прох�
   const content = fs.readFileSync(report.files[0].path, 'utf8')
   assert.ok(content.includes('телеграм-сообщение'))
   assert.ok(content.includes('https://t.me/x'))
-  assert.ok(content.includes('## Telegram · Саша'))
+  assert.ok(content.includes('## Telegram · Алекс'))
 })
 
 // --- MM empty confirmed -----------------------------------------------------

@@ -82,7 +82,7 @@ async function checkShell(sh) {
   pass('сервисы: 4 вкладки предзагружены при старте и живые (постоянно в памяти)', allViews, svcPre)
   // гостевые страницы реально загружены (готовность документа в каждой)
   const l0svc = await list()
-  const svcRe = { mm: /im\.astralinux\.ru/, tg: /web\.telegram\.org/, max: /web\.max\.ru/, ydx: /telemost\.yandex\.ru/ }
+  const svcRe = { mm: /mattermost\.example\.com/, tg: /web\.telegram\.org/, max: /web\.max\.ru/, ydx: /telemost\.yandex\.ru/ }
   let loadedCount = 0
   for (const id of ['mm', 'tg', 'max', 'ydx']) {
     const t = l0svc && l0svc.find(x => x.type === 'webview' && svcRe[id].test(x.url))
@@ -173,12 +173,12 @@ async function checkMM(sh) {
   if (!pinId) { pass('ММ: пин в избранном существует', false); return }
   const l = await waitFor(async () => {
     const x = await list()
-    return findView(x, /im\.astralinux\.ru.*\/(channels|messages)\//) ? x : null
+    return findView(x, /mattermost\.example\.com.*\/(channels|messages)\//) ? x : null
   }, 30, 1000)
   if (!l) { pass('ММ: вьюха пина загрузилась', false); return }
   let t = null
   let bestW = 1e9
-  for (const cand of l.filter(x => x.type === 'webview' && /im\.astralinux\.ru/.test(x.url))) {
+  for (const cand of l.filter(x => x.type === 'webview' && /mattermost\.example\.com/.test(x.url))) {
     try {
       const cc = await connect(cand.webSocketDebuggerUrl)
       const iw = await ev(cc, 'window.innerWidth')
@@ -461,7 +461,7 @@ async function checkRows(sh) {
   pass('MAX: автор лички не срезается как дубль названия', maxDmAuthor && !maxDmAuthor.err && /:\s*тестовый текст/.test(maxDmAuthor.text), maxDmAuthor)
   // MM: у каждого закреплённого чата должно быть последнее сообщение из API
   const mmChk = await ev(sh, `(() => {
-    const pins = (state.cfg.pinned || []).filter(p => /im\.astralinux\.ru/.test(String(p.url || '')))
+    const pins = (state.cfg.pinned || []).filter(p => /mattermost\.example\.com/.test(String(p.url || '')))
     const empty = pins.filter(p => !(state.lastMsgPreview || {})[p.id]).map(p => String(p.title).slice(0, 20))
     return { всего: pins.length, без: empty.length, список: empty.slice(0, 8) }
   })()`)

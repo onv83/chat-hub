@@ -21,7 +21,7 @@ from chathub_send_mcp.client import ChatHubApiError
 TOKEN = "testtoken123"
 CHATS = [
     {"pinId": "p-mm-1", "service": "mm", "title": "Общий канал"},
-    {"pinId": "p-mm-2", "service": "mm", "title": "Саша"},
+    {"pinId": "p-mm-2", "service": "mm", "title": "Алекс"},
     {"pinId": "p-tg-1", "service": "tg", "title": "Saved Messages"},
 ]
 

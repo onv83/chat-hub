@@ -9,7 +9,7 @@ raises it to **Tier 2** — it can then post messages as you.
 
 ## How the credential is handled (the core design)
 
-`im.astralinux.ru` is SSO-only, so there is no env-var Personal Access Token here. Instead:
+`mattermost.example.com` is SSO-only, so there is no env-var Personal Access Token here. Instead:
 
 - The token (a browser **session token** `MMAUTHTOKEN`, or a **Personal Access Token** if you have
   one) is entered **once** by a human into a hidden prompt via `astra-mattermost-mcp login` — never a
@@ -45,7 +45,7 @@ mutating endpoint), not of the token.
   `MMCHAT_DM_WRITE_ENABLED=true`. Bounded by `MMCHAT_ALLOWED_WRITE_CHANNELS`. **No delete primitive**
   exists in the catalog.
 - **No exfiltration channel in read-only mode.** With writes off there is no tool that can send data
-  anywhere; the only egress is reading from `im.astralinux.ru`.
+  anywhere; the only egress is reading from `mattermost.example.com`.
 
 ## Untrusted tool output (prompt injection / lethal trifecta)
 

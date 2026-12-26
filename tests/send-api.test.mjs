@@ -15,7 +15,7 @@ const scratch = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'hermes/cache
 fs.mkdirSync(scratch, { recursive: true })
 const pins = [
   { id: 'p-mm', serviceId: 'mm', title: 'MM канал', url: 'https://mm.example/team/channels/town-square' },
-  { id: 'p-tg', serviceId: 'tg', title: 'TG чат', url: 'https://web.telegram.org/k/#@Droboman' },
+  { id: 'p-tg', serviceId: 'tg', title: 'TG чат', url: 'https://web.telegram.org/k/#@DemoContact' },
   { id: 'p-max', serviceId: 'max', title: 'MAX чат', url: 'https://web.max.ru/99255299' },
   { id: 'p-ydx', serviceId: 'ydx', title: 'YDX чат', url: 'https://telemost.yandex.ru/chats/abc' },
   { id: 'p-other', serviceId: 'other', title: 'Чужой', url: 'https://other.example/x' }
@@ -499,7 +499,7 @@ test('renderer: target URL helpers, ydx guard и проверка target пос�
   for (const name of ['sendApiSafeDetail', 'sendApiTgHash', 'sendApiMaxUrl']) {
     vm.runInContext(extractFunction(name), context)
   }
-  assert.equal(vm.runInContext("sendApiTgHash('https://web.telegram.org/k/#@Droboman')", context), '#@Droboman')
+  assert.equal(vm.runInContext("sendApiTgHash('https://web.telegram.org/k/#@DemoContact')", context), '#@DemoContact')
   assert.equal(vm.runInContext("sendApiTgHash('-100123')", context), '#-100123')
   assert.equal(vm.runInContext("sendApiTgHash('https://evil.example/#@x')", context), '')
   assert.equal(vm.runInContext("sendApiMaxUrl('https://web.max.ru/99255299')", context), 'https://web.max.ru/99255299')
@@ -676,8 +676,8 @@ function tgRow(options) {
 }
 
 test('TG open: строка чата выбирается по непустому href, одноимённый элемент без href игнорируется', async () => {
-  const empty = tgRow({ href: '', title: 'Саша' })
-  const real = tgRow({ href: '#7246192372', title: 'Саша', peerId: '7246192372' })
+  const empty = tgRow({ href: '', title: 'Алекс' })
+  const real = tgRow({ href: '#7246192372', title: 'Алекс', peerId: '7246192372' })
   const document = {
     body: {},
     querySelectorAll(selector) {
@@ -691,14 +691,14 @@ test('TG open: строка чата выбирается по непустом�
   }
   const context = vm.createContext({ document, window: {}, MouseEvent, console, setTimeout })
   vm.runInContext(extractFunction('__chatHubTgClickRow'), context)
-  const result = JSON.parse(await vm.runInContext("__chatHubTgClickRow('@droboman', 'Саша', 0)", context))
-  assert.deepEqual(result, { ok: true, href: '#7246192372', title: 'Саша' })
+  const result = JSON.parse(await vm.runInContext("__chatHubTgClickRow('@democontact', 'Алекс', 0)", context))
+  assert.deepEqual(result, { ok: true, href: '#7246192372', title: 'Алекс' })
   assert.deepEqual(real.clicked, ['mousedown', 'mouseup', 'click'])
   assert.deepEqual(empty.clicked, [])
 })
 
 test('TG send API: @username принимается по числовому peerId, числовая цель остаётся строгой', async () => {
-  const identity = { hash: '#7246192372', peerId: '7246192372', title: 'Саша' }
+  const identity = { hash: '#7246192372', peerId: '7246192372', title: 'Алекс' }
   const context = vm.createContext({
     console,
     setTimeout,
@@ -714,16 +714,16 @@ test('TG send API: @username принимается по числовому peer
   vm.runInContext(extractFunction('__chatHubTgAwaitPeer'), context)
   vm.runInContext(extractFunction('sendApiTgOpen'), context)
   const opened = await vm.runInContext(
-    "sendApiTgOpen({}, '#@Droboman', 'Саша', 'https://web.telegram.org/k/#@Droboman')", context)
+    "sendApiTgOpen({}, '#@DemoContact', 'Алекс', 'https://web.telegram.org/k/#@DemoContact')", context)
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), { ok: true })
 
   // Числовой peer другого открытого чата не должен приниматься за @username.
   identity.title = 'Другой чат'
   const wrongChat = await vm.runInContext(
-    "sendApiTgOpen({}, '#@Droboman', 'Саша', 'https://web.telegram.org/k/#@Droboman')", context)
+    "sendApiTgOpen({}, '#@DemoContact', 'Алекс', 'https://web.telegram.org/k/#@DemoContact')", context)
   assert.deepEqual(JSON.parse(JSON.stringify(wrongChat)),
     { ok: false, error: 'SEND_FAILED', detail: 'TG_IDENTITY_MISMATCH' })
-  identity.title = 'Саша'
+  identity.title = 'Алекс'
 
   // Числовой peer совпал, хотя hash страницы ещё старый: личность доказана.
   identity.hash = '#-2002'

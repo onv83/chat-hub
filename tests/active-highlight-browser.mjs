@@ -106,7 +106,7 @@ test('active highlight: real dark/light CSS preserves selection through hover an
     assert.equal(await evaluate(`document.querySelectorAll('.selected').length`), 0, 'saved startup selection stays empty')
     const annotation = await evaluate(`(async () => {
       const pin = state.cfg.pinned.find(p => p.id === 'pin-mm')
-      pin.title = 'Филипп Асанов'
+      pin.title = 'Иванов Иван'
       pin.annotation = 'Инженер'
       window.__annotationSaves = 0
       window.hub.saveConfig = async () => { window.__annotationSaves++ }
@@ -150,9 +150,9 @@ test('active highlight: real dark/light CSS preserves selection through hover an
       }
     })()`)
     assert.deepEqual(annotation, {
-      before: 'Филипп Асанов',
+      before: 'Иванов Иван',
       beforeComment: '(Инженер)',
-      after: 'Филипп Асанов',
+      after: 'Иванов Иван',
       afterComment: '(Руководитель)',
       annotation: 'Руководитель',
       saves: 1,
@@ -167,7 +167,7 @@ test('active highlight: real dark/light CSS preserves selection through hover an
       readProbes: 0
     })
     const dialogLifecycle = await evaluate(`(async () => {
-      state.cfg = { services: [{ id: 'mm', name: 'MM' }], pinned: [{ id: 'pin-mm', serviceId: 'mm', title: 'Филипп Асанов', url: 'https://fixture.invalid/mm' }] }
+      state.cfg = { services: [{ id: 'mm', name: 'MM' }], pinned: [{ id: 'pin-mm', serviceId: 'mm', title: 'Иванов Иван', url: 'https://fixture.invalid/mm' }] }
       state.activePinId = ''
       state.pinViews = {}
       state.lastUsed = {}

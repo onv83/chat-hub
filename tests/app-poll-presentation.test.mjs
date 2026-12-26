@@ -269,11 +269,11 @@ test('PRES-11b mergeMaxChatTail: точное время ленты заменя
   const ctx = sandbox(['mergeMaxChatTail', 'maxTailStamp', 'mergeLastMessageTime', 'fmtChatWhen'], {
     state, Date: clock.Date, scheduleUnreadPresentation: () => {}
   })
-  const tail = { ok: true, date: 'сегодня', time: '10:00', text: 'Точное сообщение', author: 'Илья М' }
+  const tail = { ok: true, date: 'сегодня', time: '10:00', text: 'Точное сообщение', author: 'Автор В' }
   assert.equal(ctx.mergeMaxChatTail('p', tail), true)
   assert.equal(state.lastMsgAt.p, exact)
   assert.equal(state.lastMsgSource.p.source, 'max-chat-tail')
-  assert.equal(state.lastMsgPreview.p, 'Илья М: Точное сообщение')
+  assert.equal(state.lastMsgPreview.p, 'Автор В: Точное сообщение')
 
   const realAt = new Date(2026, 11, 16, 11, 0, 0).getTime()
   const realState = {

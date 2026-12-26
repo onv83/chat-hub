@@ -222,7 +222,7 @@ test('return-to-origin controls are shared by every messenger and pin without Te
 
 test('return-to-origin waits for a reload finish and rejects failed navigation', async () => {
   const ctx = sandbox(['sameViewUrl', 'waitForViewReload', 'reloadOriginalView'], { URL, setTimeout, clearTimeout })
-  const origin = 'https://mattermost.example.com/astralinux/channels/general'
+  const origin = 'https://mattermost.example.com/example/channels/general'
   const reloads = []
   const reloadEvents = new Map()
   const alreadyOpen = {
@@ -247,7 +247,7 @@ test('return-to-origin waits for a reload finish and rejects failed navigation',
   const navigation = new Promise(resolve => { finish = resolve })
   const loads = [], navigationEvents = new Map()
   const newTarget = {
-    getURL() { return 'https://mattermost.example.com/astralinux/channels/other' },
+    getURL() { return 'https://mattermost.example.com/example/channels/other' },
     addEventListener(name, fn) { navigationEvents.set(name, fn) },
     removeEventListener(name, fn) { if (navigationEvents.get(name) === fn) navigationEvents.delete(name) },
     loadURL(url) { loads.push(url); return navigation }
@@ -261,7 +261,7 @@ test('return-to-origin waits for a reload finish and rejects failed navigation',
   assert.equal(await pending, true)
   assert.deepEqual(loads, [origin])
 
-  let current = 'https://mattermost.example.com/astralinux/channels/other'
+  let current = 'https://mattermost.example.com/example/channels/other'
   const rejected = { getURL() { return current }, loadURL() { current = origin; return Promise.reject(new Error('blocked')) } }
   assert.equal(await ctx.reloadOriginalView(rejected, origin), false)
 })
@@ -272,10 +272,10 @@ test('return-to-origin needs a main-frame load finish and has a deadline for a n
     setTimeout(fn) { queueMicrotask(fn); return 1 },
     clearTimeout() {}
   })
-  const origin = 'https://mattermost.example.com/astralinux/channels/general'
+  const origin = 'https://mattermost.example.com/example/channels/general'
   const events = new Map()
   const stalled = {
-    getURL() { return 'https://mattermost.example.com/astralinux/channels/other' },
+    getURL() { return 'https://mattermost.example.com/example/channels/other' },
     addEventListener(name, fn) { events.set(name, fn) },
     removeEventListener(name, fn) { if (events.get(name) === fn) events.delete(name) },
     loadURL() { return new Promise(() => {}) }
@@ -318,21 +318,21 @@ test('service origin: Mattermost использует team текущего URL 
   assert.equal(
     ctx.serviceOriginUrl(
       { id: 'mm', url: 'https://im.example.test' },
-      'https://im.example.test/astralinux/messages/@user'
+      'https://im.example.test/example/messages/@user'
     ),
-    'https://im.example.test/astralinux/threads'
+    'https://im.example.test/example/threads'
   )
   assert.equal(
-    ctx.serviceOriginUrl({ id: 'mm', url: 'https://im.example.test/astralinux' }, ''),
-    'https://im.example.test/astralinux/threads',
+    ctx.serviceOriginUrl({ id: 'mm', url: 'https://im.example.test/example' }, ''),
+    'https://im.example.test/example/threads',
     'без текущего URL team берётся из svc.url'
   )
   assert.equal(
     ctx.serviceOriginUrl(
-      { id: 'mm', url: 'https://im.example.test/astralinux' },
+      { id: 'mm', url: 'https://im.example.test/example' },
       'https://foreign.example.test/other/channels/town-square'
     ),
-    'https://im.example.test/astralinux/threads',
+    'https://im.example.test/example/threads',
     'чужой origin не подменяет team'
   )
   for (const [id, url] of [
@@ -802,14 +802,14 @@ test('favourite annotation is visible, searchable and persists from the row menu
   vm.runInContext(extractFunction('applyFavFilter'), h.ctx)
   await h.ctx.init()
   const pin = h.state.cfg.pinned.find(p => p.id === 'pin-mm')
-  pin.title = 'Филипп Асанов'
+  pin.title = 'Иванов Иван'
   pin.annotation = 'Инженер'
   const saved = []
   h.ctx.window.hub.saveConfig = async cfg => { saved.push(structuredClone(cfg)) }
   h.ctx.showAnnotationDialog = async () => 'Руководитель'
   h.ctx.renderChatList()
   let row = h.ctx.document.querySelectorAll('.chat-row').find(r => r.dataset.pin === pin.id)
-  assert.equal(row.querySelector('.chat-row-title').textContent, 'Филипп Асанов')
+  assert.equal(row.querySelector('.chat-row-title').textContent, 'Иванов Иван')
   assert.equal(row.querySelector('.chat-row-comment').textContent, '(Инженер)')
   h.state.favQuery = 'инженер'
   h.ctx.applyFavFilter()
@@ -821,7 +821,7 @@ test('favourite annotation is visible, searchable and persists from the row menu
   assert.equal(pin.annotation, 'Руководитель')
   assert.equal(saved.length, 1)
   row = h.ctx.document.querySelectorAll('.chat-row').find(r => r.dataset.pin === pin.id)
-  assert.equal(row.querySelector('.chat-row-title').textContent, 'Филипп Асанов')
+  assert.equal(row.querySelector('.chat-row-title').textContent, 'Иванов Иван')
   assert.equal(row.querySelector('.chat-row-comment').textContent, '(Руководитель)')
 })
 
@@ -830,7 +830,7 @@ test('failed favourite annotation saves restore the prior local annotation', asy
     const h = startupSandbox(true)
     await h.ctx.init()
     const pin = h.state.cfg.pinned.find(p => p.id === 'pin-mm')
-    pin.title = 'Филипп Асанов'
+    pin.title = 'Иванов Иван'
     pin.annotation = 'Инженер'
     h.ctx.window.hub.saveConfig = async () => { throw Error('save rejected') }
     h.ctx.showAnnotationDialog = async () => entered
@@ -842,7 +842,7 @@ test('failed favourite annotation saves restore the prior local annotation', asy
     await comment.onclick()
     assert.equal(pin.annotation, 'Инженер', 'failed save must not change memory for ' + JSON.stringify(entered))
     const restored = h.ctx.document.querySelectorAll('.chat-row').find(r => r.dataset.pin === pin.id)
-    assert.equal(restored.querySelector('.chat-row-title').textContent, 'Филипп Асанов')
+    assert.equal(restored.querySelector('.chat-row-title').textContent, 'Иванов Иван')
     assert.equal(restored.querySelector('.chat-row-comment').textContent, '(Инженер)')
   }
 })
@@ -859,7 +859,7 @@ test('annotation save serializes subsequent full-config writes after rollback', 
   Object.freeze(h.ctx.window.hub)
   await h.ctx.init()
   const pin = h.state.cfg.pinned.find(p => p.id === 'pin-mm')
-  pin.title = 'Филипп Асанов'
+  pin.title = 'Иванов Иван'
   pin.annotation = 'Инженер'
   let prompts = 0
   h.ctx.showAnnotationDialog = async () => { prompts++; return 'Руководитель' }
@@ -885,7 +885,7 @@ test('annotation prompt failure leaves the favourite untouched', async () => {
   const h = startupSandbox(true)
   await h.ctx.init()
   const pin = h.state.cfg.pinned.find(p => p.id === 'pin-mm')
-  pin.title = 'Филипп Асанов'
+  pin.title = 'Иванов Иван'
   pin.annotation = 'Инженер'
   const notices = []
   h.ctx.window.hub.saveConfig = async () => { throw Error('must not save') }
@@ -1267,14 +1267,14 @@ test('chat list, preview and search never show or match the MCP project', async 
   const h = startupSandbox(true)
   await h.ctx.init()
   const pin = h.state.cfg.pinned.find(p => p.id === 'pin-mm')
-  pin.title = 'Филипп Асанов'
+  pin.title = 'Иванов Иван'
   pin.annotation = 'Инженер'
   pin.mcpProject = 'проекткубани'
   h.ctx.renderChatList()
   const row = h.ctx.document.querySelectorAll('.chat-row').find(r => r.dataset.pin === pin.id)
   assert.doesNotMatch(row.innerHTML, /проекткубани/, 'the project is not rendered in the chat row')
   assert.doesNotMatch(row.innerHTML, /chat-row-project|mcp-project|mcpProject/, 'no project node is created in the row')
-  assert.equal(row.dataset.search, 'филипп асанов инженер mm', 'search string is title + comment 1 + service')
+  assert.equal(row.dataset.search, 'иванов иван инженер mm', 'search string is title + comment 1 + service')
   assert.equal(row.querySelector('.chat-row-comment').textContent, '(Инженер)')
 
   // Сам фильтр читает только row.dataset.search: строка, у которой проект есть
@@ -2302,9 +2302,9 @@ test('fmtChatWhen: другой год → ДД.ММ.ГГ', () => {
 const bc = sandbox(['badgeColor'])
 
 test('badgeColor: детерминированный hsl и различие имён', () => {
-  const a1 = bc.badgeColor('Анна Петрова')
-  const a2 = bc.badgeColor('Анна Петрова')
-  const b = bc.badgeColor('Олег Смирнов')
+  const a1 = bc.badgeColor('Автор А')
+  const a2 = bc.badgeColor('Автор А')
+  const b = bc.badgeColor('Автор Б')
   assert.equal(a1, a2)
   assert.notEqual(a1, b)
   const m = /^hsl\((\d+) 55% 42%\)$/.exec(a1)
@@ -2334,7 +2334,7 @@ test('tgPidSafe: pid из URL пина совпадает → true', () => {
 })
 
 test('tgPidSafe: @username-пин не принимает чужой pid', () => {
-  assert.equal(tp.tgPidSafe({ url: 'https://web.telegram.org/k/#@zema152', title: 'Анна' }, '-999', 'Анна'), false)
+  assert.equal(tp.tgPidSafe({ url: 'https://web.telegram.org/k/#@demo_contact', title: 'Автор А' }, '-999', 'Автор А'), false)
 })
 
 test('tgPidSafe: legacy URL не принимает pid по совпадению названия (D-08)', () => {
@@ -2354,14 +2354,14 @@ const pm = sandbox(['pinMatches'], { URL })
 
 test('pinMatches: MM — совпадение по origin/team/kind/slug', () => {
   const svc = { id: 'mm', url: 'https://mattermost.example.com' }
-  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://mattermost.example.com/astralinux/channels/abc' }, svc, 'https://mattermost.example.com/astralinux/channels/abc', ''), true)
-  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://mattermost.example.com/astralinux/channels/abc' }, svc, 'https://mattermost.example.com/astralinux/channels/xyz', ''), false)
+  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://mattermost.example.com/example/channels/abc' }, svc, 'https://mattermost.example.com/example/channels/abc', ''), true)
+  assert.equal(pm.pinMatches({ serviceId: 'mm', url: 'https://mattermost.example.com/example/channels/abc' }, svc, 'https://mattermost.example.com/example/channels/xyz', ''), false)
 })
 
 test('pinMatches: TG — совпадение по hash', () => {
   const svc = { id: 'tg', url: 'https://web.telegram.org/k/' }
-  assert.equal(pm.pinMatches({ serviceId: 'tg', url: 'https://web.telegram.org/k/#@zema152' }, svc, 'https://web.telegram.org/k/#@zema152', ''), true)
-  assert.equal(pm.pinMatches({ serviceId: 'tg', url: 'https://web.telegram.org/k/#@zema152' }, svc, 'https://web.telegram.org/k/#@other', ''), false)
+  assert.equal(pm.pinMatches({ serviceId: 'tg', url: 'https://web.telegram.org/k/#@demo_contact' }, svc, 'https://web.telegram.org/k/#@demo_contact', ''), true)
+  assert.equal(pm.pinMatches({ serviceId: 'tg', url: 'https://web.telegram.org/k/#@demo_contact' }, svc, 'https://web.telegram.org/k/#@other', ''), false)
 })
 
 test('pinMatches: чужой сервис → false; MAX deep-link по URL', () => {
@@ -2413,18 +2413,18 @@ test('shouldBumpLiveAct: новое сообщение с ростом врем�
 // ---------- isUsernameFallbackName ----------
 test('isUsernameFallbackName: username-фолбэк не считается именем чата', () => {
   const c = sandbox(['isUsernameFallbackName'])
-  assert.equal(c.isUsernameFallbackName('https://web.telegram.org/k/#@Astra_lin', 'Astra lin'), true)
-  assert.equal(c.isUsernameFallbackName('https://web.telegram.org/k/#@Astra_lin', 'Астра Кам Александр Абдурахимов'), false)
-  assert.equal(c.isUsernameFallbackName('https://web.telegram.org/k/#-123', 'Astra lin'), false)
+  assert.equal(c.isUsernameFallbackName('https://web.telegram.org/k/#@Example_Brand', 'Example Brand'), true)
+  assert.equal(c.isUsernameFallbackName('https://web.telegram.org/k/#@Example_Brand', 'Иванов Иван'), false)
+  assert.equal(c.isUsernameFallbackName('https://web.telegram.org/k/#-123', 'Example Brand'), false)
 })
 
 // ---------- shouldAutoRenameTitle ----------
 test('shouldAutoRenameTitle: пользовательское название TG не перезаписывается', () => {
   const c = sandbox(['shouldAutoRenameTitle', 'isUsernameFallbackName'])
-  assert.equal(c.shouldAutoRenameTitle('tg', 'Astra Linux', 'https://web.telegram.org/k/#@Astra_lin'), false)
-  assert.equal(c.shouldAutoRenameTitle('tg', 'Astra lin', 'https://web.telegram.org/k/#@Astra_lin'), true)
-  assert.equal(c.shouldAutoRenameTitle('tg', '', 'https://web.telegram.org/k/#@Astra_lin'), true)
-  assert.equal(c.shouldAutoRenameTitle('tg', 'чат', 'https://web.telegram.org/k/#@Astra_lin'), true)
+  assert.equal(c.shouldAutoRenameTitle('tg', 'Astra Linux', 'https://web.telegram.org/k/#@Example_Brand'), false)
+  assert.equal(c.shouldAutoRenameTitle('tg', 'Example Brand', 'https://web.telegram.org/k/#@Example_Brand'), true)
+  assert.equal(c.shouldAutoRenameTitle('tg', '', 'https://web.telegram.org/k/#@Example_Brand'), true)
+  assert.equal(c.shouldAutoRenameTitle('tg', 'чат', 'https://web.telegram.org/k/#@Example_Brand'), true)
 })
 
 test('MAX service tab keeps its native left navigation while favourite pin views keep it hidden', () => {
@@ -2445,9 +2445,9 @@ test('shouldAutoRenameTitle: не-TG сервис переименовывает
   const ydx = 'https://telemost.yandex.ru/chats/x'
   // пользовательские имена не трогаем
   assert.equal(c.shouldAutoRenameTitle('ydx', 'Astra Linux', ydx), false)
-  assert.equal(c.shouldAutoRenameTitle('mm', 'Мой канал', 'https://mattermost.example.com/astralinux/channels/x'), false)
+  assert.equal(c.shouldAutoRenameTitle('mm', 'Мой канал', 'https://mattermost.example.com/example/channels/x'), false)
   assert.equal(c.shouldAutoRenameTitle('max', 'Рабочий чат', 'https://web.max.ru/1'), false)
-  assert.equal(c.shouldAutoRenameTitle('mm', 'Любое', 'https://mattermost.example.com/astralinux/channels/x'), false)
+  assert.equal(c.shouldAutoRenameTitle('mm', 'Любое', 'https://mattermost.example.com/example/channels/x'), false)
   // пустое и мусорные заголовки мессенджеров — переименовываем
   for (const generic of ['', '   ', 'telegram web', 'mattermost', 'telemost', 'яндекс чат', 'веб-версия max', 'max', 'чат', 'чаты', 'новый чат', 'messenger', 'dialogs', 'Mattermost', ' ЧАТЫ ']) {
     assert.equal(c.shouldAutoRenameTitle('ydx', generic, ydx), true, 'generic: ' + JSON.stringify(generic))
@@ -2457,7 +2457,7 @@ test('shouldAutoRenameTitle: не-TG сервис переименовывает
 // ---------- formatMaxPreview ----------
 test('formatMaxPreview: отдельный span.author становится префиксом', () => {
   const c = sandbox(['formatMaxPreview'])
-  assert.equal(c.formatMaxPreview('Илья М:   привет всем', 'Илья М:'), 'Илья М: привет всем')
+  assert.equal(c.formatMaxPreview('Автор В:   привет всем', 'Автор В:'), 'Автор В: привет всем')
 })
 
 test('formatMaxPreview: автор вшит в текст — нормализуется', () => {
@@ -3076,11 +3076,11 @@ test('MCP: статусы коннекторов берутся из ответ�
     mcpConnectorStatus: async service => service === 'mm' ? installedStatus(service) : emptyStatus(service),
     // Токен сохранён и подтверждён — чип показывает пользователя.
     mcpConnectorTokenStatus: async service => service === 'mm'
-      ? ({ ok: true, present: true, protection: 'dpapi', user: 'noparin' })
+      ? ({ ok: true, present: true, protection: 'dpapi', user: 'demo-user' })
       : ({ ok: true, present: false })
   })
   await settle()
-  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: noparin')
+  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: demo-user')
   assert.equal(panel.byId('mcp-status-max').textContent, 'Встроенное чтение', 'MAX читается из вкладки, коннектор не нужен')
   assert.equal(panel.byId('mcp-status-ydx').textContent, 'Не установлен', 'Яндекс проверяется как остальные')
   // Коннектор установлен, а токена нет — это отдельное состояние, не «готов».
@@ -3411,7 +3411,7 @@ test('MCP: кнопки карточек ставят, подключают и �
       statuses.push(service)
       return { service, installed: true, path: 'C:\\mm.exe', mode: 'existing', tools: ['mmchat_whoami'] }
     },
-    mcpConnectorTokenStatus: async service => ({ ok: true, present: true, protection: 'dpapi', user: 'noparin' })
+    mcpConnectorTokenStatus: async service => ({ ok: true, present: true, protection: 'dpapi', user: 'demo-user' })
   }))
   for (const service of ['mm', 'ydx']) {
     for (const action of ['install', 'connect', 'probe']) {
@@ -3431,7 +3431,7 @@ test('MCP: кнопки карточек ставят, подключают и �
   assert.match(lines[2], /проверка прошла/)
   assert.ok(statuses.length >= 3, 'статус перечитывается после действия')
   await settle()
-  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: noparin')
+  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: demo-user')
 })
 
 test('MCP: ошибка установки объясняется текстом, кнопка снова доступна', async () => {
@@ -3463,14 +3463,14 @@ test('MCP: успешная проверка перечитывает стату
       mode: installed ? 'existing' : null,
       tools: installed ? ['mmchat_whoami'] : []
     }),
-    mcpConnectorTokenStatus: async service => ({ ok: true, present: true, protection: 'dpapi', user: 'noparin' }),
+    mcpConnectorTokenStatus: async service => ({ ok: true, present: true, protection: 'dpapi', user: 'demo-user' }),
     mcpProbe: async () => { installed = true; return { ok: true, tools: ['mmchat_whoami'] } }
   })
   await settle()
   assert.equal(panel.byId('mcp-status-mm').textContent, 'Не установлен')
   await panel.byId('mcp-probe-mm').onclick()
   await settle()
-  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: noparin')
+  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: demo-user')
 
   const ctx = sandbox(['mcpConnectorErrorText'])
   assert.match(ctx.mcpConnectorErrorText('CONNECTOR_NOT_FOUND'), /не найден/i)
@@ -8644,7 +8644,7 @@ function tailState(overrides = {}) {
 test('MAX-ACTIVE-TAIL: хвост открытой переписки обновляет время, превью и порядок', () => {
   const doc = maxChatDoc([
     maxChatSeparator('Сегодня'),
-    maxChatMessage({ text: 'Новое сообщение', author: 'Илья М:', time: '11:36' })
+    maxChatMessage({ text: 'Новое сообщение', author: 'Автор В:', time: '11:36' })
   ])
   const stub = tailRowStub('synthetic')
   const plainQuery = doc.querySelector.bind(doc)
@@ -8656,7 +8656,7 @@ test('MAX-ACTIVE-TAIL: хвост открытой переписки обнов
   assert.equal(tail.ok, true)
   assert.equal(tail.pathname, '/-123')
   assert.equal(tail.text, 'Новое сообщение')
-  assert.equal(tail.author, 'Илья М')
+  assert.equal(tail.author, 'Автор В')
   assert.equal(tail.time, '11:36')
   assert.equal(tail.date, 'Сегодня')
   assert.equal(tail.hasText, true)
@@ -8665,14 +8665,14 @@ test('MAX-ACTIVE-TAIL: хвост открытой переписки обнов
   assert.equal(state.lastMsgAt.synthetic, clockAt(11, 36), 'время — из .meta открытого чата')
   assert.equal(state.lastMsgDayOnly.synthetic, false)
   assert.equal(state.lastMsgText.synthetic, '23.11 11:36')
-  assert.equal(state.lastMsgPreview.synthetic, 'Илья М: Новое сообщение')
+  assert.equal(state.lastMsgPreview.synthetic, 'Автор В: Новое сообщение')
   assert.deepEqual(state.cfg.pinned.map(p => p.id), ['synthetic', 'older'], 'чат поднялся в сортировке')
-  assert.equal(stub.preview.dataset.txt, 'Илья М: Новое сообщение', 'строка перерисована')
+  assert.equal(stub.preview.dataset.txt, 'Автор В: Новое сообщение', 'строка перерисована')
   assert.equal(stub.time.textContent, '11:36')
 })
 
 test('MAX-ACTIVE-TAIL: хвост старее известного времени ничего не меняет', () => {
-  const doc = maxChatDoc([maxChatMessage({ text: 'прошлое', author: 'Илья М:', time: '10:24' })])
+  const doc = maxChatDoc([maxChatMessage({ text: 'прошлое', author: 'Автор В:', time: '10:24' })])
   const state = tailState()
   state.lastMsgAt.synthetic = clockAt(11, 36)
   state.lastMsgText.synthetic = '23.11 11:36'
@@ -8716,7 +8716,7 @@ test('MAX-ACTIVE-TAIL: пустой чат (NO_MESSAGES) не меняет со�
 test('MAX-ACTIVE-TAIL: разделитель «Вчера» и время дают вчерашний timestamp', () => {
   const doc = maxChatDoc([
     maxChatSeparator('Вчера'),
-    maxChatMessage({ text: 'вчерашнее', author: 'Илья М:', time: '18:28' })
+    maxChatMessage({ text: 'вчерашнее', author: 'Автор В:', time: '18:28' })
   ])
   const state = tailState()
   // Уже известное время — вчера утром: вчерашние 18:28 новее и должны применяться.
@@ -8741,7 +8741,7 @@ test('MAX-ACTIVE-TAIL: цикл опроса активного MAX-пина ч�
   })
   const chatDoc = maxChatDoc([
     maxChatSeparator('Сегодня'),
-    maxChatMessage({ text: 'Новое сообщение', author: 'Илья М:', time: '11:36' })
+    maxChatMessage({ text: 'Новое сообщение', author: 'Автор В:', time: '11:36' })
   ])
   h.state.pinViews.synthetic = {
     isConnected: true,
@@ -8757,12 +8757,12 @@ test('MAX-ACTIVE-TAIL: цикл опроса активного MAX-пина ч�
   }
   await h.ctx.pollUnread()
   assert.equal(h.state.lastMsgAt.synthetic, clockAt(11, 36), 'время взято из открытой переписки')
-  assert.equal(h.state.lastMsgPreview.synthetic, 'Илья М: Новое сообщение')
+  assert.equal(h.state.lastMsgPreview.synthetic, 'Автор В: Новое сообщение')
   assert.deepEqual(JSON.parse(JSON.stringify(h.state.unreadTotals.synthetic)), { c: 3, m: 0 }, 'счётчики непрочитанного не тронуты')
 })
 
 /* ---------- MAX-RENAME: локальная подпись пина ≠ имя чата в MAX ---------- */
-// Живой замер: пин «Саша Любимый сын», строка списка MAX — «Саша»,
+// Живой замер: пин «Алекс (сын)», строка списка MAX — «Алекс»,
 // время span.time.svelte-q2jdqb «13:18», превью span.text.svelte-q2jdqb.
 function maxListDoc(rows) {
   const items = rows.map(row => chatNode('div', 'item', '', [
@@ -8790,21 +8790,21 @@ async function maxUnreadOut(doc, favs, sweep) {
   return JSON.parse(await ctx.__chatHubMaxUnread(favs, false))
 }
 
-test('MAX-RENAME: переименованный пин находит строку «Саша» и обновляет превью и время', async () => {
-  const out = await maxUnreadOut(maxListDoc([{ title: 'Саша', preview: 'привет', author: 'Илья М', time: '13:18' }]),
-    [{ id: 'sasha', title: 'Саша Любимый сын' }])
+test('MAX-RENAME: переименованный пин находит строку «Алекс» и обновляет превью и время', async () => {
+  const out = await maxUnreadOut(maxListDoc([{ title: 'Алекс', preview: 'привет', author: 'Автор В', time: '13:18' }]),
+    [{ id: 'alex', title: 'Алекс (сын)' }])
   assert.equal(out.favs[0].found, true)
-  assert.equal(out.favs[0].preview, 'Илья М: привет')
+  assert.equal(out.favs[0].preview, 'Автор В: привет')
   assert.equal(out.favs[0].time, '13:18')
   assert.equal(out.favs[0].rank, 0)
   assert.equal(out.favs[0].remoteTitleStale, false, 'без карты сбрасывать нечего')
 })
 
-test('MAX-RENAME: две похожие строки («Саша», «Саша 2») — не найдено, не угадываем', async () => {
+test('MAX-RENAME: две похожие строки («Алекс», «Алекс 2») — не найдено, не угадываем', async () => {
   const out = await maxUnreadOut(maxListDoc([
-    { title: 'Саша', preview: 'первая', time: '13:18' },
-    { title: 'Саша 2', preview: 'вторая', time: '13:10' }
-  ]), [{ id: 'sasha', title: 'Саша Любимый сын' }])
+    { title: 'Алекс', preview: 'первая', time: '13:18' },
+    { title: 'Алекс 2', preview: 'вторая', time: '13:10' }
+  ]), [{ id: 'alex', title: 'Алекс (сын)' }])
   assert.equal(out.favs[0].found, false)
   assert.equal(out.favs[0].rank, 9999)
   assert.equal(out.favs[0].preview, '')
@@ -8812,9 +8812,9 @@ test('MAX-RENAME: две похожие строки («Саша», «Саша 2
 
 test('MAX-RENAME: точное совпадение приоритетнее частичного', async () => {
   const out = await maxUnreadOut(maxListDoc([
-    { title: 'Саша', preview: 'чужое', time: '13:18' },
-    { title: 'Саша 2', preview: 'моё', time: '13:10' }
-  ]), [{ id: 'sasha2', title: 'Саша 2' }])
+    { title: 'Алекс', preview: 'чужое', time: '13:18' },
+    { title: 'Алекс 2', preview: 'моё', time: '13:10' }
+  ]), [{ id: 'alex2', title: 'Алекс 2' }])
   assert.equal(out.favs[0].found, true)
   assert.equal(out.favs[0].rank, 1)
   assert.equal(out.favs[0].preview, 'моё')
@@ -8822,22 +8822,22 @@ test('MAX-RENAME: точное совпадение приоритетнее ч�
 
 test('MAX-RENAME: карта из шапки используется раньше точного имени; промах карты — сброс', async () => {
   const out = await maxUnreadOut(maxListDoc([
-    { title: 'Саша', preview: 'из карты', time: '13:18' },
-    { title: 'Саша Любимый сын', preview: 'локальное', time: '12:00' }
-  ]), [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }])
+    { title: 'Алекс', preview: 'из карты', time: '13:18' },
+    { title: 'Алекс (сын)', preview: 'локальное', time: '12:00' }
+  ]), [{ id: 'alex', title: 'Алекс (сын)', remoteTitle: 'Алекс' }])
   assert.equal(out.favs[0].found, true)
   assert.equal(out.favs[0].rank, 0, 'карта важнее точного локального имени')
   assert.equal(out.favs[0].preview, 'из карты')
 
-  const missed = await maxUnreadOut(maxListDoc([{ title: 'Петя', preview: 'чужое', time: '13:18' }]),
-    [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }], { didSweep: true, reason: 'bottom' })
+  const missed = await maxUnreadOut(maxListDoc([{ title: 'Контакт А', preview: 'чужое', time: '13:18' }]),
+    [{ id: 'alex', title: 'Алекс (сын)', remoteTitle: 'Алекс' }], { didSweep: true, reason: 'bottom' })
   assert.equal(missed.favs[0].found, false)
   assert.equal(missed.favs[0].remoteTitleStale, true, 'карта устарела — хост её сбросит')
 })
 
 test('B-20: top/partial не старит карту; полный обход — старит; дубль remote — не отсутствие', async () => {
-  const favs = [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }]
-  const doc = maxListDoc([{ title: 'Петя', preview: 'чужое', time: '13:18' }])
+  const favs = [{ id: 'alex', title: 'Алекс (сын)', remoteTitle: 'Алекс' }]
+  const doc = maxListDoc([{ title: 'Контакт А', preview: 'чужое', time: '13:18' }])
   const top = await maxUnreadOut(doc, favs, { didSweep: false, reason: 'top-only' })
   assert.equal(top.favs[0].remoteTitleMissing, true)
   assert.equal(top.favs[0].remoteTitleStale, false, 'верхнее окно не доказывает отсутствие')
@@ -8845,8 +8845,8 @@ test('B-20: top/partial не старит карту; полный обход �
   assert.equal(full.favs[0].remoteTitleMissing, true)
   assert.equal(full.favs[0].remoteTitleStale, true, 'подтверждённый полный обход — кандидат на сброс')
   const duplicated = await maxUnreadOut(maxListDoc([
-    { title: 'Саша', preview: 'первая', time: '13:18' },
-    { title: 'Саша', preview: 'вторая', time: '13:19' }
+    { title: 'Алекс', preview: 'первая', time: '13:18' },
+    { title: 'Алекс', preview: 'вторая', time: '13:19' }
   ]), favs, { didSweep: true, reason: 'bottom' })
   assert.equal(duplicated.favs[0].remoteTitleMissing, false, 'имя есть, хоть строка и неоднозначна')
   assert.equal(duplicated.favs[0].remoteTitleStale, false, 'дубль строки не удаляет валидную карту')
@@ -8854,20 +8854,20 @@ test('B-20: top/partial не старит карту; полный обход �
 
 test('MAX-RENAME: дубли локального title различимы по remoteTitle; реальная неоднозначность fail-closed', async () => {
   const out = await maxUnreadOut(maxListDoc([
-    { title: 'Саша', preview: 'локальный', time: '13:18' },
+    { title: 'Алекс', preview: 'локальный', time: '13:18' },
     { title: 'Remote B', preview: 'второй', time: '13:19' }
   ]), [
-    { id: 'a', title: 'Саша', remoteTitle: 'Remote A' },
-    { id: 'b', title: 'Саша', remoteTitle: 'Remote B' }
+    { id: 'a', title: 'Алекс', remoteTitle: 'Remote A' },
+    { id: 'b', title: 'Алекс', remoteTitle: 'Remote B' }
   ])
   assert.equal(out.favs[0].found, true, 'remoteTitle соседа отличает пин: локальный exact доступен')
   assert.equal(out.favs[0].rank, 0)
   assert.equal(out.favs[1].found, true)
   assert.equal(out.favs[1].rank, 1)
 
-  const ambiguous = await maxUnreadOut(maxListDoc([{ title: 'Саша', preview: 'общий', time: '13:18' }]), [
-    { id: 'a', title: 'Саша', remoteTitle: 'Саша' },
-    { id: 'b', title: 'Саша', remoteTitle: 'Саша' }
+  const ambiguous = await maxUnreadOut(maxListDoc([{ title: 'Алекс', preview: 'общий', time: '13:18' }]), [
+    { id: 'a', title: 'Алекс', remoteTitle: 'Алекс' },
+    { id: 'b', title: 'Алекс', remoteTitle: 'Алекс' }
   ])
   assert.equal(ambiguous.favs[0].found, false, 'одинаковые effective name не выбирают строку')
   assert.equal(ambiguous.favs[1].found, false)
@@ -8877,7 +8877,7 @@ test('MAX-RENAME: дубли локального title различимы по 
 
 test('MAX-RENAME: карта из шапки привязана к pin.url и сохраняется в activity', async () => {
   let pathname = '/-1'
-  let header = 'Саша'
+  let header = 'Алекс'
   const guestDoc = {
     querySelectorAll(selector) {
       return String(selector) === 'button.main[aria-label]'
@@ -8892,43 +8892,43 @@ test('MAX-RENAME: карта из шапки привязана к pin.url и с
     }
   }
   const state = {
-    cfg: { pinned: [{ id: 'sasha', serviceId: 'max', title: 'Саша Любимый сын', url: 'https://web.max.ru/-1' }], services: [], activity: {} },
-    pinViews: { sasha: view }, lastMsgAt: {}, lastMsgDayOnly: {}, lastMsgText: {}, lastMsgPreview: {},
+    cfg: { pinned: [{ id: 'alex', serviceId: 'max', title: 'Алекс (сын)', url: 'https://web.max.ru/-1' }], services: [], activity: {} },
+    pinViews: { alex: view }, lastMsgAt: {}, lastMsgDayOnly: {}, lastMsgText: {}, lastMsgPreview: {},
     msgAuth: {}, liveAct: {}, tgPeerOf: {}, tgIdentityKeys: {}, prevUnread: {}, unreadBaseC: {}, unreadBaseM: {},
     unreadTotals: {}, unreadTotalsAt: {}, unreadDots: {}, svcTabTotals: {}
   }
   const ctx = sandbox(['readMaxRemoteTitle', 'unreadViewState', 'unreadGuestCall', '__chatHubMaxChatIdentity'], { state, URL })
-  assert.equal(await ctx.readMaxRemoteTitle('sasha'), 'Саша')
-  assert.equal(state.maxRemoteTitle.sasha, 'Саша')
-  assert.equal(state.maxRemoteTitlePath.sasha, '/-1')
+  assert.equal(await ctx.readMaxRemoteTitle('alex'), 'Алекс')
+  assert.equal(state.maxRemoteTitle.alex, 'Алекс')
+  assert.equal(state.maxRemoteTitlePath.alex, '/-1')
 
   // Пин-вьюха ушла на другой чат: чужой заголовок не переносим на пин.
   pathname = '/-2'
   header = 'Чужой чат'
-  assert.equal(await ctx.readMaxRemoteTitle('sasha'), '')
-  assert.equal(state.maxRemoteTitle.sasha, 'Саша', 'чужой заголовок не перезаписал привязку')
-  assert.equal(state.maxRemoteTitlePath.sasha, '/-1')
+  assert.equal(await ctx.readMaxRemoteTitle('alex'), '')
+  assert.equal(state.maxRemoteTitle.alex, 'Алекс', 'чужой заголовок не перезаписал привязку')
+  assert.equal(state.maxRemoteTitlePath.alex, '/-1')
   pathname = '/-1'
-  header = 'Саша'
+  header = 'Алекс'
 
   const present = sandbox(['refreshUnreadPresentation', 'sortFavoritesByActivity', 'fmtRowTime', 'setRowPreview', 'activitySnapshot'], {
     state, document: { querySelector: () => null }, updateBadge2() {}, renderChatList() {}, scheduleActSave() {}
   })
   present.refreshUnreadPresentation()
-  assert.equal(state.maxRemoteTitle.sasha, 'Саша', 'карта переживает перерисовку строк')
+  assert.equal(state.maxRemoteTitle.alex, 'Алекс', 'карта переживает перерисовку строк')
   const snapshot = present.activitySnapshot()
-  assert.equal(snapshot.maxRemoteTitle.sasha, 'Саша', 'карта сохраняется в activity')
-  assert.equal(snapshot.maxRemoteTitlePath.sasha, '/-1', 'вместе с проверенным pathname')
+  assert.equal(snapshot.maxRemoteTitle.alex, 'Алекс', 'карта сохраняется в activity')
+  assert.equal(snapshot.maxRemoteTitlePath.alex, '/-1', 'вместе с проверенным pathname')
 })
 
 test('B-16: ensureKeys восстанавливает maxRemoteTitle/path и tgIdentityKeys только для живых пинов', () => {
   const cfg = {
-    pinned: [{ id: 'live', serviceId: 'max', title: 'Саша', url: 'https://web.max.ru/-1' }],
+    pinned: [{ id: 'live', serviceId: 'max', title: 'Алекс', url: 'https://web.max.ru/-1' }],
     activityTextCache: false,
     actReset1: true, actReset2: true, actReset3: true, actReset4: true, actReset5: true, actReset6: true,
     activity: {
       lastMsgAt: { live: 100, dead: 200 },
-      maxRemoteTitle: { live: 'Саша', dead: 'Мёртвый' },
+      maxRemoteTitle: { live: 'Алекс', dead: 'Мёртвый' },
       maxRemoteTitlePath: { live: '/-1', dead: '/-2' },
       tgIdentityKeys: { live: '1:user:22', dead: '1:user:33' }
     }
@@ -8942,7 +8942,7 @@ test('B-16: ensureKeys восстанавливает maxRemoteTitle/path и tgI
   }
   const ctx = sandbox(['ensureKeys', 'activitySnapshot'], { state, scheduleActSave() {} })
   ctx.ensureKeys(cfg)
-  assert.equal(state.maxRemoteTitle.live, 'Саша')
+  assert.equal(state.maxRemoteTitle.live, 'Алекс')
   assert.equal(state.maxRemoteTitlePath.live, '/-1')
   assert.equal(state.tgIdentityKeys.live, '1:user:22')
   assert.equal(state.maxRemoteTitle.dead, undefined, 'удалённый пин не восстановлен')
@@ -8950,18 +8950,18 @@ test('B-16: ensureKeys восстанавливает maxRemoteTitle/path и tgI
   assert.equal(state.tgIdentityKeys.dead, undefined)
   assert.equal(cfg.activity.maxRemoteTitle.dead, undefined, 'карта в конфиге тоже очищена')
   const snapshot = ctx.activitySnapshot()
-  assert.equal(snapshot.maxRemoteTitle.live, 'Саша')
+  assert.equal(snapshot.maxRemoteTitle.live, 'Алекс')
   assert.equal(snapshot.maxRemoteTitlePath.live, '/-1')
   assert.equal(snapshot.tgIdentityKeys.live, '1:user:22')
 
   const helper = sandbox(['maxRemoteTitleFor', 'maxPathnameOf'], {
     URL,
     state: {
-      maxRemoteTitle: { live: 'Саша', legacy: 'Без пути', moved: 'Старый чат' },
+      maxRemoteTitle: { live: 'Алекс', legacy: 'Без пути', moved: 'Старый чат' },
       maxRemoteTitlePath: { live: '/-1', moved: '/-2' }
     }
   })
-  assert.equal(helper.maxRemoteTitleFor({ id: 'live', url: 'https://web.max.ru/-1' }), 'Саша')
+  assert.equal(helper.maxRemoteTitleFor({ id: 'live', url: 'https://web.max.ru/-1' }), 'Алекс')
   assert.equal(helper.maxRemoteTitleFor({ id: 'legacy', url: 'https://web.max.ru/-1' }), '',
     'запись без pathname не используется')
   assert.equal(helper.maxRemoteTitleFor({ id: 'moved', url: 'https://web.max.ru/-3' }), '',
@@ -8971,14 +8971,14 @@ test('B-16: ensureKeys восстанавливает maxRemoteTitle/path и tgI
 test('MAX-RENAME: опрос поднимает переименованный чат и обновляет строку', async () => {
   const pins = [
     { id: 'older', serviceId: 'max', title: 'Старый чат' },
-    { id: 'sasha', serviceId: 'max', title: 'Саша Любимый сын' }
+    { id: 'alex', serviceId: 'max', title: 'Алекс (сын)' }
   ]
   let now = new Date(2026, 10, 23, 14, 0, 0, 0).getTime()
   class Clock extends Date {
     constructor(...args) { super(...(args.length ? args : [now])) }
     static now() { return now }
   }
-  const doc = maxListDoc([{ title: 'Саша', preview: 'привет', author: 'Илья М', time: '13:18' }])
+  const doc = maxListDoc([{ title: 'Алекс', preview: 'привет', author: 'Автор В', time: '13:18' }])
   const view = {
     isConnected: true,
     async executeJavaScript(source) {
@@ -8988,7 +8988,7 @@ test('MAX-RENAME: опрос поднимает переименованный �
   }
   const state = {
     cfg: { services: [{ id: 'max' }], pinned: pins }, svcViews: { max: view }, pinViews: {}, activePinId: '',
-    pinAvatars: { older: 'cached', sasha: 'cached' }, unreadTotals: {}, unreadTotalsAt: {}, unreadBaseC: {}, unreadBaseM: {}, prevUnread: {},
+    pinAvatars: { older: 'cached', alex: 'cached' }, unreadTotals: {}, unreadTotalsAt: {}, unreadBaseC: {}, unreadBaseM: {}, prevUnread: {},
     rankAct: {}, lastMsgAt: { older: clockAt(11, 30) }, lastMsgDayOnly: {}, lastMsgText: {},
     lastMsgPreview: {}, liveAct: {}, unreadDots: {}, unreadTotals: {}, maxRemoteTitle: {}
   }
@@ -9004,9 +9004,9 @@ test('MAX-RENAME: опрос поднимает переименованный �
   })
   ctx.UNREAD_EXTRACTORS = { max: ctx.__chatHubMaxUnread }
   await ctx.pollUnread()
-  assert.equal(state.lastMsgAt.sasha, clockAt(13, 18), 'время из строки «Саша»')
-  assert.equal(state.lastMsgPreview.sasha, 'Илья М: привет')
-  assert.deepEqual(state.cfg.pinned.map(p => p.id), ['sasha', 'older'], 'чат поднялся выше старого')
+  assert.equal(state.lastMsgAt.alex, clockAt(13, 18), 'время из строки «Алекс»')
+  assert.equal(state.lastMsgPreview.alex, 'Автор В: привет')
+  assert.deepEqual(state.cfg.pinned.map(p => p.id), ['alex', 'older'], 'чат поднялся выше старого')
 })
 
 /* ---------- Telegram: выгрузка истории (префлайт и даты) ---------- */
@@ -9231,10 +9231,10 @@ test('TG-выгрузка: пина нет в избранном — TG_PIN_MISS
 
 test('MAX открытие: локальное имя длиннее удалённого — префикс считается открытием', async () => {
   const ctx = sandbox(['__chatHubMaxTimeout', '__chatHubMaxWithin', '__chatHubMaxDelay', '__chatHubMaxJson', '__chatHubMaxWaitSwitch', '__chatHubMaxChatIdentity', '__chatHubMaxSleep'], { setTimeout })
-  const wv = { executeJavaScript: async () => JSON.stringify({ title: 'Саша', pathname: '/1' }) }
-  const result = await ctx.__chatHubMaxWaitSwitch(wv, 'Саша Любимый сын')
+  const wv = { executeJavaScript: async () => JSON.stringify({ title: 'Алекс', pathname: '/1' }) }
+  const result = await ctx.__chatHubMaxWaitSwitch(wv, 'Алекс (сын)')
   assert.equal(result.ok, true)
-  assert.equal(result.title, 'Саша')
+  assert.equal(result.title, 'Алекс')
   const other = await ctx.__chatHubMaxWaitSwitch(wv, 'Другой чат')
   assert.equal(other.code, 'SWITCH_TIMEOUT')
 })

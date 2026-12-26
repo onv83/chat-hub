@@ -404,7 +404,7 @@ test('renderSvcRows: значения, правка и удаление месс
   const rows = section.querySelectorAll('#svc-rows .form-row')
   assert.equal(rows.length, 4)
   assert.equal(rows[0].querySelector('.f-name').value, 'Mattermost')
-  assert.equal(rows[0].querySelector('.f-url').value, 'https://im.astralinux.ru/astralinux')
+  assert.equal(rows[0].querySelector('.f-url').value, 'https://mattermost.example.com/example')
   const nameInput = rows[0].querySelector('.f-name')
   nameInput.value = 'MM'
   nameInput.oninput({ target: nameInput })
@@ -489,7 +489,7 @@ test('renderPinRows: нумерация, значения, readonly-ссылка
   assert.equal(rows.length, 4)
   assert.deepEqual([...rows].map(row => row.querySelector('.pin-idx').textContent), ['1.', '2.', '3.', '4.'])
   assert.equal(rows[0].querySelector('.f-title').value, 'Astra Team')
-  assert.equal(rows[0].querySelector('.f-url').value, 'https://im.astralinux.ru/astralinux/channels/general')
+  assert.equal(rows[0].querySelector('.f-url').value, 'https://mattermost.example.com/example/channels/general')
   assert.equal(rows[0].querySelector('.f-url').readOnly, true)
   assert.equal(section.querySelector('#pin-rows .pin-row-head').textContent.includes('Комментарий 2 (проект для MCP)'), true)
   const empty = openSettings({ state: { cfg: { pinned: [] } } })

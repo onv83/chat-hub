@@ -403,7 +403,7 @@ test('applyColumnTweaks: пин получает пользовательски�
     calls: [],
     executeJavaScript(code) { calls.css.push(code); return Promise.resolve() },
     setZoomFactor(value) { calls.zoom.push(value) },
-    getURL() { return 'https://im.astralinux.ru/astralinux/channels/general' }
+    getURL() { return 'https://mattermost.example.com/example/channels/general' }
   }
   ctx.getChatNameFor = async () => null
   await ctx.applyColumnTweaks(wv, state.cfg.pinned[0])

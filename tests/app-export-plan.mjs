@@ -281,7 +281,7 @@ test('manifest: сервисы mm/max/tg/ydx и их адресация', () => 
     pin({ id: 'mm1', serviceId: 'mm', url: 'https://mm.example.test/team/channels/town-square' }),
     pin({ id: 'mm2', serviceId: 'mm', url: 'https://mm.example.test/team/messages/@ivan' }),
     pin({ id: 'max1', serviceId: 'max', url: 'https://web.max.ru/-123456' }),
-    pin({ id: 'tg1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@sasha', title: 'Саша' }),
+    pin({ id: 'tg1', serviceId: 'tg', url: 'https://web.telegram.org/k/#@alex', title: 'Алекс' }),
     pin({ id: 'tg2', serviceId: 'tg', url: 'https://web.telegram.org/k/#-1001234567890', title: 'Группа' }),
     pin({ id: 'ydx1', serviceId: 'ydx', url: 'https://telemost.yandex.ru/chats/1/2/uuid', title: 'Телемост' })
   ], manifestOptions())
@@ -289,7 +289,7 @@ test('manifest: сервисы mm/max/tg/ydx и их адресация', () => 
     ['mm1', 'team/town-square'],
     ['mm2', 'team/@ivan'],
     ['max1', '-123456'],
-    ['tg1', '@sasha'],
+    ['tg1', '@alex'],
     ['tg2', '-1001234567890'],
     ['ydx1', null]
   ])
@@ -514,8 +514,8 @@ function mainFixture(t, options = {}) {
   return { dir, outputDir, profileDir, spawns, children, handlers, registryState, invoke }
 }
 
-const MM_A = { id: 'p1', serviceId: 'mm', url: 'https://im.astralinux.ru/team/channels/general', title: 'Общий', mcpProject: '14544' }
-const MM_B = { id: 'p2', serviceId: 'mm', url: 'https://im.astralinux.ru/team/channels/other', title: 'Другой', mcpProject: '15955' }
+const MM_A = { id: 'p1', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/general', title: 'Общий', mcpProject: '14544' }
+const MM_B = { id: 'p2', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/other', title: 'Другой', mcpProject: '15955' }
 
 function readManifest(fixture, spawnIndex = 0) {
   const spawn = fixture.spawns[spawnIndex]
@@ -688,7 +688,7 @@ test('IPC all: экспорт без единого проекта отказы�
       mcpExportDir: path.join(scratch, 'app-export-ipc-no-projects'),
       services: [],
       pinned: [
-        { id: 'p2', serviceId: 'mm', url: 'https://im.astralinux.ru/team/channels/other', title: 'Без проекта', mcpProject: '' },
+        { id: 'p2', serviceId: 'mm', url: 'https://mattermost.example.com/team/channels/other', title: 'Без проекта', mcpProject: '' },
         { id: 'p3', serviceId: 'max', url: 'https://web.max.ru/3', title: 'MAX', mcpProject: '<bad>' }
       ]
     }

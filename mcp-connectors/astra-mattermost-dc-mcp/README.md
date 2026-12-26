@@ -1,6 +1,6 @@
 # astra-mattermost-dc-mcp
 
-A read-first **MCP server (stdio)** for **Mattermost 10.11** (`im.astralinux.ru`). It lets an AI
+A read-first **MCP server (stdio)** for **Mattermost 10.11** (`mattermost.example.com`). It lets an AI
 agent read your chats safely: browse channels and threads, see what's new, find where you're needed
 (mentions / DMs awaiting a reply), get a **per-day summary of one channel or DM (with thread
 replies)**, and search **inside a named channel or DM**. Sending messages is supported but **off by
@@ -13,7 +13,7 @@ This is a **local, personal** tool. It is not published anywhere; you run it fro
 
 ## Why this exists (and how auth works)
 
-`im.astralinux.ru` is **SSO/SAML-only**, so there is no password login for the API, and per-user
+`mattermost.example.com` is **SSO/SAML-only**, so there is no password login for the API, and per-user
 Personal Access Tokens aren't issued to everyone. So instead of an env-var token, this server:
 
 1. Takes a **Bearer token** you provide **once** via a human-run command (`login`), entered into a
@@ -25,7 +25,7 @@ Personal Access Tokens aren't issued to everyone. So instead of an env-var token
 Two token sources are supported (identical at runtime):
 
 - **Session token (primary):** log into Mattermost in your browser, open **DevTools → Application →
-  Cookies → `im.astralinux.ru`**, copy the **`MMAUTHTOKEN`** value. (Lasts ~30 days, auto-extends with
+  Cookies → `mattermost.example.com`**, copy the **`MMAUTHTOKEN`** value. (Lasts ~30 days, auto-extends with
   use.)
 - **Personal Access Token (if you can issue one):** Profile → Security → Personal Access Tokens.
   (Doesn't expire.)
@@ -54,7 +54,7 @@ Then register the server in your MCP client (Claude Code `~/.claude.json` or pro
     "mmchat": {
       "command": "uv",
       "args": ["run", "--directory", "/Users/ikapitulskii/Downloads/MCP Servers/astra-mattermost-dc-mcp", "astra-mattermost-mcp"],
-      "env": { "MMCHAT_BASE_URL": "https://im.astralinux.ru" }
+      "env": { "MMCHAT_BASE_URL": "https://mattermost.example.com" }
     }
   }
 }
@@ -94,7 +94,7 @@ the next tool call without restarting the server.
 
 ```sh
 uv run python scripts/check_favorites_scope.py
-uv run python scripts/check_favorites_scope.py --check-channel "ДВИС" --team astralinux
+uv run python scripts/check_favorites_scope.py --check-channel "ДВИС" --team example
 uv run python scripts/check_favorites_scope.py --check-person psazonov
 ```
 

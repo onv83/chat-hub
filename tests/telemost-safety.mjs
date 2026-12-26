@@ -128,7 +128,7 @@ test('window-open log records only origins, never URL query or fragment', () => 
   assert.doesNotMatch(line, /token=|code=|fragment|private/);
 });
 
-function routingFixture(from = 'https://mattermost.example.com/astralinux/channels/example') {
+function routingFixture(from = 'https://mattermost.example.com/example/channels/example') {
   const app = new EventEmitter(); app.getPath = () => '';
   let handler, loaded = [], external = [];
   const contents = new EventEmitter();
@@ -145,8 +145,8 @@ test('chat links use the external browser while only messenger hosts stay in the
   assert.equal(f.handler({ url: 'https://jira.example.com/browse/PROJECT-1' }).action, 'deny');
   assert.equal(f.handler({ url: 'https://life.example.com/pages/viewpage.action?pageId=1' }).action, 'deny');
   assert.deepEqual(f.external, ['https://jira.example.com/browse/PROJECT-1', 'https://life.example.com/pages/viewpage.action?pageId=1']);
-  assert.equal(f.handler({ url: 'https://mattermost.example.com/astralinux/channels/other' }).action, 'deny');
-  assert.deepEqual(f.loaded, ['https://mattermost.example.com/astralinux/channels/other']);
+  assert.equal(f.handler({ url: 'https://mattermost.example.com/example/channels/other' }).action, 'deny');
+  assert.deepEqual(f.loaded, ['https://mattermost.example.com/example/channels/other']);
 });
 
 function webviewHardeningFixture() {
@@ -171,7 +171,7 @@ function webviewHardeningFixture() {
     isShellDocumentUrl: raw => raw === 'file:///app/index.html',
     isConfiguredGuestAttachment: params => {
       const src = String(params?.src || 'about:blank')
-      return params?.partition === 'persist:mm' && (src === 'about:blank' || /^https:\/\/im\.astralinux\.ru(?:\/|$)/.test(src))
+      return params?.partition === 'persist:mm' && (src === 'about:blank' || /^https:\/\/mattermost\.example\.com(?:\/|$)/.test(src))
     },
     shell: { openExternal(url) { external.push(url) } }, dialog: { showMessageBox: async () => ({ response: 1 }) }, setImmediate: fn => fn()
   };
@@ -185,7 +185,7 @@ test('guest webviews reject unsafe URLs and receive locked-down preferences', ()
   const f = webviewHardeningFixture();
   const prefs = { nodeIntegration: true, nodeIntegrationInWorker: true, contextIsolation: false, sandbox: false, webSecurity: false, allowRunningInsecureContent: true, preload: 'C:/evil.js' };
   let blocked = false;
-  f.host.emit('will-attach-webview', { preventDefault() { blocked = true } }, prefs, { src: 'https://mattermost.example.com/astralinux/channels/example', partition: 'persist:mm' });
+  f.host.emit('will-attach-webview', { preventDefault() { blocked = true } }, prefs, { src: 'https://mattermost.example.com/example/channels/example', partition: 'persist:mm' });
   assert.equal(blocked, false);
   assert.equal(prefs.nodeIntegration, false);
   assert.equal(prefs.nodeIntegrationInWorker, false);
@@ -203,7 +203,7 @@ test('guest webviews reject unsafe URLs and receive locked-down preferences', ()
 test('unknown auth redirects are blocked until a bounded explicit grant', () => {
   const f = webviewHardeningFixture();
   f.host.getType = () => 'webview'
-  f.host.getURL = () => 'https://mattermost.example.com/astralinux';
+  f.host.getURL = () => 'https://mattermost.example.com/example';
   let blocked = false;
   f.host.emit('will-redirect', { preventDefault() { blocked = true } }, 'https://login.example.test/auth', false, true);
   assert.equal(blocked, true);
@@ -224,7 +224,7 @@ test('initial configured-service redirect can receive an explicit grant before f
   const f = webviewHardeningFixture();
   f.host.getType = () => 'webview'
   f.host.getURL = () => 'about:blank'
-  f.host.emit('did-start-navigation', {}, 'https://mattermost.example.com/astralinux', false, true)
+  f.host.emit('did-start-navigation', {}, 'https://mattermost.example.com/example', false, true)
   let blocked = false
   f.host.emit('will-redirect', { preventDefault() { blocked = true } }, 'https://login.example.test/auth', false, true)
   assert.equal(blocked, true)

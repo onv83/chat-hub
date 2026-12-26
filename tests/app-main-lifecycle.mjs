@@ -11,7 +11,7 @@ const flushAsync = async (rounds = 12) => {
 
 const devConfig = {
   services: [
-    { id: 'mm', name: 'Mattermost', url: 'https://im.astralinux.ru', partition: 'persist:mm' },
+    { id: 'mm', name: 'Mattermost', url: 'https://mattermost.example.com', partition: 'persist:mm' },
     { id: 'tg', name: 'Telegram', url: 'https://web.telegram.org/k/', partition: 'persist:tg', proxy: 'http://127.0.0.1:18888' }
   ],
   pinned: []

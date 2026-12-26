@@ -298,23 +298,23 @@ function tgOpenContext({ withResolver = true, resolvedPeerId = '7246192372', ide
 }
 
 test('C-05: non-pinned @username без разрешения peer запрещён', async () => {
-  const identity = { hash: '#7246192372', peerId: '7246192372', title: 'Саша' }
+  const identity = { hash: '#7246192372', peerId: '7246192372', title: 'Алекс' }
   const ctx = tgOpenContext({ withResolver: false, identity })
-  const result = await ctx.sendApiTgOpen({}, '#@Droboman', 'Саша', 'https://web.telegram.org/k/#@Droboman')
+  const result = await ctx.sendApiTgOpen({}, '#@DemoContact', 'Алекс', 'https://web.telegram.org/k/#@DemoContact')
   assert.deepEqual(JSON.parse(JSON.stringify(result)),
     { ok: false, error: 'SEND_FAILED', detail: 'TG_IDENTITY_UNVERIFIED' })
 })
 
 test('C-05: @username принимается только при совпадении с разрешённым peer', async () => {
-  const identity = { hash: '#999', peerId: '999', title: 'Саша' }
+  const identity = { hash: '#999', peerId: '999', title: 'Алекс' }
   const ctx = tgOpenContext({ resolvedPeerId: '7246192372', identity })
-  const wrong = await ctx.sendApiTgOpen({}, '#@Droboman', 'Саша', 'https://web.telegram.org/k/#@Droboman')
+  const wrong = await ctx.sendApiTgOpen({}, '#@DemoContact', 'Алекс', 'https://web.telegram.org/k/#@DemoContact')
   assert.deepEqual(JSON.parse(JSON.stringify(wrong)),
     { ok: false, error: 'SEND_FAILED', detail: 'TG_IDENTITY_MISMATCH' })
 
   identity.peerId = '7246192372'
   identity.hash = '#7246192372'
-  const ok = await ctx.sendApiTgOpen({}, '#@Droboman', 'Саша', 'https://web.telegram.org/k/#@Droboman')
+  const ok = await ctx.sendApiTgOpen({}, '#@DemoContact', 'Алекс', 'https://web.telegram.org/k/#@DemoContact')
   assert.deepEqual(JSON.parse(JSON.stringify(ok)), { ok: true })
 })
 

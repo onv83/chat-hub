@@ -248,7 +248,7 @@ test('IPC payload: лимиты строк пина — 80 символов дл
   const f = loadMain(t, { config: baseConfig })
   const limit80 = 'x'.repeat(80)
   const limit81 = 'x'.repeat(81)
-  const pin = { id: 'p1', serviceId: 'mm', url: 'https://im.astralinux.ru/x' }
+  const pin = { id: 'p1', serviceId: 'mm', url: 'https://mattermost.example.com/x' }
   assert.equal(await f.invoke('config:save', { ...plain(f.config()), pinned: [{ ...pin, annotation: limit80 }, { ...pin, id: 'p2', mcpProject: limit80 }] }), true)
   for (const field of ['annotation', 'mcpProject']) {
     await assert.rejects(

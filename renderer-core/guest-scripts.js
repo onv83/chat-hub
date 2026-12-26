@@ -880,7 +880,7 @@ async function __chatHubTgUnread(favs, allowScroll, options) {
         const nt = norm(ft)
         // прямое вхождение (пин ⊂ строка) — обрезанные заголовки пинов;
         // обратное (строка ⊂ пин) — только для строк из >= 2 слов: одиночное
-        // имя («Евгений», «Дмитрий») матчило ЛЮБОЙ пин с этим именем внутри
+        // имя («Автор А», «Автор Б») матчило ЛЮБОЙ пин с этим именем внутри
         if (nt) cands = titleRows.filter(x => { const n = norm(x.title); return n && (n.indexOf(nt) >= 0 || (n.length >= 4 && x.title.trim().indexOf(' ') >= 0 && nt.indexOf(n) >= 0)) })
       }
       if (!cands.length) {
@@ -1146,11 +1146,11 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
     return (lines[0] || '').slice(0, 80)
   }
   // Сопоставление строки списка с пином. Локальная подпись может быть
-  // переименована («Саша Любимый сын»), а в MAX чат называется «Саша»:
+  // переименована («Алекс (сын)»), а в MAX чат называется «Алекс»:
   // строгий поиск по title даёт 0 совпадений и строка не обновляется.
   // Порядок: карта реального имени из шапки → точное имя → единственное
   // частичное (строка — префикс локального имени по границе слова). Две и
-  // более похожих строки («Саша», «Саша 2») — не угадываем.
+  // более похожих строки («Алекс», «Алекс 2») — не угадываем.
   const pickRow = (titles, localTitle, remoteTitle, allowLoose) => {
     const local = String(localTitle == null ? '' : localTitle).trim()
     const remote = String(remoteTitle == null ? '' : remoteTitle).trim()
@@ -1176,8 +1176,8 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
     if (!local || allowLoose === false) return { index: -1, remoteMissing }
     const exact = unique(title => title === local)
     if (exact >= 0) return { index: exact, remoteMissing }
-    // Кандидаты считаются по первому слову локального имени: «Саша 2» рядом
-    // с «Саша» делает выбор неоднозначным, а не «единственным похожим».
+    // Кандидаты считаются по первому слову локального имени: «Алекс 2» рядом
+    // с «Алекс» делает выбор неоднозначным, а не «единственным похожим».
     const first = local.split(/\s+/)[0]
     if (!first) return { index: -1, remoteMissing }
     const near = []
@@ -1282,8 +1282,8 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
         if (otherLocal === local && !remoteClaims.get(other.id)) { fallbackBlocked = true; break }
       }
     }
-    // Локальная подпись пина может быть переименована: «Саша Любимый сын» в
-    // «Избранном» против «Саша» в MAX. Сначала карта реального имени из шапки,
+    // Локальная подпись пина может быть переименована: «Алекс (сын)» в
+    // «Избранном» против «Алекс» в MAX. Сначала карта реального имени из шапки,
     // затем точное имя, затем единственное частичное совпадение. При реальной
     // неоднозначности не используем ни remote, ни локальный fallback.
     const picked = pickRow(titles, f.title,
@@ -1305,7 +1305,7 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
     // числовые бейджи непрочитанных живут в других классах (text--20/indicator)
     const prevEl = idx >= 0 ? (items[idx].querySelector('span.text') || items[idx].querySelector('span.text.svelte-q2jdqb') || null) : null
     let preview = prevEl ? String(prevEl.textContent || '') : ''
-    // MAX: у групп есть отдельный span.author («Илья М:»), у части строк
+    // MAX: у групп есть отдельный span.author («Автор В:»), у части строк
     // автор вшит в начало текста. Формируем единое «Автор: текст».
     const authorEl = idx >= 0 ? items[idx].querySelector('span.author') : null
     preview = formatMaxPreview(preview, authorEl ? authorEl.textContent : '')
