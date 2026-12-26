@@ -314,6 +314,7 @@ const CORE_FUNCTIONS = [
   'muteMessengerAudio', 'createHubWebview', 'destroyHubWebview', 'nextHubViewInstance',
   'registerHubWebviewInstance', 'preloadStatsState', 'preloadReasonStats',
   'recordPreloadWait', 'preloadQueueStats', 'insertPreloadJob',
+  'clearLatePreloadFailure', 'clearPreloadRequest', 'armLatePreloadFailure', 'navigateLoadedView',
   'guardMetricInstances', 'guardMemoryFor', 'guardPinCandidate',
   'guardServiceCandidate', 'guardForeignPressure', 'mcpCollectionActive',
   'ensurePinView'
@@ -426,6 +427,7 @@ function createEnv(options = {}) {
     renderPinRows() {}, initSettingsTabs() {}, localSelfcheck: () => [], buildSettings: () => {},
     initServiceOpenListener() {}, scheduleUnreadPolling() {}, wireYdxHide() {},
     muteMessengerAudio() {}, ensureCssProbe() {}, applyColumnTweaks() {},
+    pinFirstFrameGateNeeded() { return false }, holdPinFirstFrame() {}, releasePinFirstFrame() {},
     trackGuestDocumentGeneration(view) { view.__chatHubNavigationEpoch = view.__chatHubNavigationEpoch || 0 },
     eventFastpathAttach() { return true }, eventFastpathDisarm() { return true },
     sortFavoritesByActivity() {}, scheduleActSave() {}, setRowPreview() {},
@@ -698,6 +700,12 @@ test('explicit re-open after idle unload creates one replacement with the same p
   assert.equal(String(tg.getAttribute('src')).includes('#'), false, 'no chat deep link')
   assert.equal(env.doc.querySelectorAll('webview').length, tgBefore + 1, 'exactly one replacement webview')
   assert.equal(env.srcCalls[env.srcCalls.length - 1], 'https://web.telegram.org/k/')
+  assert.equal(tg.dataset.loadedSrc, 'https://web.telegram.org/k/', 'очередь заполнила loadedSrc')
+
+  const srcCount = env.srcCalls.length
+  env.ctx.activateTab('svc:tg')
+  await flush()
+  assert.equal(env.srcCalls.length, srcCount, 'повторное открытие не делает лишнюю навигацию')
 })
 
 /* ---------- 4. favourites protect a service ---------- */

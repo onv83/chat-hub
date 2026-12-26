@@ -53,6 +53,7 @@ const TG_BRIDGE_CODES = new Set([
   'TG_HOST_FAILED', 'TG_WIRE_INVALID', 'TG_WIRE_SEQUENCE', 'TG_MESSAGE_LIMIT',
   'TG_FEED_OWNER_MISMATCH', 'TG_FEED_CONTENT_CHANGED', 'TG_PEER_NOT_READY',
   'TG_CHAT_EMPTY_DEACTIVATED', 'TG_CHAT_UNAVAILABLE', 'TG_TOP_REACHED',
+  'TG_CHAT_DEADLINE',
   'TG_WEBK_NOT_READY', 'TG_ACTIVE_VIEW_BLOCKED', 'TG_SESSION_AUTH',
   'SOURCE_PARTIAL', 'HISTORY_EMPTY'
 ])
@@ -64,9 +65,14 @@ const TG_ERROR_CAUSES = new Set([
   'TG_DRIVER_FAILED', 'TG_ENGINE_FAILED', 'TG_INITIAL_EMPTY_GRACE_EXHAUSTED',
   'TG_VIEW_NOT_READY', 'TG_WIRE_FAILED', 'TG_WIRE_INVALID', 'TG_WIRE_SEQUENCE',
   'TG_HOST_TIMEOUT', 'TG_HOST_FAILED', 'TG_PREVIOUS_SCROLL_PENDING', 'TG_CHAT_UNAVAILABLE',
+  'TG_CHAT_DEADLINE',
   'TG_WEBK_NOT_READY', 'TG_ACTIVE_VIEW_BLOCKED', 'TG_SESSION_AUTH',
   'HISTORY_EMPTY'
 ])
+
+// Fixed MAX diagnostics that may cross the report boundary. Same contract as
+// TG: a code is a label, never proof of the source.
+const MAX_BRIDGE_CODES = new Set(['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS', 'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE', 'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT', 'MAX_WINDOW_UNSTABLE', 'MAX_FEED_NOT_READY', 'MAX_LIVE_VIEW_MERGED', 'MAX_LIVE_VIEW_FALLBACK', 'MAX_HOST_TIMEOUT', 'MAX_HOST_FAILED', 'MAX_CANCELLED', 'MAX_CUTOFF_REQUIRED', 'MAX_JOURNAL_NOT_PERSISTED', 'MAX_AFTER_CUTOFF_EXCLUDED', 'MAX_REQUEST_INVALID', 'MAX_VIEW_MISSING', 'MAX_SESSION_LOST', 'MAX_PREVIOUS_GUEST_PENDING', 'MAX_RUN_MISMATCH', 'MAX_WIRE_INVALID', 'MAX_WIRE_SEQUENCE', 'MAX_COLLECT_FAILED', 'CHAT_NOT_FOUND', 'MULTIPLE_CHATS', 'SWITCH_TIMEOUT', 'HISTORY_ROOT_MISSING', 'HISTORY_EMPTY', 'MALFORMED_DOM'])
 // A deactivated empty group exists on the server but has nothing to export.
 // This is a confirmed empty chat, not a source failure: no file, no error.
 const TG_EMPTY_DEACTIVATED_CODE = 'TG_CHAT_EMPTY_DEACTIVATED'
@@ -80,6 +86,88 @@ const MM_CONNECTOR_FAILURES = new Set([
   'MALFORMED_RESPONSE'
 ])
 const MM_EMPTY_NOTE = 'источник дважды вернул 0 сообщений, ошибок нет'
+const EMPTY_WINDOW_NOTE = 'в окне глубины нет сообщений; источник дочитан до границы окна или конца истории'
+// These labels only say that independent evidence is missing. When the source
+// itself proved the requested window is covered (or proved it empty), repeating
+// them paints a complete window as an unconfirmed failure. Concrete source
+// diagnostics (MAX_*_UNPROVEN, TG_*) stay: they describe real caveats.
+const GENERIC_PROOF_NOISE = new Set([
+  'EOF_UNCONFIRMED', 'EOF_UNPROVEN',
+  'SNAPSHOT_UNCONFIRMED', 'SNAPSHOT_UNPROVEN',
+  'IDENTITY_UNCONFIRMED', 'IDENTITY_UNPROVEN',
+  'TIMESTAMPS_UNCONFIRMED', 'TYPES_UNCONFIRMED',
+  'LOSSLESS_UNCONFIRMED', 'DIMENSIONS_UNCONFIRMED',
+  'COMPLETENESS_UNCONFIRMED',
+  'TRUSTED_PROVENANCE_MISSING', 'RUN_UNCONFIRMED', 'SOURCE_DIAGNOSTIC_UNCONFIRMED'
+])
+
+// Source-supplied proof that the requested depth window contains no messages.
+// Count zero alone is never proof: only a full read to the window boundary/EOF
+// (MM range sweep or two empty reads, TG history top after rewind, MAX feed
+// bottom/depth boundary) or a trusted verifier's EOF attestation may confirm it.
+// Any resource limit, run mismatch, error or partial read returns null and the
+// chat keeps the honest HISTORY_UNCONFIRMED outcome.
+function emptyWindowEvidence({ service, result, acquisition, count, depthUndated, chatLimited, resourceLimited, runMismatch }) {
+  if (!result || count !== 0 || depthUndated > 0 || chatLimited || resourceLimited || runMismatch) return null
+  const status = typeof result.status === 'string' ? result.status : 'ok'
+  if (['error', 'unavailable', 'cancelled', 'skipped'].includes(status)) return null
+  if (acquisition && ['error', 'cancelled', 'partial'].includes(acquisition.acquisition)) return null
+  if (service === 'mm') {
+    const failures = Array.isArray(result.reasons) ? result.reasons : []
+    if (failures.some(reason => MM_CONNECTOR_FAILURES.has(reason))) return null
+    if (result.emptyConfirmed === true) return 'mm_empty_confirmed'
+    if (result.windowEmptyConfirmed === true) return 'mm_window_complete'
+  }
+  if (service === 'tg') {
+    if (result.empty === true && result.code === TG_EMPTY_DEACTIVATED_CODE) return 'tg_empty_deactivated'
+    // Движок начал с самых новых (rewind) и упёрся в лимит на сообщениях
+    // старше окна: новее их в чате нет, поэтому окно глубины пусто, хотя верх
+    // истории не достигнут. Флаг ставит только движок, не текст источника.
+    if (result.emptyWindowConfirmed === true) return 'tg_window_empty'
+    // TG engine "complete" means: rewind to the newest message succeeded and
+    // the history top was reached after the grace windows. Combined with zero
+    // retained messages this proves the window is empty.
+    if (status === 'ok' && result.acquisition === 'complete') return 'tg_history_complete'
+  }
+  // YDX-адаптер дочитал курсорную пагинацию до конца без лимитов и ошибок.
+  // Порядок API не подтверждён, но прочитаны все страницы: если после фильтра
+  // глубины не осталось сообщений, окно пусто.
+  if (service === 'ydx' && result.sourceExhausted === true) return 'ydx_history_exhausted'
+  if (service === 'max' && result.emptyWindowConfirmed === true) return 'max_window_empty'
+  if (service === 'max' && status === 'ok' && result.coverage === 'full') return 'max_feed_covered'
+  // Trusted verifier attestation: the source proved EOF/snapshot itself.
+  if (acquisition && acquisition.acquisition === 'complete' && acquisition.eof && acquisition.eof.proven === true) return 'source_eof_proven'
+  return null
+}
+
+// The source proved it read the window down to its boundary (or to EOF). This
+// allows the file to say "not partial" without claiming the whole history was
+// exported: the depth window is the requested scope.
+function windowCoverageProven({ service, result, acquisition, resourceLimited, runMismatch, chatLimited, depthUndated, limitOnlyOutsideWindow }) {
+  if (!result || resourceLimited || runMismatch || chatLimited || depthUndated > 0) return false
+  const status = typeof result.status === 'string' ? result.status : 'ok'
+  if (['error', 'unavailable', 'cancelled', 'skipped', 'partial'].includes(status)) return false
+  // Сырой claim источника: displayFieldsNormalized (секунды в MD) делает
+  // acquisition «partial», но это потеря рендера, а не обрыв чтения окна.
+  const rawAcquisition = typeof result.acquisition === 'string' ? result.acquisition : ''
+  if (['error', 'cancelled', 'partial'].includes(rawAcquisition)) return false
+  // TG: движок остановился на пользовательском лимите, но все отсечённые
+  // сообщения оказались старше окна глубины. Значит окно он прошёл целиком:
+  // лимит ограничил только историю вне запрошенного окна.
+  if (limitOnlyOutsideWindow === true && service === 'tg' && status === 'ok') return true
+  if (acquisition && acquisition.acquisition === 'complete') return true
+  // Доверенный verifier доказал EOF, а источник заявил полное чтение: окно
+  // покрыто, даже если отчёт понизил acquisition из-за нормализации полей.
+  if (acquisition && acquisition.eof && acquisition.eof.proven === true && rawAcquisition === 'complete') return true
+  if (service === 'tg' && status === 'ok' && result.acquisition === 'complete') return true
+  if (service === 'max' && status === 'ok' && result.coverage === 'full') return true
+  // C-09: MM/YDX дочитали непустое окно до границы/конца ленты. Это такое же
+  // положительное доказательство покрытия, как complete у TG/MAX, хотя
+  // acquisition остаётся unknown: trusted snapshot у адаптеров отсутствует.
+  if (service === 'mm' && result.windowReadComplete === true) return true
+  if (service === 'ydx' && (result.windowReadComplete === true || result.sourceExhausted === true)) return true
+  return false
+}
 // --- Повтор шага чата: ровно один раз на плавающий сбой ---
 // Список фиксированный и закрытый: ретраятся только сбои, которые не
 // доказывают состояние источника и не являются отказом личности, лимитом,
@@ -321,11 +409,34 @@ function clearYdxToken() {
   ydxTokenStore.clear()
 }
 
+// Токен Mattermost (MMCHAT_TOKEN) приходит из main через env моста
+// CHATHUB_MM_TOKEN. Он не обязателен: без него коннектор читает своё хранилище
+// ОС. Значение тоже живёт только в памяти прогона и в env конкретного клиента.
+const MM_TOKEN_ENV = 'CHATHUB_MM_TOKEN'
+const MM_CONNECTOR_TOKEN = 'MMCHAT_TOKEN'
+
+function takeMmToken() {
+  const raw = typeof process.env[MM_TOKEN_ENV] === 'string' ? process.env[MM_TOKEN_ENV].trim() : ''
+  try { delete process.env[MM_TOKEN_ENV] } catch {}
+  return raw || null
+}
+
+function clearMmToken() {
+  // Значение не хранится вне options/локальной переменной: чистить нечего,
+  // функция оставлена для симметрии с Яндекса и вызовов в probe.
+}
+
 // env конкретного коннектора. Для ydx нужен токен; без него (или после
 // истечения TTL) клиент не создаём — чат получит явный код, а MM/MAX
-// продолжают работу. Возвращает { ok, env } либо { ok: false, code }.
-function connectorEnv(service, entry, ydxToken) {
+// продолжают работу. Для mm токен необязателен: он подмешивается, только если
+// пользователь ввёл его в настройках (или он лежит в secrets.json).
+// Возвращает { ok, env } либо { ok: false, code }.
+function connectorEnv(service, entry, ydxToken, mmToken) {
   const base = entry && entry.env && typeof entry.env === 'object' ? entry.env : {}
+  if (service === 'mm') {
+    const runtime = typeof mmToken === 'string' && mmToken !== '' ? mmToken : ''
+    return { ok: true, env: runtime ? { ...base, [MM_CONNECTOR_TOKEN]: runtime } : { ...base } }
+  }
   if (service !== 'ydx') return { ok: true, env: { ...base } }
   if (ydxTokenStore.expired()) {
     return { ok: false, code: 'TOKEN_EXPIRED', message: 'срок жизни токена Яндекса истёк' }
@@ -364,6 +475,9 @@ async function runExportInner(manifest, options = {}) {
   const notes = ['Проектные MD разбиты на части по чатам; номер части относится к общему запуску.']
   const chatLimit = resolveChatMessageLimit(options.chatMessageLimit, manifest.chatMessageLimit, process.env.CHATHUB_CHAT_MESSAGE_LIMIT)
   const ydxToken = typeof options.ydxToken === 'string' ? options.ydxToken : takeYdxToken()
+  // Mattermost: токен забираем один раз на прогон, как и яндексовый, иначе
+  // после первого батча env моста уже пуст.
+  const mmToken = typeof options.mmToken === 'string' ? options.mmToken : takeMmToken()
   // Один бюджет на весь v2-прогон: повтор чата не должен выходить за deadline.
   const retryRunStartedAt = Number.isFinite(options.runStartedAt) && options.runStartedAt > 0
     ? options.runStartedAt
@@ -373,7 +487,7 @@ async function runExportInner(manifest, options = {}) {
     const chat = manifest.chats[index]
     try {
       const batchStart = Number.isSafeInteger(manifest.batchStart) && manifest.batchStart > 0 ? manifest.batchStart : 1
-      const result = await runExportBatch({ ...manifest, chats: [chat], skipped: [], maxNotes: [], batchPart: batchStart + index }, { ...options, ydxToken, chatMessageLimit: chatLimit, runStartedAt: retryRunStartedAt })
+      const result = await runExportBatch({ ...manifest, chats: [chat], skipped: [], maxNotes: [], batchPart: batchStart + index }, { ...options, ydxToken, mmToken, chatMessageLimit: chatLimit, runStartedAt: retryRunStartedAt })
       exportedAt = exportedAt || result.exportedAt
       files.push(...(result.files || []))
       chats.push(...(result.chats || []))
@@ -448,13 +562,15 @@ async function runExportBatch(manifest, options = {}) {
     logSink(safeEntry)
   } : logSink
   const clientFactory = typeof options.createClient === 'function' ? options.createClient : createClient
-  // Токен забираем один раз до первого клиента и стираем из env моста.
+  // Токены забираем один раз до первого клиента и стираем из env моста.
   const ydxToken = typeof options.ydxToken === 'string' ? options.ydxToken : takeYdxToken()
+  const mmToken = typeof options.mmToken === 'string' ? options.mmToken : takeMmToken()
   // P2-14: для redact довольно env только тех сервисов, что есть в этом пакете.
   const secretEnv = secretEnvOf(registry, requiredConnectorServices(manifest))
   // Токен — секрет и для redact: код/сообщение коннектора не должны вернуть его
   // в отчёт, даже если коннектор эхом повторит значение.
   if (ydxToken) secretEnv[YDX_CONNECTOR_TOKEN] = ydxToken
+  if (mmToken) secretEnv[MM_CONNECTOR_TOKEN] = mmToken
   const safe = text => redact(text, secretEnv)
   const safeCode = (value, fallback) => codeText(value, fallback, secretEnv)
 
@@ -505,11 +621,17 @@ async function runExportBatch(manifest, options = {}) {
     if (typeof options.createClient !== 'function') {
       const trust = verifyEntryTrust(entry, service)
       if (!trust.ok) {
-        if (!devAcceptanceMode()) throw makeError(trust.code, trust.message)
-        noteDevTrustSkip(service, trust.code)
+        // Отсутствие trust — такая же недоверенная запись, как подменённый
+        // отпечаток. Legacy-реестр запускается только после явной миграции
+        // (переподключения), которая записывает trust; скрытого обхода нет.
+        if (!devAcceptanceMode()) {
+          throw makeError(trust.code, trust.message)
+        } else {
+          noteDevTrustSkip(service, trust.code)
+        }
       }
     }
-    const prepared = connectorEnv(service, entry, ydxToken)
+    const prepared = connectorEnv(service, entry, ydxToken, mmToken)
     if (!prepared.ok) throw makeError(prepared.code, prepared.message)
     // DEV-приёмка работает тем же коннектором, что и прод: отдельного
     // stdio-обёртчика (mm-dev-limited.py) больше нет.
@@ -772,7 +894,10 @@ async function runExportBatch(manifest, options = {}) {
       }
 
       const runMismatch = isV2 && ((result.runId !== undefined && result.runId !== manifest.runId) || (result.cutoffMs !== undefined && result.cutoffMs !== manifest.cutoffMs))
-      const runMissing = isV2 && (result.runId === undefined || result.cutoffMs === undefined)
+      // Адаптер вызван этим же процессом с ctx.runId/ctx.cutoffMs: его результат
+      // уже привязан к запуску, даже если он не эхо-повторяет поля. RUN_UNCONFIRMED
+      // относится к prefetched-результату, пришедшему через wire из renderer.
+      const runMissing = isV2 && !!prefetched && (result.runId === undefined || result.cutoffMs === undefined)
       // No proven overlap contract in legacy results: retaining multiplicity is
       // safer than collapsing unrelated messages with absent IDs.
       const deduped = isV2 ? result.messages : dedupeMessages(result.messages)
@@ -845,6 +970,10 @@ async function runExportBatch(manifest, options = {}) {
         if (isV2) {
           // The current Markdown table normalizes whitespace, merges links into
           // text and renders timestamps to minutes. Report such losses explicitly.
+          // Это необратимая нормализация: секунды/миллисекунды и структура links
+          // из MD не восстанавливаются. Покрытие окна при этом может быть full,
+          // но «полный результат» (windowComplete/complete) без потерь рендера
+          // не заявляется — иначе зелёный вердикт скрывал бы потерю точности.
           const normalizes = v => typeof v === 'string' && (v !== v.trim() || /[\r\n]|[ \t]{2,}/.test(v))
           // День без времени и недоказуемая метка: возраст сообщения неизвестен,
           // поэтому окно глубины для него не доказано. Сообщение сохраняем (не
@@ -880,18 +1009,38 @@ async function runExportBatch(manifest, options = {}) {
       // для отчёта, само сравнение идёт по окну после лимита.
       const readCount = collected.length
       // result.limited — сигнал адаптера, что он сам остановился на пределе.
-      // Готовым (prefetched) сообщениям этот флаг не доверяем: у окна MAX/TG
-      // своя семантика неполноты. Пользовательский лимит применён только если
-      // после фильтра глубины действительно есть что отбрасывать: адаптер,
-      // остановившийся на объёме сбора, не делает окно «ограниченным».
-      const adapterLimited = !prefetched && !!(result && result.limited === true) && readCount >= chatLimit
+      // YDX-адаптер уже применил лимит к окну кандидатов и сообщает число
+      // отброшенных внутри окна сообщений полем omitted (при этом ресурсный
+      // бюджет мог остановить чтение раньше конца ленты — это отдельная
+      // причина, а не отмена пользовательского лимита).
+      const reportedOmitted = result && Number.isSafeInteger(result.omitted) && result.omitted >= 0
+        ? result.omitted : null
+      const limitSignalled = !!(result && (result.limited === true || (reportedOmitted !== null && reportedOmitted > 0)))
+      // Готовым (prefetched) сообщениям доверяем только явный сигнал лимита
+      // host-сборщика: acquisition 'limited' и, если передан, omitted внутри
+      // окна. Пустой omitted при непустом readCount означает, что лимит резал
+      // только сообщения вне окна глубины — первичный код остаётся за глубиной.
+      // Пользовательский лимит применён только если после фильтра глубины
+      // действительно есть что отбрасывать: адаптер, остановившийся на объёме
+      // сбора, не делает окно «ограниченным».
+      const adapterLimited = !prefetched && limitSignalled && readCount >= chatLimit
+      const prefetchedLimited = !!prefetched && !!(result && result.limited === true) &&
+        readCount >= chatLimit && (reportedOmitted === null || reportedOmitted > 0)
+      // Лимит остановил TG-скан, но все отсечённые сообщения оказались старше
+      // окна глубины: запрошенное окно покрыто, хотя вся история не читалась.
+      const limitOnlyOutsideWindow = !!prefetched && selectedService === 'tg' &&
+        !!(result && result.limited === true) && reportedOmitted === 0 && readCount >= chatLimit
       // Единая точка порядка: дедуп по id, хронологическая сортировка
       // (undated — хвостом окна), затем «самые новые N». Один и тот же путь
       // для mm/max/tg/ydx и для prefetched.
       const chatWindow = buildChatWindow(collected, chatLimit)
       const messages = chatWindow.messages
       const finalDated = chatWindow.datedMessages
-      const chatLimited = chatWindow.limited || adapterLimited
+      const chatLimited = chatWindow.limited || adapterLimited || prefetchedLimited
+      // omitted — число сообщений, отброшенных пользовательским лимитом. Если
+      // адаптер/сборщик уже урезал окно до N, его счётчик точнее нулевого
+      // chatWindow.omitted; если мост режет сам, работает chatWindow.omitted.
+      const omittedCount = (limitSignalled && reportedOmitted !== null ? reportedOmitted : 0) + chatWindow.omitted
       const limitReason = `лимит: сохранены самые новые ${chatLimit} сообщений чата, документ ограничен`
       const undatedCount = chatWindow.undated
       // В отчёт идёт только сохранённое в документе: undated, отброшенные
@@ -965,9 +1114,18 @@ async function runExportBatch(manifest, options = {}) {
         snapshotIdSha256: crypto.createHash('sha256').update(attestation.snapshotId).digest('hex'),
         contentSha256: attestation.contentSha256
       }
-      if (acquisition && result.reasons !== undefined && (!Array.isArray(result.reasons) || result.reasons.some(reason => !['RESOURCE_LIMIT', 'REQUEST_TIMEOUT', 'CURSOR_REPEAT', 'SOURCE_ERROR', 'SOURCE_PARTIAL', 'SOURCE_CANCELLED', 'IDENTITY_CHANGED', 'UNSUPPORTED_TYPE', 'TG_TOP_REACHED'].includes(reason)))) {
-        if (acquisition.acquisition === 'complete') acquisition.acquisition = 'unknown'
-        acquisition.reasons.push('SOURCE_DIAGNOSTIC_UNCONFIRMED')
+      // Неизвестная диагностика имеет смысл только на границе wire: у
+      // in-process адаптеров причины — фиксированные коды их же реализации.
+      // Для TG/MAX сверяем с их allowlist; чужой текст кодом не становится.
+      if (acquisition && prefetched && result.reasons !== undefined) {
+        const allowed = selectedService === 'tg' ? TG_BRIDGE_CODES
+          : (selectedService === 'max' ? MAX_BRIDGE_CODES : null)
+        const invalid = !Array.isArray(result.reasons) ||
+          (allowed && result.reasons.some(reason => !allowed.has(reason)))
+        if (invalid) {
+          if (acquisition.acquisition === 'complete') acquisition.acquisition = 'unknown'
+          acquisition.reasons.push('SOURCE_DIAGNOSTIC_UNCONFIRMED')
+        }
       }
       if (acquisition && !attestation) acquisition.reasons.push('TRUSTED_PROVENANCE_MISSING')
       // Permit only fixed prefetch diagnostic codes; a code is not proof of origin.
@@ -979,7 +1137,7 @@ async function runExportBatch(manifest, options = {}) {
       let maxDiagnosticCode = null
       if (acquisition && prefetched && selectedService === 'max') {
         // Fixed diagnostics describe uncertainty only; they never attest EOF.
-        const maxReasons = new Set(['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS', 'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE', 'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT', 'MAX_HOST_TIMEOUT', 'MAX_HOST_FAILED', 'MAX_CANCELLED', 'MAX_CUTOFF_REQUIRED', 'MAX_JOURNAL_NOT_PERSISTED', 'MAX_AFTER_CUTOFF_EXCLUDED', 'MAX_REQUEST_INVALID', 'MAX_VIEW_MISSING', 'MAX_SESSION_LOST', 'MAX_PREVIOUS_GUEST_PENDING', 'MAX_RUN_MISMATCH', 'MAX_WIRE_INVALID', 'MAX_WIRE_SEQUENCE', 'MAX_COLLECT_FAILED', 'CHAT_NOT_FOUND', 'MULTIPLE_CHATS', 'SWITCH_TIMEOUT', 'HISTORY_ROOT_MISSING', 'HISTORY_EMPTY', 'MALFORMED_DOM'])
+        const maxReasons = MAX_BRIDGE_CODES
         // Причина — метка, а не доказательство. Пропускаем коды из фиксированного
         // списка и безопасные MAX_* из [A-Z0-9_]: код от более нового renderer/host
         // переживает bridge со старым списком, а текст чата в отчёт не попадает.
@@ -987,10 +1145,12 @@ async function runExportBatch(manifest, options = {}) {
           (maxReasons.has(value) || /^MAX_[A-Z0-9_]{1,60}$/.test(value))
         // Общие причины полноты и служебные пометки не называют сбой и кодом
         // причины не становятся. Явный result.code по-прежнему главнее.
-        const notACause = new Set(['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS', 'MAX_TIMESTAMP_UNCERTAIN', 'MAX_AFTER_CUTOFF_EXCLUDED', 'MAX_JOURNAL_NOT_PERSISTED'])
+        const notACause = new Set(['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS', 'MAX_TIMESTAMP_UNCERTAIN', 'MAX_AFTER_CUTOFF_EXCLUDED', 'MAX_JOURNAL_NOT_PERSISTED', 'MAX_LIVE_VIEW_MERGED', 'MAX_LIVE_VIEW_FALLBACK'])
         const reportedReasons = Array.isArray(result.reasons) ? result.reasons : []
+        const maxSourceIncomplete = result.status === 'error' || result.status === 'unavailable' ||
+          result.status === 'partial' || result.acquisition === 'error' || result.acquisition === 'partial'
         if (maxCause(result.code)) maxDiagnosticCode = result.code
-        if (!maxDiagnosticCode && (result.status === 'error' || result.acquisition === 'error')) {
+        if (!maxDiagnosticCode && maxSourceIncomplete) {
           for (const reason of reportedReasons) {
             if (maxCause(reason) && !notACause.has(reason)) { maxDiagnosticCode = reason; break }
           }
@@ -1012,7 +1172,12 @@ async function runExportBatch(manifest, options = {}) {
         if (acquisition.acquisition === 'complete') acquisition.acquisition = 'unknown'
         acquisition.reasons.push('SOURCE_CONTRADICTION')
       }
-      if (acquisition && (!typesValid || result.coverage === 'truncated' || result.coverage === 'window' || result.status === 'skipped')) {
+      // coverage='truncated' — нормальная честная метка адаптера, а не
+      // противоречие. Противоречие: источник заявил complete при усечённом
+      // coverage, вернул status=skipped с сообщениями или невалидные типы.
+      const coverageContradictsComplete = result.acquisition === 'complete' &&
+        (result.coverage === 'truncated' || result.coverage === 'window')
+      if (acquisition && (!typesValid || coverageContradictsComplete || result.status === 'skipped')) {
         if (acquisition.acquisition === 'complete') acquisition.acquisition = 'unknown'
         const reason = !typesValid ? 'TYPES_UNCONFIRMED' : 'SOURCE_CONTRADICTION'
         if (!acquisition.reasons.includes(reason)) acquisition.reasons.push(reason)
@@ -1046,55 +1211,113 @@ async function runExportBatch(manifest, options = {}) {
         ? result.coverage
         : classifyCoverage({ kind: result.kind, limit, count, oldestTs: oldestTimestamp(finalDated), windowStartMs })))
 
-      // TG: деактивированная пустая группа существует на сервере, но webk её
-      // не открывает. Это подтверждённый пустой чат, а не сбой источника:
-      // файл не пишется, ошибка не добавляется, общий ok не ломается.
-      const tgEmptyDeactivated = isV2 && !!prefetched && selectedService === 'tg' &&
-        prefetched.empty === true && prefetched.code === TG_EMPTY_DEACTIVATED_CODE &&
-        !resourceLimited && count === 0 && !runMismatch && !runMissing &&
-        result.status === 'ok' && result.acquisition !== 'error' && result.acquisition !== 'cancelled'
-      if (tgEmptyDeactivated) {
-        const reasons = [TG_EMPTY_DEACTIVATED_CODE]
-        const empty = {
-          pinId: chat.pinId, title: chat.title || '', service: chat.service, status: 'ok',
-          code: TG_EMPTY_DEACTIVATED_CODE, coverage: 'empty', count: 0, undated: 0,
-          acquisition: 'unknown', eof: acquisition.eof, snapshot: acquisition.snapshot,
-          evidence: acquisition.evidence, reasons, dimensions: acquisition.dimensions,
-          sourceCoverage: 'empty', excludedAfterCutoff, complete: false,
-          note: TG_EMPTY_DEACTIVATED_CODE, reason: TG_EMPTY_NOTE
-        }
-        log({ event: 'chat_empty_deactivated', service: chat.service, pinId: chat.pinId, code: TG_EMPTY_DEACTIVATED_CODE })
-        return { chat: empty, projects, record: { service: chat.service, status: 'ok', coverage: 'empty' }, broken: state.broken }
+      // Окно доказано покрытым (источник дочитал до границы/EOF): файл не
+      // помечается partial, а общие proof-пометки не превращаются в длинный
+      // список «не подтверждено». Вердикт отчёта при этом остаётся прежним:
+      // ограничение глубиной — не «выгружено полностью».
+      const windowCovered = isV2 && windowCoverageProven({
+        service: selectedService, result, acquisition, resourceLimited, runMismatch,
+        chatLimited, depthUndated: depthUndatedCount, limitOnlyOutsideWindow
+      })
+      // C-09: адаптер MM/YDX сам дочитал непустое окно до границы/конца.
+      // Это доказательство покрытия окна, но не всей истории и не права
+      // считать полным окно, обрезанное глубиной/лимитом.
+      const sourceWindowRead = isV2 && (
+        (selectedService === 'mm' && result.windowReadComplete === true) ||
+        (selectedService === 'ydx' && (result.windowReadComplete === true || result.sourceExhausted === true))
+      )
+      // sourceCoverage описывает покрытие запрошенного окна, а не всей
+      // истории. Доказанное покрытие окна — full даже при acquisition=limited
+      // (лимит резал только историю вне окна) или при обрезке глубиной:
+      // само окно прочитано, но итог complete отдельно запрещает называть
+      // полной выгрузку, ограниченную глубиной.
+      const sourceCoverage = isV2 ? (windowCovered ? 'full' : coverage) : coverage
+      // Для лимита, отрезавшего только сообщения вне окна, и для адаптера,
+      // дочитавшего окно, покрытие доказано. Если рендер ничего не потерял,
+      // это полный результат в запрошенном окне — он не должен оставаться
+      // partial в отчёте. Обрезка глубиной полного результата не даёт.
+      // DISPLAY_FIELDS_NORMALIZED здесь намеренный блокер: секунды в MD
+      // округляются до минут, links сливаются в текст, поэтому complete без
+      // этой проверки означал бы «всё выгружено» при реальной потере точности.
+      // sourceCoverage/windowCovered/fileVerification при этом остаются full/
+      // verified: они описывают чтение окна и запись файла, а не lossless-рендер.
+      const windowComplete = isV2 && windowCovered && !depthClipped && !depthUndatedCount &&
+        !displayFieldsNormalized && !unsupportedFields && !runMissing && identityValid &&
+        (limitOnlyOutsideWindow || sourceWindowRead)
+      if (windowCovered && acquisition && Array.isArray(acquisition.reasons)) {
+        acquisition.reasons = acquisition.reasons.filter(code => !GENERIC_PROOF_NOISE.has(code))
       }
-
-      // Mattermost: two successful zero-message source replies with no
-      // connector error confirm an empty chat. This is not "ok with history":
-      // count stays 0 and coverage is empty. Any non-empty reply or any
-      // connector failure keeps the previous HISTORY_UNCONFIRMED behaviour.
-      const mmEmptyConfirmed = isV2 && !prefetched && selectedService === 'mm' && count === 0 &&
-        !!result && result.emptyConfirmed === true && !resourceLimited &&
-        result.acquisition !== 'error' && result.acquisition !== 'cancelled' &&
-        !(Array.isArray(result.reasons) && result.reasons.some(reason => MM_CONNECTOR_FAILURES.has(reason)))
-      if (mmEmptyConfirmed) {
-        const reasons = Array.isArray(acquisition.reasons) ? acquisition.reasons.slice() : []
-        if (!reasons.includes('EMPTY_CONFIRMED')) reasons.push('EMPTY_CONFIRMED')
+      // Доказанно пустое окно глубины — подтверждённый исход, а не пропуск.
+      // Проверка идёт после всех ограничений: лимит, ошибка, run mismatch или
+      // недоказуемая дата запрещают пустоту.
+      const emptyEvidence = !messages.length && isV2 ? emptyWindowEvidence({
+        service: selectedService, result, acquisition, count,
+        depthUndated: depthUndatedCount, chatLimited, resourceLimited, runMismatch
+      }) : null
+      if (emptyEvidence) {
+        const emptyReason = emptyEvidence === 'mm_empty_confirmed' ? MM_EMPTY_NOTE
+          : emptyEvidence === 'tg_empty_deactivated' ? TG_EMPTY_NOTE
+            : EMPTY_WINDOW_NOTE
+        const emptyAcquisition = {
+          acquisition: 'empty',
+          eof: acquisition.eof,
+          snapshot: acquisition.snapshot,
+          evidence: {},
+          reasons: ['EMPTY_CONFIRMED'],
+          dimensions: acquisition.dimensions
+        }
         const empty = {
           pinId: chat.pinId, title: chat.title || '', service: chat.service, status: 'ok',
           code: 'EMPTY_CONFIRMED', coverage: 'empty', count: 0, undated: 0,
-          ...acquisition, reasons, sourceCoverage: 'empty', excludedAfterCutoff, complete: false,
-          reason: MM_EMPTY_NOTE
+          ...emptyAcquisition,
+          sourceCoverage: 'empty', excludedAfterCutoff, excludedByDepth, complete: false,
+          depthDays, windowStartMs,
+          depth: { days: depthDays, windowStartMs, clipped: false, excluded: excludedByDepth, undated: 0 },
+          depthUndated: 0,
+          reason: emptyReason,
+          note: 'EMPTY_CONFIRMED: ' + emptyEvidence
         }
+        const emptySection = {
+          pinId: chat.pinId, service: chat.service, title: chat.title || '', url: chat.url || '',
+          ...pinMeta(chat),
+          from: null, to: null, sourceRead: readCount, timezone: null,
+          coverage: 'empty',
+          ...emptyAcquisition,
+          sourceCoverage: 'empty', excludedAfterCutoff, excludedByDepth, complete: false,
+          depthDays, windowStartMs,
+          reason: emptyReason,
+          messages: []
+        }
+        emptySection._chatEntry = empty
         log({ event: 'chat_empty_confirmed', service: chat.service, pinId: chat.pinId, code: 'EMPTY_CONFIRMED' })
-        return { chat: empty, projects, record: { service: chat.service, status: 'ok', coverage: 'empty' }, broken: state.broken }
+        return { chat: empty, projects, section: emptySection, record: { service: chat.service, status: 'ok', coverage: 'empty' }, broken: state.broken }
       }
+
+      // TG: деактивированная пустая группа и подтверждённо пустое окно уже
+      // обработаны выше как EMPTY_CONFIRMED с файлом; отдельного «без файла»
+      // исхода больше нет.
+
+      // Mattermost «дважды ноль» теперь тоже идёт через EMPTY_CONFIRMED с
+      // файлом; пустота без второго чтения остаётся HISTORY_UNCONFIRMED ниже.
       if (!messages.length) {
         if (isV2 && ['error', 'cancelled'].includes(acquisition.acquisition)) {
           const code = acquisition.acquisition === 'cancelled' ? 'EXPORT_CANCELLED' : (tgDiagnosticCode || maxDiagnosticCode || (resourceLimited ? 'RESOURCE_LIMIT' : 'SOURCE_ERROR'))
           const failed = { pinId: chat.pinId, title: chat.title || '', service: chat.service, status: 'error', code, coverage, count: 0, undated: 0, ...acquisition, complete: false }
           return { chat: failed, projects, record: failed, error: { code, message: 'Источник не подтвердил результат' }, broken: state.broken }
         }
-        const skipped = { pinId: chat.pinId, title: chat.title || '', service: chat.service, status: 'skipped', code: isV2 ? (tgDiagnosticCode || maxDiagnosticCode || 'HISTORY_UNCONFIRMED') : 'no_messages', coverage, count: 0, undated: 0, ...(isV2 ? { ...acquisition, excludedAfterCutoff, complete: false } : {}) }
+        const skipped = { pinId: chat.pinId, title: chat.title || '', service: chat.service, status: 'skipped', code: isV2 ? 'HISTORY_UNCONFIRMED' : 'no_messages', coverage, count: 0, undated: 0, ...(isV2 ? { ...acquisition, excludedAfterCutoff, complete: false } : {}) }
         if (!isV2 && typeof result.reason === 'string' && result.reason.trim()) skipped.reason = safe(result.reason.trim())
+        // v2: HISTORY_UNCONFIRMED без причины — молчаливая потеря. Причина
+        // берётся из отчёта источника (уже отфильтрованные коды), чтобы в
+        // панели было видно, почему истории нет, а не только «не подтверждено».
+        if (isV2) {
+          const causes = Array.isArray(acquisition.reasons) ? acquisition.reasons.filter(reason => typeof reason === 'string' && /^[A-Z0-9_]{2,64}$/.test(reason)) : []
+          // В причину идут коды источника: общие EOF/SNAPSHOT-пометки не
+          // объясняют, почему именно истории нет.
+          const specific = causes.filter(reason => /^(MAX_|TG_|YDX_|SOURCE_|RESOURCE_|CHAT_|MULTIPLE_|SWITCH_|HISTORY_|MALFORMED_|PROTOCOL_|REQUEST_)/.test(reason))
+          const listed = (specific.length ? specific : causes).slice(0, 8)
+          skipped.reason = 'История не подтверждена' + (listed.length ? ': ' + listed.join(', ') : ': причина не названа источником')
+        }
         log({ event: 'chat_skipped', service: chat.service, pinId: chat.pinId, code: skipped.code })
         const section = isV2 && selectedService === 'mm'
           ? { pinId: chat.pinId, service: chat.service, title: chat.title || '', url: chat.url || '', ...pinMeta(chat), coverage: 'truncated', acquisition: acquisition.acquisition, dimensions: acquisition.dimensions, reason: 'Source returned no messages; history completeness is unconfirmed', messages: [], from: null, to: null }
@@ -1118,8 +1341,8 @@ async function runExportBatch(manifest, options = {}) {
         // только числом. Нужен, чтобы отчёт показывал окно до/после лимита.
         sourceRead: readCount,
         timezone: typeof result.timezone === 'string' && isValidTimezone(result.timezone) ? result.timezone : null,
-        coverage: isV2 ? 'truncated' : coverage,
-        ...(isV2 ? { ...acquisition, sourceCoverage: coverage, excludedAfterCutoff, complete: false } : {}),
+        coverage: isV2 ? (windowCovered ? 'full' : 'truncated') : coverage,
+        ...(isV2 ? { ...acquisition, sourceCoverage, excludedAfterCutoff, complete: false } : {}),
         reason: isV2
           ? 'Проверка файла вне MD: FILE_VERIFICATION_PENDING' + (acquisition.reasons.length ? '; ' + acquisition.reasons.join(', ') : '') + (chatLimited ? '; ' + limitReason : '')
           : (typeof result.reason === 'string' && result.reason.trim() !== ''
@@ -1128,21 +1351,28 @@ async function runExportBatch(manifest, options = {}) {
         messages
       }
       const depthCode = depthClipped ? 'DEPTH_WINDOW' : (depthUndatedCount > 0 ? 'DEPTH_UNDATED' : null)
+      // MAX: префикс при сбое/частичном чтении источника не должен выглядеть
+      // успешно обработанным чатом. Статус partial сохраняет файл, но включает
+      // чат в проблемные и в повтор (mcpProblemSeverity классифицирует MAX_*).
+      const maxSourceIncomplete = selectedService === 'max' && (resourceLimited ||
+        result.status === 'error' || result.status === 'unavailable' || result.status === 'partial' ||
+        result.acquisition === 'error' || result.acquisition === 'partial')
+      const entryStatus = maxSourceIncomplete ? 'partial' : 'ok'
       const okEntry = {
         pinId: chat.pinId,
         service: chat.service,
-        status: 'ok',
+        status: entryStatus,
         code: chatLimited ? 'CHAT_MESSAGE_LIMIT' : (depthCode || (runMismatch ? 'RUN_MISMATCH' : (tgDiagnosticCode || maxDiagnosticCode || (resourceLimited ? 'RESOURCE_LIMIT' : null)))),
-        coverage: isV2 ? 'truncated' : coverage,
+        coverage: isV2 ? (windowCovered ? 'full' : 'truncated') : coverage,
         count,
         undated: undatedCount,
         // Лимит — это всегда число отсечённых сообщений, независимо от того,
-        // кто остановился: мост (окно больше N) или сам адаптер (result.limited).
-        // Раньше omitted прятался при adapterLimited, и MM-выгрузка «382 в окне,
-        // лимит 50» не сообщала о 332 отброшенных. Значение берётся из окна
-        // после дедупа: если адаптер сам вернул ровно N и флаг ограничения, мост
-        // ничего не отбрасывал — omitted 0, но поле остаётся.
-        ...(chatLimited ? { limited: true, messageLimit: chatLimit, omitted: chatWindow.omitted } : {}),
+        // кто остановился: мост (окно больше N), адаптер (result.limited) или
+        // host-сборщик TG (prefetched.limited). Раньше omitted прятался при
+        // adapterLimited, и MM-выгрузка «382 в окне, лимит 50» не сообщала о
+        // 332 отброшенных. Если адаптер/сборщик уже урезал окно до N, берём его
+        // точный счётчик (YDX/TG), иначе — счёт окна моста после дедупа.
+        ...(chatLimited ? { limited: true, messageLimit: chatLimit, omitted: omittedCount } : {}),
         ...(isV2 ? {
           ...acquisition,
           depthDays,
@@ -1150,10 +1380,12 @@ async function runExportBatch(manifest, options = {}) {
           depth: { days: depthDays, windowStartMs, clipped: depthClipped, excluded: excludedByDepth, undated: depthUndatedCount },
           excludedByDepth,
           depthUndated: depthUndatedCount,
-          sourceCoverage: coverage,
+          sourceCoverage,
           excludedAfterCutoff,
           complete: false
-        } : {})
+        } : {}),
+        ...((limitOnlyOutsideWindow || sourceWindowRead) && windowCovered ? { windowCovered: true } : {}),
+        ...(windowComplete ? { windowComplete: true } : {})
       }
       if (!isV2 && typeof result.reason === 'string' && result.reason.trim() !== '') {
         okEntry.reason = safe(result.reason.trim()) + (chatLimited ? '; ' + limitReason : '')
@@ -1167,7 +1399,7 @@ async function runExportBatch(manifest, options = {}) {
         chat: okEntry,
         projects,
         section,
-        record: { service: chat.service, status: 'ok', coverage },
+        record: { service: chat.service, status: entryStatus, coverage: isV2 ? (windowCovered ? 'full' : 'truncated') : coverage },
         broken: state.broken
       }
     } catch (error) {
@@ -1609,7 +1841,7 @@ async function runExportBatch(manifest, options = {}) {
       }
       const marker = isV2 && !verified ? attemptVerificationMarker(target, expectedPath) : null
       const status = isV2 && !verified ? 'committed_readback_failed' : (recoveryPath ? 'committed_with_recovery_warning' : 'committed')
-      const file = { project, path: target, count, writeStatus: status, ...(isV2 ? { readback: verified ? 'verified' : 'failed', ...(digest ? { sha256: digest } : {}), ...(marker ? { marker } : {}) } : {}) }
+      const file = { project, path: target, count, writeStatus: status, ...(isV2 ? { readback: verified ? 'verified' : 'failed', depthDays, ...(digest ? { sha256: digest } : {}), ...(marker ? { marker } : {}) } : {}) }
       files.push(file)
       fileOutcomes.push({ path: target, writeStatus: status, ...(isV2 ? { readback: file.readback, ...(marker ? { marker } : {}) } : {}), ...(recoveryPath ? { recoveryPath } : {}) })
       if (isV2 && verified) verifiedGroups.add(group)
@@ -1784,15 +2016,23 @@ async function runExportBatch(manifest, options = {}) {
 
     if (isV2) {
       for (const chat of chats) {
-        if (!chat || !chat.sourceCoverage || chat.code === 'EMPTY_CONFIRMED' || chat.code === TG_EMPTY_DEACTIVATED_CODE) continue
+        if (!chat || !chat.sourceCoverage || chat.code === TG_EMPTY_DEACTIVATED_CODE) continue
         const required = [...groups.entries()].filter(([, sections]) => sections.some(section => section._chatEntry === chat)).map(([key]) => key)
         const verified = required.length > 0 && required.every(key => verifiedGroups.has(key))
         const integrityOk = !chat.integrity || chat.integrity.ok === true
         chat.fileVerification = verified ? 'verified' : 'unverified'
         // Байтовый readback не отменяет провал сверки ID: чат с расхождением
-        // не может считаться complete даже при совпавшем хеше.
-        chat.complete = verified && integrityOk && chat.status === 'ok' && chat.acquisition === 'complete' && chat.sourceCoverage === 'full'
-        chat.coverage = chat.complete ? 'full' : 'truncated'
+        // не может считаться complete даже при совпавшем хеше. Подтверждённо
+        // пустое окно — законченный исход: файл с шапкой/диапазоном проверен,
+        // терять в окне нечего. Полнота всей истории за окном не заявляется.
+        // Обрезка глубиной (и недоказуемые даты) полного результата не даёт,
+        // даже если само окно источник дочитал целиком.
+        const depthIncomplete = (chat.depth && chat.depth.clipped === true) || Number(chat.depthUndated) > 0
+        chat.complete = chat.code === 'EMPTY_CONFIRMED'
+          ? verified && integrityOk && chat.status === 'ok'
+          : verified && integrityOk && chat.status === 'ok' && !depthIncomplete &&
+            (chat.acquisition === 'complete' || chat.windowComplete === true) && chat.sourceCoverage === 'full'
+        chat.coverage = chat.code === 'EMPTY_CONFIRMED' ? 'empty' : (chat.complete ? 'full' : 'truncated')
         if (!verified && Array.isArray(chat.reasons) && !chat.reasons.includes('FILE_UNVERIFIED')) chat.reasons.push('FILE_UNVERIFIED')
       }
     }
@@ -1802,7 +2042,7 @@ async function runExportBatch(manifest, options = {}) {
       notes.push(`CHAT_MESSAGE_LIMIT: в части чатов сохранены только самые новые ${chatLimit} сообщений; документ ограничен.`)
     }
     if (chats.some(chat => chat && chat.code === 'EMPTY_CONFIRMED')) {
-      notes.push('EMPTY_CONFIRMED: ' + MM_EMPTY_NOTE)
+      notes.push('EMPTY_CONFIRMED: подтверждённо пустые окна записаны пустыми файлами с шапкой и диапазоном.')
     }
     if (chats.some(chat => chat && chat.code === TG_EMPTY_DEACTIVATED_CODE)) {
       notes.push(TG_EMPTY_DEACTIVATED_CODE + ': ' + TG_EMPTY_NOTE)
@@ -1834,7 +2074,7 @@ async function runExport(manifest, options = {}) {
 }
 
 // --- режим --probe: проверка соединения без выгрузки ---
-// Печатает ровно один JSON в stdout: { ok, service, tools, identity?, code?, message? }.
+// Печатает ровно один JSON в stdout: { ok, service, tools, user?, code?, message? }.
 // Секреты из env коннектора редактируются клиентом (client.redact).
 async function probeMode(argv, deps = {}) {
   const stdout = deps.stdout || process.stdout
@@ -1900,9 +2140,10 @@ async function probeMode(argv, deps = {}) {
   }
 
   // Яндекс проверяется только с токеном: без него коннектор не запускаем.
+  // Mattermost проверяется и без токена — коннектор возьмёт своё хранилище.
   let probeEntry = entry
-  if (service === 'ydx') {
-    const prepared = connectorEnv(service, entry, takeYdxToken())
+  if (service === 'ydx' || service === 'mm') {
+    const prepared = connectorEnv(service, entry, takeYdxToken(), takeMmToken())
     if (!prepared.ok) {
       const payload = { ok: false, service, tools: [], code: prepared.code, message: prepared.message }
       write(payload)
@@ -1954,7 +2195,7 @@ async function probeMode(argv, deps = {}) {
     service,
     tools: Array.isArray(verdict.tools) ? verdict.tools : []
   }
-  if (verdict.identity !== undefined) payload.identity = verdict.identity
+  if (verdict.user !== undefined) payload.user = verdict.user
   if (devTrustBypass) payload.trustSkipped = 'CHATHUB_DEV_EXPORT_OK'
   if (!payload.ok) {
     payload.code = safe(typeof verdict.code === 'string' && verdict.code ? verdict.code : 'PROBE_FAILED')
@@ -2103,6 +2344,8 @@ async function main(argv = [], deps = {}) {
         return !!entry && verifyEntryTrust(entry, 'ydx').ok
       })()
     const ydxToken = services.has('ydx') && ydxTrusted ? takeYdxToken() : null
+    // Mattermost: токен необязателен, но если main его передал — подмешиваем.
+    const mmToken = services.has('mm') ? takeMmToken() : null
     for (const service of services) {
       const entry = registry.connectors[service]
       if (!entry || typeof adapters[service] !== 'function') continue
@@ -2113,11 +2356,15 @@ async function main(argv = [], deps = {}) {
           if (!devAcceptanceMode()) {
             log({ event: 'connector_untrusted', service, code: trust.code })
             continue
+          } else {
+            log({ event: 'connector_trust_bypassed', service, code: trust.code })
           }
-          log({ event: 'connector_trust_bypassed', service, code: trust.code })
         }
       }
-      const prepared = connectorEnv(service, entry, ydxToken)
+      // MM-токен уже изъят из env моста: передаём его явно, иначе
+      // connectorEnv получит только три аргумента и клиент останется без
+      // MMCHAT_TOKEN. Тот же токен уходит в runExport для ленивых клиентов.
+      const prepared = connectorEnv(service, entry, ydxToken, mmToken)
       // ydx без токена: клиента нет, чат получит TOKEN_MISSING от runExport.
       if (!prepared.ok) continue
       clients[service] = makeClient({
@@ -2140,6 +2387,7 @@ async function main(argv = [], deps = {}) {
         timeoutMs: args.timeout,
         clients,
         ydxToken,
+        mmToken,
         log,
         createClient: deps.createClient,
         writeFile: deps.writeFile

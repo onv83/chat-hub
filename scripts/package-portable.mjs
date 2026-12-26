@@ -41,8 +41,8 @@ async function ensureElectronRuntime() {
 const launcherPath = await ensureBrandedLauncher({ resolveElectron: () => ensureElectronRuntime() })
 
 const appFiles = [
-  'package.json', 'main.js', 'preload.js', 'app-delivery-check.js', 'renderer.js', 'renderer-core', 'styles.css', 'index.html',
-  'guest-notification-policy.js', 'mcp-export', 'build', 'LICENSE', 'NOTICE', 'README.md'
+  'package.json', 'main.js', 'preload.js', 'app-delivery-check.js', 'send-api.js', 'renderer.js', 'renderer-core', 'styles.css', 'index.html',
+  'guest-notification-policy.js', 'service-proxy.js', 'cdp-session.js', 'mcp-export', 'build', 'LICENSE', 'NOTICE', 'README.md'
 ]
 // renderer-core копируется каталогом: webview-lifecycle.js (P2-16) и
 // guest-scripts.js попадают в поставку тем же правилом, что

@@ -13,17 +13,35 @@
 // Вердикт выгрузки: короткий ответ на вопрос «выгрузилось или нет» до того, как
 // пользователь начнёт читать длинный отчёт. Классификация кодов:
 //   error   — статус error или частичное чтение источника (TG_READ_FAILED,
-//             YDX_TEXT_MISSING): красный вердикт, чат попадает в повтор;
-//   warning — чтение прервано без сбоя (TG_NO_PROGRESS, TG_ID_VERSION_CONFLICT,
-//             SOURCE_PARTIAL): жёлтый вердикт, чат тоже попадает в повтор;
+//             YDX_TEXT_MISSING, жёсткие MAX_*): красный вердикт, чат попадает
+//             в повтор;
+//   warning — чтение прервано без сбоя (TG_NO_PROGRESS, TG_CHAT_DEADLINE,
+//             TG_ID_VERSION_CONFLICT, SOURCE_PARTIAL, MAX_CHAT_TIMEOUT и
+//             другие сбои/обрывы MAX): жёлтый вердикт, чат тоже в повторе;
 //   info    — лимит сообщений пользователя и proof-пометки (CHAT_MESSAGE_LIMIT,
 //             TG_MESSAGE_LIMIT, MAX_*_UNPROVEN, EOF_UNCONFIRMED и подобные):
 //             цвет вердикта не меняют и в повтор не попадают.
 // ---------------------------------------------------------------------------
+// MAX: служебные пометки о способе чтения/слияния не делают чат проблемным.
+const MAX_INFO_CODES = new Set([
+  'MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN',
+  'MAX_LIVE_VIEW_MERGED', 'MAX_LIVE_VIEW_FALLBACK',
+  'MAX_JOURNAL_NOT_PERSISTED', 'MAX_AFTER_CUTOFF_EXCLUDED',
+  'MAX_CANCELLED'
+])
+// Жёсткие отказы MAX: повтор имеет смысл, но префикс при них — не успех.
+const MAX_ERROR_CODES = new Set([
+  'MAX_HOST_FAILED', 'MAX_COLLECT_FAILED', 'MAX_VIEW_MISSING', 'MAX_SESSION_LOST',
+  'MAX_REQUEST_INVALID', 'MAX_WIRE_INVALID', 'MAX_WIRE_SEQUENCE', 'MAX_RUN_MISMATCH',
+  'MAX_IDENTITY_CHANGED', 'MAX_CUTOFF_REQUIRED', 'MAX_PREVIOUS_GUEST_PENDING',
+  'CHAT_NOT_FOUND', 'MULTIPLE_CHATS', 'SWITCH_TIMEOUT', 'HISTORY_ROOT_MISSING', 'MALFORMED_DOM'
+])
 function mcpProblemSeverity(code) {
   const value = code === null || code === undefined ? '' : String(code)
   if (value === 'TG_READ_FAILED' || value === 'YDX_TEXT_MISSING') return 'error'
-  if (value === 'TG_NO_PROGRESS' || value === 'TG_ID_VERSION_CONFLICT' || value === 'SOURCE_PARTIAL') return 'warning'
+  if (value === 'TG_NO_PROGRESS' || value === 'TG_CHAT_DEADLINE' || value === 'TG_ID_VERSION_CONFLICT' || value === 'SOURCE_PARTIAL') return 'warning'
+  if (MAX_ERROR_CODES.has(value)) return 'error'
+  if (value.startsWith('MAX_')) return MAX_INFO_CODES.has(value) ? 'info' : 'warning'
   return 'info'
 }
 
@@ -37,6 +55,7 @@ function mcpReportProblemChats(report) {
     const code = chat.code === null || chat.code === undefined ? '' : String(chat.code)
     let severity = mcpProblemSeverity(code)
     if (chat.status === 'error') severity = 'error'
+    else if (chat.status === 'partial' && severity === 'info') severity = 'warning'
     if (severity === 'info') continue
     entries.push({
       pinId: chat.pinId === null || chat.pinId === undefined ? '' : String(chat.pinId),
@@ -124,9 +143,19 @@ function mcpChatHasDepthUndated(chat) {
   return Array.isArray(chat.reasons) && chat.reasons.includes('DEPTH_UNDATED')
 }
 
-// Дни глубины: отчёт моста несёт depthDays, старые/синтетические отчёты —
-// только depth.days у чатов. Разные значения в одном прогоне не схлопываем.
+// Дни глубины: карточка чата обязана показывать depth_days фактически
+// записанного файла, а не текущие настройки (они могли измениться после
+// запуска или прийти из предыдущего отчёта). Старые/синтетические отчёты без
+// depthDays у файлов падают обратно на report.depthDays и depth.days чатов.
 function mcpReportDepthDays(report) {
+  const files = report && Array.isArray(report.files) ? report.files : []
+  const fileValues = []
+  for (const file of files) {
+    const value = file && Number.isInteger(file.depthDays) ? file.depthDays : null
+    if (value && value >= 1 && value <= 30 && !fileValues.includes(value)) fileValues.push(value)
+  }
+  // Один прогон пишет файлы с одной глубиной; разные значения не схлопываем.
+  if (fileValues.length === 1) return fileValues[0]
   if (Number.isInteger(report && report.depthDays) && report.depthDays >= 1 && report.depthDays <= 30) return report.depthDays
   const chats = report && Array.isArray(report.chats) ? report.chats : []
   const values = []
@@ -472,6 +501,7 @@ function mcpChatReasonText(chat) {
   }
   if (code === 'CHAT_NOT_FOUND') return 'не найден среди избранных чатов'
   if (code === 'TG_VIEW_NOT_READY') return 'вкладка Telegram не загрузилась — откройте её и повторите выгрузку'
+  if (code === 'TG_ACTIVE_VIEW_BLOCKED') return 'чат открыт на экране — выгрузка не прокручивает открытое представление; переключитесь на другой чат и повторите'
   if (code === 'TG_VIEW_MISSING') return 'нет вкладки Telegram — добавьте сервис в настройках'
   if (code === 'TG_VIEW_FROZEN') return 'вкладка Telegram не отвечает — перезагрузите её и повторите выгрузку'
   if (code === 'TG_CLICK_UNSUPPORTED') return 'эта сборка ChatHub не умеет нажимать строку Telegram — нужна полная сборка'
@@ -480,6 +510,15 @@ function mcpChatReasonText(chat) {
   if (code === 'MULTIPLE_CHATS') return 'несколько избранных чатов с таким названием'
   if (code === 'TOKEN_MISSING') return 'нет токена Яндекса в Windows SecretStore'
   if (code === 'no_messages') return 'нет сообщений за период'
+  // Пропущенный чат без причины читается как «нечего выгружать». Причина из
+  // отчёта источника (коды уже отфильтрованы мостом) называет, почему истории
+  // нет: MAX_WINDOW_UNAVAILABLE, MAX_CHAT_TIMEOUT и т.п.
+  if (code === 'HISTORY_UNCONFIRMED') {
+    const reasons = Array.isArray(chat && chat.reasons)
+      ? chat.reasons.filter(item => typeof item === 'string' && /^[A-Z0-9_]{2,64}$/.test(item))
+      : []
+    return 'полнота истории не подтверждена' + (reasons.length ? ': ' + reasons.join(', ') : '')
+  }
   if (code === 'bad_project') return 'не задан проект'
   if (code === 'adapter_missing') return 'нет адаптера сервиса'
   return ''

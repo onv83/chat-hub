@@ -40,14 +40,14 @@ function fixture(t, initial, backup, faults = {}) {
   const shellFrame = { url: pathToFileURL(path.join(root, 'index.html')).href }
   const shellSender = { getType: () => 'window', getURL: () => shellFrame.url, mainFrame: shellFrame }
   const electron = {
-    app: { commandLine: { appendSwitch() {} }, getPath: () => dir, on() {}, requestSingleInstanceLock: () => true, setAppUserModelId() {}, whenReady: () => ({ then: fn => ready.push(fn) }) },
+    app: { commandLine: { appendSwitch() {} }, getPath: () => dir, on() {}, requestSingleInstanceLock: () => true, setAppUserModelId() {}, whenReady: () => ({ then: fn => { ready.push(fn); return { catch() {} } } }) },
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, nativeTheme: {},
     dialog: { showErrorBox: (...args) => notices.push(args) },
     BrowserWindow: FakeWindow,
     session: { fromPartition: () => ({ setProxy() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} }) }
   }
-  const ctx = vm.createContext({ require: n => n === 'electron' ? electron : n === 'fs' ? new Proxy(fs, { get: (o, k) => k === 'promises' ? asyncFs : (faults[k] || o[k]) }) : n === 'path' ? path : n === 'url' ? { pathToFileURL } : n === 'os' ? require('os') : n === 'crypto' ? require('crypto') : n === 'child_process' ? childProcessStub : n === './guest-notification-policy' ? require('../guest-notification-policy') : (() => { throw Error(n) })(), process: { env: {}, pid: process.pid, platform: process.platform }, console: { error: (...a) => notices.push(a), warn: (...a) => notices.push(a) }, __dirname: root, setTimeout, clearTimeout })
-  vm.runInContext(source, ctx)
+  const ctx = vm.createContext({ require: n => n === 'electron' ? electron : n === 'fs' ? new Proxy(fs, { get: (o, k) => k === 'promises' ? asyncFs : (faults[k] || o[k]) }) : n === 'path' ? path : n === 'url' ? { pathToFileURL } : n === 'os' ? require('os') : n === 'crypto' ? require('crypto') : n === 'child_process' ? childProcessStub : n === './guest-notification-policy' ? require('../guest-notification-policy') : n === './service-proxy' ? require('../service-proxy') : (() => { throw Error(n) })(), process: { env: {}, pid: process.pid, platform: process.platform }, console: { error: (...a) => notices.push(a), warn: (...a) => notices.push(a) }, __dirname: root, setTimeout, clearTimeout })
+  vm.runInContext(source, ctx, { filename: path.join(root, 'main.js') })
   // P3-01: isShellSender требует членства в коллекции shell-окон. Фикстура
   // регистрирует свой webContents так же, как это делает createWindow.
   vm.runInContext('shellContents', ctx).add(shellSender)
@@ -128,6 +128,41 @@ for (const [label, bad] of [['0', 0], ['31', 31], ['1.5', 1.5], ["'7'", '7'], ['
     assert.equal(fs.readFileSync(f.target, 'utf8'), good)
   })
 }
+
+test('MCP config bounds: границы принимаются, выход за диапазон и чужой тип отклоняются', async t => {
+  for (const [key, valid] of [['mcpExportChatMessageLimit', [10, 1000]], ['mcpTgPeerReadyMs', [1000, 120000]]]) {
+    for (const value of valid) {
+      const f = fixture(t, good)
+      assert.equal(await f.save({ ...f.get(), [key]: value }), true, key + '=' + value)
+      assert.equal(f.get()[key], value)
+    }
+  }
+  const invalid = {
+    mcpExportChatMessageLimit: [9, 1001, 10.5, '200', null, true],
+    mcpTgPeerReadyMs: [999, 120001, 1000.5, '25000', null, true]
+  }
+  for (const [key, values] of Object.entries(invalid)) {
+    for (const bad of values) {
+      const f = fixture(t, good)
+      const before = fs.readFileSync(f.target, 'utf8')
+      await assert.rejects(f.save({ ...f.get(), [key]: bad }), /Некорректный формат настроек/)
+      assert.equal(fs.readFileSync(f.target, 'utf8'), before)
+    }
+  }
+})
+
+test('MCP config bounds: старые значения мигрируют без объявления конфига повреждённым', async t => {
+  const legacy = JSON.stringify({
+    services: [],
+    pinned: [],
+    mcpExportChatMessageLimit: 5000,
+    mcpTgPeerReadyMs: '25000'
+  })
+  const f = fixture(t, legacy)
+  assert.equal(f.get().mcpExportChatMessageLimit, 1000, 'число за верхней границей прижато')
+  assert.equal(f.get().mcpTgPeerReadyMs, 25000, 'нечисло удалено, действует default')
+  assert.equal(await f.save({ ...f.get(), mcpExportChatMessageLimit: 10 }), true, 'мигрированный конфиг сохраняется')
+})
 
 test('mcpExportAll: true и false принимаются и сохраняются', async t => {
   for (const value of [true, false]) {
@@ -504,7 +539,7 @@ test('missing primary recovers good backup; new profile can save', async t => {
   assert.ok(Array.isArray(JSON.parse(fs.readFileSync(fresh.target, 'utf8')).services))
 })
 test('unknown nested fields survive migration and save; backup holds exact previous bytes', async t => {
-  const initial = JSON.stringify({ services: [{ id: 'mm', url: 'https://example.test', custom: { a: 1 } }], pinned: [{ id: 'p1', serviceId: 'mm', url: 'https://example.test/chat', extra: [2] }], future: { nested: ['keep'] }, columnCss: { custom: 'body{}' }, windowState: { width: 1000, height: 800 } })
+  const initial = JSON.stringify({ services: [{ id: 'mm', url: 'https://example.test', partition: 'persist:mm', custom: { a: 1 } }], pinned: [{ id: 'p1', serviceId: 'mm', url: 'https://example.test/chat', extra: [2] }], future: { nested: ['keep'] }, columnCss: { custom: 'body{}' }, windowState: { width: 1000, height: 800 } })
   const f = fixture(t, initial)
   assert.equal(await f.save({ theme: 'light', windowState: null }), true)
   const saved = JSON.parse(fs.readFileSync(f.target, 'utf8'))

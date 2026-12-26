@@ -90,7 +90,7 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
       commandLine: { appendSwitch() {} }, getPath: () => dir,
       on: (name, fn) => appEvents.set(name, [...(appEvents.get(name) || []), fn]),
       requestSingleInstanceLock: () => true, setAppUserModelId() {},
-      whenReady: () => ({ then: fn => ready.push(fn) }),
+      whenReady: () => ({ then: fn => { ready.push(fn); return { catch() {} } } }),
       getAppMetrics: () => { metricsState.reads++; return typeof metricsState.value === 'function' ? metricsState.value() : metricsState.value }
     },
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
@@ -101,7 +101,7 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
     webContents: { getAllWebContents: () => contentsList.slice(), fromId: id => contentsList.find(c => c.wcId === id) || null }
   }
   const ctx = vm.createContext({
-    require: n => n === 'electron' ? electron : n === 'fs' ? new Proxy(fs, { get: (o, k) => faults[k] || o[k] }) : n === 'path' ? path : n === 'url' ? { pathToFileURL } : n === 'os' ? require('os') : n === 'crypto' ? require('crypto') : n === 'child_process' ? childProcessStub : n === './guest-notification-policy' ? require('../guest-notification-policy') : (() => { throw Error(n) })(),
+    require: n => n === 'electron' ? electron : n === 'fs' ? new Proxy(fs, { get: (o, k) => faults[k] || o[k] }) : n === 'path' ? path : n === 'url' ? { pathToFileURL } : n === 'os' ? require('os') : n === 'crypto' ? require('crypto') : n === 'child_process' ? childProcessStub : n === './guest-notification-policy' ? require('../guest-notification-policy') : n === './service-proxy' ? require('../service-proxy') : (() => { throw Error(n) })(),
     process: { env: {}, pid: process.pid, platform: process.platform },
     console: { error: (...a) => notices.push(a), warn: (...a) => notices.push(a) },
     URL,
@@ -109,7 +109,7 @@ function fixture(t, initial, backup, faults = {}, opts = {}) {
     setTimeout: fn => timers.push(fn),
     clearTimeout() {}
   })
-  vm.runInContext(source, ctx)
+  vm.runInContext(source, ctx, { filename: path.join(root, 'main.js') })
   // P3-01: isShellSender проверяет членство в коллекции shell-окон: фикстура
   // регистрирует свой webContents так же, как это делает createWindow.
   vm.runInContext('shellContents', ctx).add(shellSender)
@@ -354,9 +354,10 @@ test('main removes trusted-input IPC and keeps config theme focus diagnostics an
     'app:delivery-check', 'app:version', 'config:get', 'config:path', 'config:save',
     'diagnostics:telemost-connection', 'favorites:export', 'mcp:cancel', 'mcp:choose-dir',
     'mcp:connector-connect', 'mcp:connector-install', 'mcp:connector-status',
+    'mcp:connector-token-clear', 'mcp:connector-token-set', 'mcp:connector-token-status',
     'mcp:export', 'mcp:export-plan', 'mcp:export-settings', 'mcp:export-status',
     'mcp:open-dir', 'mcp:prefetch-progress', 'mcp:probe', 'mcp:qa-tg-plan',
-    'service-memory:metrics', 'theme:set-source', 'webview:register', 'win:focused'
+    'send-api:cdp-click', 'send-api:fill-dialog', 'send-api:result', 'send-api:set-file-input', 'service-memory:metrics', 'service:notices', 'service:retry-load', 'theme:set-source', 'webview:register', 'win:focused'
   ])
 })
 
@@ -763,15 +764,16 @@ test('preload removes trusted input and retains every non-input method including
     } : (() => { throw Error(n) })(),
     console: { error() {} }
   })
-  vm.runInContext(preloadSource, ctx)
+  vm.runInContext(preloadSource, ctx, { filename: path.join(root, 'preload.js') })
   assert.equal(exposedName, 'hub')
   assert.deepEqual(Object.keys(exposedApi).sort(), [
-    'configPath', 'deliveryCheck', 'favoritesExport', 'getConfig', 'getServiceMemoryMetrics', 'getVersion', 'isWinFocused',
+    'configPath', 'deliveryCheck', 'favoritesExport', 'getConfig', 'getServiceMemoryMetrics', 'getServiceNotices', 'getVersion', 'isWinFocused',
     'mcpCancel', 'mcpChooseDir', 'mcpConnectorConnect', 'mcpConnectorInstall',
-    'mcpConnectorStatus', 'mcpExport', 'mcpExportPlan', 'mcpExportStatus',
+    'mcpConnectorStatus', 'mcpConnectorTokenClear', 'mcpConnectorTokenSet', 'mcpConnectorTokenStatus',
+    'mcpExport', 'mcpExportPlan', 'mcpExportStatus',
     'mcpOpenDir', 'mcpPrefetchProgress', 'mcpProbe', 'mcpQaTgPlan', 'mcpSaveExportSettings',
-    'onMcpProgress', 'onOpenService', 'registerWebviewInstance',
-    'reportTelemostConnection', 'saveConfig', 'setThemeSource'
+    'onMcpProgress', 'onOpenService', 'onSendApiRequest', 'onServiceNotice', 'onServiceRecover', 'registerWebviewInstance',
+    'reportTelemostConnection', 'retryServiceLoad', 'saveConfig', 'sendApiCdpClick', 'sendApiFillDialog', 'sendApiResult', 'sendApiSetFileInput', 'setThemeSource'
   ])
   assert.equal(typeof exposedApi.getServiceMemoryMetrics, 'function')
   assert.equal(exposedApi.getServiceMemoryMetrics.length, 0)

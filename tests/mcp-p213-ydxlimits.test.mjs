@@ -184,8 +184,10 @@ test('P2-13 ydx: полный путь без исчерпания бюджет�
   assert.equal(result.snapshot.proven, false)
   assert.deepEqual(Object.keys(result).sort(), [
     'acquisition', 'counts', 'coverage', 'dimensions', 'eof', 'messages',
-    'reason', 'reasons', 'snapshot', 'warnings'
+    'reason', 'reasons', 'snapshot', 'sourceExhausted', 'warnings', 'windowReadComplete'
   ])
+  assert.equal(result.sourceExhausted, true, 'курсорная пагинация дочитана до конца')
+  assert.equal(result.windowReadComplete, true, 'непустое окно прочитано целиком')
   assert.ok(result.reasons.includes('EOF_UNPROVEN'))
 })
 
@@ -308,6 +310,120 @@ test('P2-13 bridge: частичный Телемост не помечаетс�
   assert.ok(chat.reasons.includes('RESOURCE_LIMIT'))
   assert.equal(report.complete, false)
   assert.equal(report.truncated, true)
+})
+
+test('P2-13 bridge: Телемост 72 в окне, лимит 60 — первичные поля лимита при ресурсной остановке', async t => {
+  const dir = tempDir(t)
+  const DAY = 24 * 60 * 60 * 1000
+  const inWindow = Array.from({ length: 72 }, (_, index) => ydxItem(2000 + index, CUTOFF_MS - (index + 1) * 60000))
+  const old = Array.from({ length: 48 }, (_, index) => ydxItem(5000 + index, CUTOFF_MS - 31 * DAY - index * 60000))
+  const all = inWindow.concat(old)
+  const pages = [
+    page(all.slice(0, 50), 'p213-1'),
+    page(all.slice(50, 100), 'p213-2'),
+    page(all.slice(100), null)
+  ]
+  let pageCalls = 0
+  const client = {
+    async request(method, params) {
+      assert.equal(method, 'tools/call')
+      if (params.name === 'favorite_chats_list') {
+        return { structuredContent: { chats: [{ chat_id: CHAT_ID, title: TITLE }] } }
+      }
+      if (params.name === 'favorite_chat_messages_list') {
+        pageCalls += 1
+        const selected = params.arguments.cursor
+          ? pages[Number(String(params.arguments.cursor).replace('p213-', ''))]
+          : pages[0]
+        return { structuredContent: selected }
+      }
+      throw new Error('unexpected tool')
+    },
+    async close() {}
+  }
+  const manifest = ydxManifest(dir, 60)
+  manifest.depthDays = 30
+  const report = await bridgeMain.runExport(manifest, {
+    adapters: { ydx },
+    chatMessageLimit: 60,
+    now: new Date(CUTOFF_MS),
+    registry: {
+      version: 1,
+      connectors: {
+        ydx: {
+          mode: 'existing', command: process.execPath, args: [], env: {},
+          tools: ['favorite_chats_list', 'favorite_chat_messages_list']
+        }
+      }
+    },
+    createClient: () => client,
+    ydxToken: 'p213-test-token'
+  })
+  const chat = report.chats.find(item => item.service === 'ydx')
+  assert.equal(pageCalls, 3, 'бюджет 120 сообщений: три страницы')
+  assert.equal(chat.count, 60)
+  assert.equal(chat.status, 'ok')
+  assert.equal(chat.code, 'CHAT_MESSAGE_LIMIT')
+  assert.equal(chat.limited, true)
+  assert.equal(chat.messageLimit, 60)
+  assert.equal(chat.omitted, 12, '72 сообщения окна минус 60 сохранённых')
+  assert.equal(chat.coverage, 'truncated')
+  assert.equal(chat.complete, false)
+  assert.ok(chat.reasons.includes('RESOURCE_LIMIT'), 'ресурсная остановка остаётся отдельной причиной')
+  assert.ok(chat.reasons.includes('SOURCE_PARTIAL'))
+  assert.ok(chat.reasons.includes('CHAT_MESSAGE_LIMIT'))
+})
+
+test('P2-13 bridge: Телемост 92 в окне, лимит 60 — omitted без ресурсной остановки', async t => {
+  const dir = tempDir(t)
+  const DAY = 24 * 60 * 60 * 1000
+  const inWindow = Array.from({ length: 92 }, (_, index) => ydxItem(3000 + index, CUTOFF_MS - (index + 1) * 60000))
+  const old = Array.from({ length: 13 }, (_, index) => ydxItem(6000 + index, CUTOFF_MS - 31 * DAY - index * 60000))
+  const all = inWindow.concat(old)
+  const pages = [
+    page(all.slice(0, 50), 'p213-1'),
+    page(all.slice(50, 100), 'p213-2'),
+    page(all.slice(100), null)
+  ]
+  const client = {
+    async request(method, params) {
+      assert.equal(method, 'tools/call')
+      if (params.name === 'favorite_chats_list') {
+        return { structuredContent: { chats: [{ chat_id: CHAT_ID, title: TITLE }] } }
+      }
+      const selected = params.arguments.cursor
+        ? pages[Number(String(params.arguments.cursor).replace('p213-', ''))]
+        : pages[0]
+      return { structuredContent: selected }
+    },
+    async close() {}
+  }
+  const manifest = ydxManifest(dir, 60)
+  manifest.depthDays = 30
+  const report = await bridgeMain.runExport(manifest, {
+    adapters: { ydx },
+    chatMessageLimit: 60,
+    now: new Date(CUTOFF_MS),
+    registry: {
+      version: 1,
+      connectors: {
+        ydx: {
+          mode: 'existing', command: process.execPath, args: [], env: {},
+          tools: ['favorite_chats_list', 'favorite_chat_messages_list']
+        }
+      }
+    },
+    createClient: () => client,
+    ydxToken: 'p213-test-token'
+  })
+  const chat = report.chats.find(item => item.service === 'ydx')
+  assert.equal(chat.count, 60)
+  assert.equal(chat.code, 'CHAT_MESSAGE_LIMIT')
+  assert.equal(chat.limited, true)
+  assert.equal(chat.messageLimit, 60)
+  assert.equal(chat.omitted, 32, '92 сообщения окна минус 60 сохранённых')
+  assert.equal(chat.reasons.includes('RESOURCE_LIMIT'), false, 'лента дочитана, ресурсный лимит не сработал')
+  assert.ok(chat.reasons.includes('CHAT_MESSAGE_LIMIT'))
 })
 
 test('P2-13 bridge: вложение в MD помечено отдельно, время — местное со смещением', async t => {

@@ -279,6 +279,9 @@ test('P2-09 CSS probe: ensurePinView for many views creates one shared timer', (
     setInterval(fn) { const id = ++seq; intervals.set(id, fn); return id }, clearInterval() {},
     enqueueLoad() {},
     applyColumnTweaks() {},
+    pinFirstFrameGateNeeded() { return false },
+    holdPinFirstFrame() {},
+    ensureCssProbe() { return undefined },
     captureSvcIcon() {},
     // Фабрика webview в этом тесте не проверяется: важен один общий таймер
     // CSS-наблюдателя на 20 представлений избранного.
@@ -374,7 +377,14 @@ function columnHarness() {
   const view = {
     isConnected: true,
     __chatHubNavigationEpoch: 0,
-    executeJavaScript(code) { calls.push(code); return Promise.resolve(true) },
+    __chatHubDomReady: true,
+    executeJavaScript(code) {
+      calls.push(code)
+      const match = /\)\(("(?:[^"\\]|\\.)*")\)\s*$/.exec(code)
+      let cssLength = 0
+      try { cssLength = String(JSON.parse(match[1])).length } catch (e) { cssLength = 0 }
+      return Promise.resolve(JSON.stringify({ ok: true, rules: 3, css: cssLength, leaks: 0, pendingHides: 0, wildcard: false, generation: 1 }))
+    },
     getURL: () => 'https://telemost.yandex.ru/chats/x',
     setZoomFactor() {}
   }
@@ -387,12 +397,13 @@ function columnHarness() {
     document: { querySelector: () => null },
     getChatNameFor: async () => '',
     pinMatches: () => false,
+    releasePinFirstFrame() {},
     saveConfig: async () => {},
     shouldAutoRenameTitle: () => false,
     isUsernameFallbackName: () => false,
     __chatHubApplyCss(css) { return true }
   })
-  for (const name of ['ydxHideCssFor', 'columnCssForService', 'applyColumnTweaks']) vm.runInContext(extract(name), ctx)
+  for (const name of ['ydxHideCssFor', 'columnCssForService', 'parseCssConfirmation', 'cssConfirmationOk', 'applyColumnTweaks']) vm.runInContext(extract(name), ctx)
   return { ctx, view, pin, calls, timers }
 }
 

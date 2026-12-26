@@ -28,7 +28,7 @@ function sandbox(names, extra = {}) {
 const PIN_MAPS = ['liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'lastMsgAt', 'lastMsgDayOnly',
   'lastMsgSource', 'lastMsgText', 'lastMsgPreview', 'msgAuth', 'tgPeerOf', 'tgIdentityKeys',
   'pinAvatars', 'unreadBaseC', 'unreadBaseM', 'unreadTotals', 'unreadTotalsAt', 'unreadDots',
-  'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle']
+  'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle', 'maxRemoteTitlePath']
 
 function fixture({ textCache = true } = {}) {
   const services = [{ id: 'mm', name: 'Mattermost', url: 'https://mm.test/' }, { id: 'tg', name: 'Telegram', url: 'https://tg.test/' }]

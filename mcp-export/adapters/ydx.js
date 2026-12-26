@@ -219,11 +219,23 @@ async function allHistory(target, ctx) {
   let excludedAfterCutoff = 0
   let duplicates = 0
   let status = 'unknown'
+  // Курсорная пагинация дочитана до конца без лимита/ошибки. Порядок выдачи
+  // Телемоста не подтверждён, но прочитаны все страницы: вместе с фильтром
+  // глубины моста это доказывает пустое окно, а не «источник не подтвердил».
+  let sourceExhausted = false
   let chatId = null
   // Окно лучших кандидатов: храним не больше пользовательского лимита, даже
   // если источник отдаёт страницы быстрее, чем мы успеваем их разобрать.
   let windowMessages = []
   let budgetStopped = false
+  // Сколько сообщений внутри окна глубины отброшено окном кандидатов из-за
+  // пользовательского лимита. Это не бюджет чтения: RESOURCE_* остаётся
+  // отдельной причиной, а omitted нужен мосту для первичных полей лимита.
+  let omittedInWindow = 0
+  // Нижняя граница окна уже встречалась в выдаче (страница без сообщений
+  // окна). Если бюджет оборвал чтение раньше, точное omitted не объявляем:
+  // непрочитанные страницы ещё могут содержать сообщения окна.
+  let windowBoundarySeen = false
   // No verified source-specific proof provider exists in this adapter yet.
   // Plain context assertions and remote cursor/EOF fields never prove EOF.
   // Контракт пагинации Телемоста не подтверждает ни порядок выдачи, ни EOF,
@@ -242,6 +254,7 @@ async function allHistory(target, ctx) {
     positiveLimit(limits.maxPages, MAX_RESOURCE_PAGES) || MAX_RESOURCE_PAGES,
     Math.max(1, retainLimit + 2)
   )
+  const depthStartMs = Number.isFinite(ctx.windowStartMs) ? ctx.windowStartMs : null
   const maxBytes = positiveLimit(limits.maxBytes, MAX_RESOURCE_BYTES) || MAX_RESOURCE_BYTES
   const timeoutMs = positiveLimit(limits.timeoutMs, 120000) || DEFAULT_REQUEST_TIMEOUT_MS
   const deadlineMs = positiveLimit(limits.deadlineMs, 120000) || DEFAULT_DEADLINE_MS
@@ -258,9 +271,22 @@ async function allHistory(target, ctx) {
   function windowEntries(messages) {
     return messages.map(message => ({ message, time: timestampMs(message.timestamp) }))
   }
+  function withinWindow(message) {
+    if (depthStartMs === null) return true
+    const time = timestampMs(message && message.timestamp)
+    // Undated сообщения мост сохраняет хвостом окна, поэтому лимит тоже мог
+    // их отбросить: считаем их входящими в окно.
+    return !Number.isFinite(time) || time >= depthStartMs
+  }
   function mergeWindow(entries) {
     const merged = windowEntries(windowMessages).concat(entries)
-    windowMessages = buildChatWindow(merged, retainLimit).messages
+    let before = 0
+    for (const entry of merged) if (withinWindow(entry.message)) before += 1
+    const next = buildChatWindow(merged, retainLimit)
+    let after = 0
+    for (const message of next.messages) if (withinWindow(message)) after += 1
+    if (before > after) omittedInWindow += before - after
+    windowMessages = next.messages
   }
   async function boundedRequest(tool, args) {
     const remaining = deadlineAt - Date.now()
@@ -289,8 +315,21 @@ async function allHistory(target, ctx) {
     reasons.add('SNAPSHOT_UNPROVEN')
     reasons.add('IDENTITY_UNPROVEN')
     const list = [...reasons]
+    // omitted — только когда прочитана вся лента или достигнута нижняя
+    // граница окна: иначе бюджет мог оборвать чтение внутри окна, и часть
+    // отсечённых сообщений ещё неизвестна.
+    const omitted = (sourceExhausted || windowBoundarySeen) ? omittedInWindow : 0
+    // C-09: курсорная лента дочитана до конца, лимиты/ошибки не вмешивались,
+    // и в окне глубины есть сообщения. Это положительное доказательство
+    // покрытия непустого окна: раньше sourceExhausted использовался мостом
+    // только для пустого окна.
+    const windowReadComplete = sourceExhausted && !budgetStopped && status === 'unknown' &&
+      windowMessages.some(message => withinWindow(message))
     return {
       messages: windowMessages, acquisition: status, coverage: status === 'complete' ? 'full' : 'truncated',
+      sourceExhausted,
+      ...(windowReadComplete ? { windowReadComplete: true } : {}),
+      ...(omitted > 0 ? { omitted } : {}),
       reason: list.join(', ') || undefined, reasons: list,
       eof: { proven: false, method: 'unproven', contractVersion: null },
       snapshot: { proven: false, method: 'unproven' },
@@ -326,6 +365,19 @@ async function allHistory(target, ctx) {
       const messageBudgetHit = page.items.length > remainingMessages
       const items = page.items.slice(0, remainingMessages)
       scanned += items.length
+      // Нижняя граница окна: страница целиком старше окна глубины. Смотрим
+      // всю полученную страницу, а не только обработанный бюджетный срез:
+      // если в непрочитанном остатке страницы есть сообщения окна, граница
+      // ещё не доказана. До границы omitted мог быть неполным, после —
+      // бюджетная остановка уже не скрывает число отсечённых.
+      if (depthStartMs !== null && !windowBoundarySeen && page.items.length) {
+        let relevant = false
+        for (const item of page.items) {
+          const ms = timestampMs(timestampOf(item))
+          if (!Number.isFinite(ms) || ms >= depthStartMs) { relevant = true; break }
+        }
+        if (!relevant) windowBoundarySeen = true
+      }
       let progress = false
       const pageEntries = []
       for (const item of items) {
@@ -373,7 +425,7 @@ async function allHistory(target, ctx) {
       if (bytes >= maxBytes) { budgetStop('RESOURCE_BYTE_LIMIT'); break }
       if (Date.now() >= deadlineAt) { budgetStop('RESOURCE_TIME_LIMIT'); break }
       const next = page.next_cursor
-      if (next === undefined || next === null || next === '') break
+      if (next === undefined || next === null || next === '') { sourceExhausted = true; break }
       stalledPages = progress ? 0 : stalledPages + 1
       if (stalledPages >= 32) { status = 'partial'; reasons.add('NO_PROGRESS'); break }
       if (typeof next !== 'string') throw fail('MALFORMED_RESPONSE', 'MALFORMED_RESPONSE')

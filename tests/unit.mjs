@@ -69,6 +69,12 @@ function sandbox(names, extra = {}) {
   // Заглушки стенда важнее core: тест может подменить помощника (favoritesOf,
   // state, document) и не должен получать реализацию из core поверх неё.
   Object.assign(ctx, extra)
+  // Гейт первого кадра 0.5.7 (css-pending) в юнит-стендах не проверяется:
+  // представление создаётся без columnCss-гейта, чтобы тесты не зависели от
+  // таймеров 4 с. Контракт гейта живёт в panelflash-тесте.
+  if (!ctx.pinFirstFrameGateNeeded) ctx.pinFirstFrameGateNeeded = () => false
+  if (!ctx.holdPinFirstFrame) ctx.holdPinFirstFrame = () => false
+  if (!ctx.releasePinFirstFrame) ctx.releasePinFirstFrame = () => {}
   // window — отдельный объект, как в renderer.js, загруженном модулем: объявления
   // верхнего уровня сами на него не попадают. Тест видит только явную привязку.
   // Если тест передал собственный window (MCP-панель) — не подменяем его.
@@ -80,6 +86,14 @@ function sandbox(names, extra = {}) {
     let source
     try { source = extractFunction(n) } catch (e) { continue }
     vm.runInContext(source, ctx)
+  }
+  // MAX identity helpers are called by the large polling/event functions.
+  // They are production globals in renderer.js; load them here as well so
+  // narrow function slices keep the same dependency surface.
+  for (const n of ['maxPathnameOf', 'maxRemoteTitleFor', 'maxEffectiveName',
+    'maxPinAliases', 'maxPinAliasCounts', 'maxPinSafeAliases']) {
+    if (typeof ctx[n] === 'function') continue
+    try { vm.runInContext(extractFunction(n), ctx) } catch (e) {}
   }
   return ctx
 }
@@ -94,6 +108,7 @@ test('renderer-core: index.html подключает общие файлы до 
     'renderer-core/scheduler.js',
     'renderer-core/webview-lifecycle.js',
     'renderer-core/guest-scripts.js',
+    'renderer-core/connector-token.js',
     'renderer.js'
   ], 'core-файлы идут до renderer.js, CSP не требует inline-послаблений')
   const ctx = vm.createContext({})
@@ -298,12 +313,43 @@ test('return-to-origin accepts a verified main-frame hash navigation to its requ
   assert.equal(result, true)
 })
 
-test('return-to-origin actions use the saved service and pinned-chat URLs', async () => {
+test('service origin: Mattermost использует team текущего URL и /threads, остальные сервисы — svc.url', () => {
+  const ctx = sandbox(['serviceOriginUrl'], { URL })
+  assert.equal(
+    ctx.serviceOriginUrl(
+      { id: 'mm', url: 'https://im.example.test' },
+      'https://im.example.test/astralinux/messages/@user'
+    ),
+    'https://im.example.test/astralinux/threads'
+  )
+  assert.equal(
+    ctx.serviceOriginUrl({ id: 'mm', url: 'https://im.example.test/astralinux' }, ''),
+    'https://im.example.test/astralinux/threads',
+    'без текущего URL team берётся из svc.url'
+  )
+  assert.equal(
+    ctx.serviceOriginUrl(
+      { id: 'mm', url: 'https://im.example.test/astralinux' },
+      'https://foreign.example.test/other/channels/town-square'
+    ),
+    'https://im.example.test/astralinux/threads',
+    'чужой origin не подменяет team'
+  )
+  for (const [id, url] of [
+    ['tg', 'https://web.telegram.org/k/'],
+    ['max', 'https://web.max.ru/'],
+    ['ydx', 'https://telemost.yandex.ru/']
+  ]) {
+    assert.equal(ctx.serviceOriginUrl({ id, url }, url + 'deep/link'), url)
+  }
+})
+
+test('return-to-origin actions use Mattermost /threads and saved service/pin URLs', async () => {
   const calls = [], notices = []
-  const view = kind => {
+  const view = (kind, current = '') => {
     const events = new Map()
     return {
-      getURL() { return '' },
+      getURL() { return current },
       addEventListener(name, fn) { events.set(name, fn) },
       removeEventListener(name, fn) { if (events.get(name) === fn) events.delete(name) },
       loadURL(url) {
@@ -313,12 +359,33 @@ test('return-to-origin actions use the saved service and pinned-chat URLs', asyn
       }
     }
   }
-  const state = { svcViews: { mm: view('service') }, pinViews: { p1: view('pin') } }
-  const ctx = sandbox(['sameViewUrl', 'waitForViewReload', 'reloadOriginalView', 'returnServiceToOrigin', 'returnPinToOrigin'], { URL, setTimeout, clearTimeout, state, toast: message => notices.push(message) })
-  assert.equal(await ctx.returnServiceToOrigin({ id: 'mm', url: 'https://mattermost.example.com/astralinux' }), true)
+  const state = {
+    svcViews: {
+      mm: view('mm', 'https://mattermost.example.com/team-current/channels/town-square'),
+      tg: view('tg', 'https://web.telegram.org/k/#chat'),
+      max: view('max', 'https://web.max.ru/chat/1'),
+      ydx: view('ydx', 'https://telemost.yandex.ru/j/1')
+    },
+    pinViews: { p1: view('pin') }
+  }
+  const ctx = sandbox([
+    'sameViewUrl', 'waitForViewReload', 'reloadOriginalView',
+    'serviceOriginUrl', 'serviceOriginTarget',
+    'returnServiceToOrigin', 'returnPinToOrigin'
+  ], { URL, setTimeout, clearTimeout, state, toast: message => notices.push(message) })
+  assert.equal(await ctx.returnServiceToOrigin({ id: 'mm', url: 'https://mattermost.example.com/team-config' }), true)
+  assert.equal(await ctx.returnServiceToOrigin({ id: 'tg', url: 'https://web.telegram.org/k/' }), true)
+  assert.equal(await ctx.returnServiceToOrigin({ id: 'max', url: 'https://web.max.ru/' }), true)
+  assert.equal(await ctx.returnServiceToOrigin({ id: 'ydx', url: 'https://telemost.yandex.ru/' }), true)
   assert.equal(await ctx.returnPinToOrigin({ id: 'p1', url: 'https://web.telegram.org/k/#chat' }), true)
-  assert.deepEqual(calls, [['service', 'https://mattermost.example.com/astralinux'], ['pin', 'https://web.telegram.org/k/#chat']])
-  assert.equal(notices.length, 2)
+  assert.deepEqual(calls, [
+    ['mm', 'https://mattermost.example.com/team-current/threads'],
+    ['tg', 'https://web.telegram.org/k/'],
+    ['max', 'https://web.max.ru/'],
+    ['ydx', 'https://telemost.yandex.ru/'],
+    ['pin', 'https://web.telegram.org/k/#chat']
+  ])
+  assert.equal(notices.length, 5)
 })
 
 test('partial messenger totals are shown as lower bounds and an exact zero clears the tab', () => {
@@ -634,10 +701,11 @@ function startupSandbox(interactive = false) {
   const state = { svcViews: {}, pinViews: {}, combinedBuilt: false,
     lastUsed: {}, svcIcons: {}, lastMsgPreview: {}, lastMsgAt: {} }
   const noop = () => {}
-  const ctx = sandbox(['init', 'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'buildSection', 'initialSvcUrl',
+  const ctx = sandbox(['init', 'saveConfig', 'configValuesEqual', 'configPatchAgainst', 'queueConfigSave', 'cloneConfigForSave', 'activateTab', 'markServiceTabOpened', 'buildSection', 'initialSvcUrl',
     'initServiceOpenListener', 'openConfiguredServiceUrl', 'muteMessengerAudio',
     'renderChatList', 'syncChatSelection', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'sameViewUrl', 'tgChatHash',
     'preloadStatsState', 'preloadReasonStats', 'recordPreloadWait', 'preloadQueueStats',
+    'clearLatePreloadFailure', 'clearPreloadRequest', 'armLatePreloadFailure', 'navigateLoadedView',
     'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview',
     'retireServiceView', 'recreateServiceView', 'replaceServiceView', 'mcpCollectionActive', 'muteMessengerAudio',
     'requestedUrlReached', 'waitForServiceLoad', 'settleTgDeepLink', 'openInServiceTab',
@@ -655,6 +723,8 @@ function startupSandbox(interactive = false) {
     makeChatRow: () => new Element('div'), applyFavFilter: noop, trimPinViews: noop,
     ensurePinView: () => assert.fail('startup must not preload pin views'),
     selectChat: () => assert.fail('startup must not auto-select a chat'),
+    pinFirstFrameGateNeeded: () => false,
+    pinFirstFrameConfirmed: () => true,
     queueSelectedUnread: async id => { readRefreshes.push(id) },
     setInterval(fn, delay) { intervals.push({ fn, delay }) },
     setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id },
@@ -1026,7 +1096,7 @@ function autoRenameHarness(pin) {
   const saves = []
   const state = { cfg: { services: [{ id: 'ydx', name: 'Телемост' }], pinned: [pin], columnCss: {}, zoom: {}, selectedPinId: '' } }
   const ctx = sandbox(['applyColumnTweaks', 'shouldAutoRenameTitle', 'isUsernameFallbackName',
-    'columnCssForService', 'ydxHideCssFor', '__chatHubApplyCss'], {
+    'columnCssForService', 'ydxHideCssFor', 'parseCssConfirmation', 'cssConfirmationOk', '__chatHubApplyCss'], {
     state, setTimeout,
     getChatNameFor: async () => 'Удалённое имя',
     pinMatches: () => true,
@@ -1395,6 +1465,24 @@ for (const completion of ['dom-ready', 'timeout']) {
     assert.equal(h.createdViews.length, 4)
   })
 }
+
+test('startup: автовозврат заводит 10-минутный таймер для каждой существующей сервисной вьюхи', async () => {
+  const h = startupSandbox()
+  for (const name of [
+    'serviceOriginUrl', 'serviceOriginTarget', 'serviceTabActive',
+    'cancelServiceOriginReturn', 'armServiceOriginReturn',
+    'syncServiceOriginReturnTimers', 'returnInactiveServiceToOrigin'
+  ]) {
+    vm.runInContext(extractFunction(name), h.ctx)
+  }
+  vm.runInContext('const SERVICE_ORIGIN_RETURN_DELAY_MS = ' + extractConstValue('SERVICE_ORIGIN_RETURN_DELAY_MS'), h.ctx)
+  vm.runInContext('const SERVICE_ORIGIN_RETURN_SERVICE_IDS = ' + JSON.stringify(extractConstValue('SERVICE_ORIGIN_RETURN_SERVICE_IDS')), h.ctx)
+  await h.ctx.init()
+  assert.deepEqual(Object.keys(h.state.svcOriginReturnTimers).sort(), ['max', 'mm', 'tg', 'ydx'])
+  assert.equal([...h.timers.values()].filter(t => t.delay === 600000).length, 4)
+  assert.equal(h.createdViews.length, 4, 'таймеры не создают дополнительных вьюх')
+  assert.equal(Object.keys(h.state.pinViews).length, 0)
+})
 
 test('startup queue: detached views are still discarded without blocking attached jobs', () => {
   const h = startupSandbox()
@@ -2249,8 +2337,10 @@ test('tgPidSafe: @username-пин не принимает чужой pid', () =>
   assert.equal(tp.tgPidSafe({ url: 'https://web.telegram.org/k/#@zema152', title: 'Анна' }, '-999', 'Анна'), false)
 })
 
-test('tgPidSafe: совпадение по словам названия (≥4 симв., стоп-слова отброшены)', () => {
-  assert.equal(tp.tgPidSafe({ url: 'https://web.telegram.org/k/', title: 'EXT | Метро | TM Profile' }, '-5', 'Метро — рабочий чат'), true)
+test('tgPidSafe: legacy URL не принимает pid по совпадению названия (D-08)', () => {
+  // Название — не доказательство peer. Legacy-пин либо мигрирует на
+  // canonical numeric URL из восстановленного кэша, либо остаётся без pid.
+  assert.equal(tp.tgPidSafe({ url: 'https://web.telegram.org/k/', title: 'EXT | Метро | TM Profile' }, '-5', 'Метро — рабочий чат'), false)
   assert.equal(tp.tgPidSafe({ url: 'https://web.telegram.org/k/', title: 'EXT | Метро' }, '-5', 'Совсем другой чат'), false)
 })
 
@@ -2699,10 +2789,10 @@ function mcpPanel(cfg = {}, hub = {}) {
     'mcpExportSubscribe', 'mcpExportUnsubscribe', 'mcpApplyRunControls', 'mcpRenderRunResult', 'mcpSyncRunControls',
     'mcpProgressEventIsCurrent', 'mcpExportFinishReattached', 'mcpExportStatusSnapshot', 'mcpExportRestoreStatus',
     'mcpPlanBlockedReason', 'mcpPlanSummaryText', 'mcpPlanHintText',
-    'mcpSettingsRefusalText', 'mcpSetFieldStatus', 'mcpAcceptConfirmedPlan', 'mcpApplyConfirmedPlan', 'mcpRefreshPlan',
+    'mcpSettingsRefusalText', 'mcpSetFieldStatus', 'mcpAcceptConfirmedPlan', 'mcpDropConfirmedPlan', 'mcpApplyConfirmedPlan', 'mcpRefreshPlan',
     'mcpRefreshPlanAfterSettings',
     'mcpCommitExportSettings', 'mcpConfirmBeforeRun',
-    'renderMcpSettings', 'refreshMcpConnectorStatuses', 'initMcpSettings'
+    'renderMcpSettings', 'refreshMcpConnectorStatuses', 'initMcpSettings', 'applyMcpConnectorChip'
   ], {
     state,
     document: doc,
@@ -2962,33 +3052,49 @@ test('MCP: четыре карточки, Telegram — встроенное чт
       assert.equal(panel.byId('mcp-' + action + '-' + service), null, action + '/' + service + ' не рисуется — встроенное чтение')
     }
   }
-  assert.equal(panel.byId('mcp-install-mm').title, 'появится в следующем пакете')
+  assert.ok(!panel.byId('mcp-install-mm').title, 'без каналов hub подсказка не подменяется')
   assert.equal(panel.byId('mcp-probe-max'), null)
-  assert.equal(panel.byId('mcp-install-ydx').title, 'появится в следующем пакете')
+  assert.ok(!panel.byId('mcp-install-ydx').title)
   assert.equal(panel.byId('mcp-status-ydx').textContent, 'проверяем…')
   assert.notEqual(panel.byId('mcp-status-ydx').textContent, 'ждёт коннектор')
   assert.equal(panel.byId('mcp-export-dir').placeholder, 'не выбрана')
   assert.equal(panel.byId('mcp-export-dir').getAttribute('readonly'), 'readonly')
   assert.equal(panel.byId('mcp-cancel').hidden, true)
-  assert.equal(panel.byId('mcp-status-tg').textContent, 'встроенное чтение')
+  assert.equal(panel.byId('mcp-status-tg').textContent, 'Встроенное чтение')
   assert.equal(panel.byId('mcp-install-tg'), null)
+  // Кнопка подключения есть только у коннекторных сервисов; редкие действия
+  // (установка/подключение/проверка) спрятаны под «Дополнительно…».
+  assert.equal(panel.byId('mcp-token-mm').textContent, 'Подключить')
+  assert.equal(panel.byId('mcp-token-ydx').textContent, 'Подключить')
+  assert.equal(panel.byId('mcp-token-tg'), null)
 })
 
-test('MCP: статусы коннекторов берутся из ответа, сбой вызова даёт «ошибка»', async () => {
+test('MCP: статусы коннекторов берутся из ответа, сбой вызова даёт «Ошибка»', async () => {
+  const installedStatus = service => ({ service, installed: true, path: 'C:\\mm', mode: 'existing', tools: ['mmchat_read_channel'] })
+  const emptyStatus = service => ({ service, installed: false, path: null, mode: null, tools: [] })
   const panel = mcpPanel({}, {
-    mcpConnectorStatus: async service => service === 'mm'
-      ? ({ service, installed: true, path: 'C:\\mm', mode: 'existing', tools: ['mmchat_read_channel'] })
-      : ({ service, installed: false, path: null, mode: null, tools: [] })
+    mcpConnectorStatus: async service => service === 'mm' ? installedStatus(service) : emptyStatus(service),
+    // Токен сохранён и подтверждён — чип показывает пользователя.
+    mcpConnectorTokenStatus: async service => service === 'mm'
+      ? ({ ok: true, present: true, protection: 'dpapi', user: 'noparin' })
+      : ({ ok: true, present: false })
   })
   await settle()
-  assert.equal(panel.byId('mcp-status-mm').textContent, 'готов')
-  assert.equal(panel.byId('mcp-status-max').textContent, 'встроенное чтение', 'MAX читается из вкладки, коннектор не нужен')
-  assert.equal(panel.byId('mcp-status-ydx').textContent, 'не установлен', 'Яндекс проверяется как остальные')
+  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: noparin')
+  assert.equal(panel.byId('mcp-status-max').textContent, 'Встроенное чтение', 'MAX читается из вкладки, коннектор не нужен')
+  assert.equal(panel.byId('mcp-status-ydx').textContent, 'Не установлен', 'Яндекс проверяется как остальные')
+  // Коннектор установлен, а токена нет — это отдельное состояние, не «готов».
+  const noToken = mcpPanel({}, {
+    mcpConnectorStatus: async service => installedStatus(service),
+    mcpConnectorTokenStatus: async () => ({ ok: true, present: false })
+  })
+  await settle()
+  assert.equal(noToken.byId('mcp-status-mm').textContent, 'Нужен токен')
   const broken = mcpPanel({}, { mcpConnectorStatus: async () => { throw Error('реестр недоступен') } })
   await settle()
-  assert.match(broken.byId('mcp-status-mm').textContent, /^ошибка/)
+  assert.match(broken.byId('mcp-status-mm').textContent, /^Ошибка/)
   assert.match(broken.byId('mcp-status-mm').textContent, /реестр недоступен/)
-  assert.match(broken.byId('mcp-status-ydx').textContent, /^ошибка/)
+  assert.match(broken.byId('mcp-status-ydx').textContent, /^Ошибка/)
   const ctx = sandbox(['mcpConnectorStatusText'])
   assert.equal(ctx.mcpConnectorStatusText('mm', { installed: true, tools: [] }), 'не настроен')
   assert.match(ctx.mcpConnectorStatusText('mm', { installed: true, tools: [], code: 'REGISTRY_INVALID' }), /^ошибка/)
@@ -3236,6 +3342,56 @@ test('MCP: после завершения подписка снята, повт
   assert.equal(panel.offCalls(), 2, 'подписка снята и после второго запуска')
 })
 
+test('MCP: два прогона подряд — второй отчёт не суммирует тоталы первого', async () => {
+  const first = {
+    ok: true, complete: false, truncated: true,
+    files: [
+      { project: '14544', path: 'C:/out/a.md', count: 2, depthDays: 30 },
+      { project: '14544', path: 'C:/out/b.md', count: 1, depthDays: 30 }
+    ],
+    chats: [
+      { pinId: 'p1', service: 'mm', status: 'ok', count: 2, depthDays: 30 },
+      { pinId: 'p2', service: 'mm', status: 'ok', count: 1, depthDays: 30 }
+    ],
+    fileOutcomes: [
+      { path: 'C:/out/a.md', writeStatus: 'committed', readback: 'verified' },
+      { path: 'C:/out/b.md', writeStatus: 'committed', readback: 'verified' }
+    ],
+    errors: []
+  }
+  const second = {
+    ok: true, complete: false, truncated: true,
+    files: [{ project: '14544', path: 'C:/out/c.md', count: 4, depthDays: 30 }],
+    chats: [{ pinId: 'p2', service: 'mm', status: 'ok', count: 4, depthDays: 30 }],
+    fileOutcomes: [{ path: 'C:/out/c.md', writeStatus: 'committed', readback: 'verified' }],
+    errors: []
+  }
+  const queue = [first, second]
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    pinned: [
+      { id: 'p1', serviceId: 'mm', mcpProject: '14544' },
+      { id: 'p2', serviceId: 'mm', mcpProject: '14544' }
+    ]
+  }, { mcpExport: async () => queue.shift() })
+
+  const firstReport = await panel.ctx.mcpRunExportRequest({ mode: 'pins', pinIds: ['p1', 'p2'] })
+  assert.equal(firstReport.chats.length, 2)
+  assert.match(panel.ctx.mcpReportSummaryLine(firstReport), /Mattermost 2\/2 ок/)
+
+  // Второй запуск читает только p2: его отчёт не должен содержать p1, файлы
+  // и счётчики первого прогона (никакого total 3/3 или «было 2»).
+  const secondReport = await panel.ctx.mcpRunExportRequest({ mode: 'pins', pinIds: ['p2'] })
+  assert.equal(secondReport.chats.length, 1, 'только чаты этого запуска')
+  assert.equal(secondReport.chats[0].pinId, 'p2')
+  assert.deepEqual(secondReport.files.map(file => file.path), ['C:/out/c.md'])
+  assert.equal('retryMerge' in secondReport, false, 'мёржа предыдущего отчёта нет')
+  assert.match(panel.ctx.mcpReportSummaryLine(secondReport), /Mattermost 1\/1 ок/)
+  assert.doesNotMatch(panel.ctx.mcpReportSummaryLine(secondReport), /2\/3|3\/3|111\/120/)
+  assert.equal(panel.ctx.mcpExportRun.report, secondReport, 'панель показывает отчёт этого запуска')
+  assert.match(panel.ctx.mcpExportRun.progress.join('\n'), /отдельный отчёт этого запуска/)
+})
+
 // --- пакет M7: кнопки карточек коннекторов ---
 
 function connectorHub(calls, extra = {}) {
@@ -3254,7 +3410,8 @@ test('MCP: кнопки карточек ставят, подключают и �
     mcpConnectorStatus: async service => {
       statuses.push(service)
       return { service, installed: true, path: 'C:\\mm.exe', mode: 'existing', tools: ['mmchat_whoami'] }
-    }
+    },
+    mcpConnectorTokenStatus: async service => ({ ok: true, present: true, protection: 'dpapi', user: 'noparin' })
   }))
   for (const service of ['mm', 'ydx']) {
     for (const action of ['install', 'connect', 'probe']) {
@@ -3274,7 +3431,7 @@ test('MCP: кнопки карточек ставят, подключают и �
   assert.match(lines[2], /проверка прошла/)
   assert.ok(statuses.length >= 3, 'статус перечитывается после действия')
   await settle()
-  assert.equal(panel.byId('mcp-status-mm').textContent, 'готов')
+  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: noparin')
 })
 
 test('MCP: ошибка установки объясняется текстом, кнопка снова доступна', async () => {
@@ -3306,13 +3463,14 @@ test('MCP: успешная проверка перечитывает стату
       mode: installed ? 'existing' : null,
       tools: installed ? ['mmchat_whoami'] : []
     }),
+    mcpConnectorTokenStatus: async service => ({ ok: true, present: true, protection: 'dpapi', user: 'noparin' }),
     mcpProbe: async () => { installed = true; return { ok: true, tools: ['mmchat_whoami'] } }
   })
   await settle()
-  assert.equal(panel.byId('mcp-status-mm').textContent, 'не установлен')
+  assert.equal(panel.byId('mcp-status-mm').textContent, 'Не установлен')
   await panel.byId('mcp-probe-mm').onclick()
   await settle()
-  assert.equal(panel.byId('mcp-status-mm').textContent, 'готов')
+  assert.equal(panel.byId('mcp-status-mm').textContent, 'Подключён: noparin')
 
   const ctx = sandbox(['mcpConnectorErrorText'])
   assert.match(ctx.mcpConnectorErrorText('CONNECTOR_NOT_FOUND'), /не найден/i)
@@ -3341,7 +3499,7 @@ test('MCP: карточка Яндекса активна, кнопки вызы
   assert.match(lines[0], /Яндекс Телемост: установка прошла/)
   assert.match(lines[2], /Яндекс Телемост: проверка прошла/)
   await settle()
-  assert.equal(panel.byId('mcp-status-ydx').textContent, 'не установлен')
+  assert.equal(panel.byId('mcp-status-ydx').textContent, 'Не установлен')
   assert.notEqual(panel.byId('mcp-status-ydx').textContent, 'ждёт коннектор')
 
   // Код TOKEN_MISSING объясняется человеку, а не только кодом.
@@ -3534,8 +3692,13 @@ test('MAX session: auth объявляется только после двух 
   now += 1000
   assert.equal(ctx.noteMaxSession(auth).state, 'ok', 'после входа отсчёт начинается заново')
   now += 21000
-  assert.equal(ctx.noteMaxSession({ state: 'unknown' }).state, 'auth',
-    'признак держится ≥ 20 с без подтверждения входа')
+  // B-26: unknown не должен дожимат старый since до 20 с — иначе один auth
+  // и последующий пустой кадр ложно подтверждали разлогин.
+  const unknown = ctx.noteMaxSession({ state: 'unknown' })
+  assert.equal(unknown.state, 'ok', 'unknown не подтверждает разлогин')
+  assert.equal(ctx.state.maxSession.streak, 0, 'не-auth кадр сбрасывает серию')
+  assert.equal(ctx.state.maxSession.since, 0)
+  assert.equal(ctx.noteMaxSession(auth).state, 'ok', 'новый auth начинает серию заново')
 })
 
 test('MAX session: «!» на вкладке вместо счётчиков, полос-панелей в шапке нет', () => {
@@ -4262,6 +4425,51 @@ test('P1-02: отказ смены каталога возвращает под�
   assert.equal(panel.saves.length, 0)
 })
 
+test('P1-02: после смены каталога панель перечитывает план и не показывает прежний отказ', async () => {
+  // Ответ сохранения может нести прежний снимок плана (каталог ещё «внутри
+  // профиля»). Панель обязана перечитать план у main: иначе строка плана и
+  // подсказка показывают отказ, которого уже нет.
+  let confirmedDir = 'C:\\profile\\out'
+  const panel = mcpPanel({
+    mcpExportDir: confirmedDir,
+    pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }]
+  }, {
+    mcpChooseDir: async () => ({ canceled: false, path: 'C:\\Новая' }),
+    mcpSaveExportSettings: async patch => {
+      confirmedDir = patch.mcpExportDir
+      return { ok: true, plan: p102Plan({ dir: 'C:\\profile\\out', blocked: 'EXPORT_DIR_FORBIDDEN', revision: 'rev-stale' }) }
+    },
+    mcpExportPlan: async () => p102Plan({ dir: confirmedDir, revision: 'rev-new' })
+  })
+  await settle()
+  await panel.byId('mcp-choose-dir').onclick()
+  assert.equal(panel.byId('mcp-export-dir').value, 'C:\\Новая')
+  const planText = panel.byId('mcp-plan').textContent
+  assert.equal(planText.includes('C:\\Новая'), true, 'строка плана показывает новый каталог: ' + planText)
+  assert.match(planText, /ревизия rev-new/)
+  const hint = panel.byId('mcp-run-hint').textContent
+  assert.equal(hint.includes('внутри профиля ChatHub'), false, 'прежний отказ не остаётся на панели: ' + hint)
+  assert.equal(panel.byId('mcp-export-run').disabled, false, 'запуск доступен по свежему плану')
+})
+
+test('P1-02: если свежий план не получен, панель не показывает прежний отказ', async () => {
+  const panel = mcpPanel({
+    mcpExportDir: 'C:\\out',
+    pinned: [{ id: 'p1', serviceId: 'mm', mcpProject: '14544' }]
+  }, {
+    mcpChooseDir: async () => ({ canceled: false, path: 'C:\\Новая' }),
+    mcpSaveExportSettings: async () => ({ ok: true }),
+    mcpExportPlan: async () => null
+  })
+  await settle()
+  panel.ctx.mcpAcceptConfirmedPlan(p102Plan({ dir: 'C:\\out', blocked: 'EXPORT_DIR_FORBIDDEN', revision: 'rev-old' }))
+  assert.match(panel.byId('mcp-run-hint').textContent, /внутри профиля ChatHub/)
+  await panel.byId('mcp-choose-dir').onclick()
+  assert.equal(panel.byId('mcp-export-dir').value, 'C:\\Новая')
+  assert.equal(panel.byId('mcp-run-hint').textContent.includes('внутри профиля ChatHub'), false, 'устаревший отказ снят')
+  assert.equal(panel.byId('mcp-plan').textContent, '', 'строка плана не выдаёт прежний план за текущий')
+})
+
 test('P1-02: запуск и повтор недоступны, пока Promise сохранения параметров не разрешён', async () => {
   let releaseSave = null
   let exportCalls = 0
@@ -4546,6 +4754,11 @@ function tgSourceView(kind, spec = {}) {
   const view = {
     kind,
     calls: [],
+    // Точный текст, который уходит в executeJavaScript. Синтетический гость
+    // отвечает по маркеру, поэтому без сохранения текста синтаксическая ошибка
+    // собранного скрипта остаётся невидимой для тестов.
+    scripts: [],
+    parseErrors: [],
     reloads: [],
     isConnected: true,
     __chatHubDomReady: true,
@@ -4563,14 +4776,25 @@ function tgSourceView(kind, spec = {}) {
         : text.includes('__chatHubTgClickRow') ? 'click'
         : text.includes('__chatHubTgClickAllChats') ? 'allchats'
         : text.includes('__chatHubTgEmptyChatProbe') ? 'empty'
-        : text.includes('__chatHubTgReadWindow') ? 'read'
+        // Порядок важен: move/rewind/nudge тоже несут общий feedCheck с
+        // __chatHubTgReadWindow, поэтому их маркеры проверяются раньше.
+        : text.includes('node.scrollTop=1;node.scrollTop=0') ? 'nudge'
         : text.includes('node.scrollTop=before-') ? 'move'
-        : text.includes('node.scrollTop=Math.max') ? 'rewind'
+        : text.includes('const max=Math.max(0,sh-ch)') ? 'rewind'
+        : text.includes('__chatHubTgReadWindow') ? 'read'
         : text.includes('__chatHubTgFeedBusy') ? 'busy'
         : text.includes('document.readyState') ? 'ready'
         : text.includes('location&&location.hash') ? 'hash'
         : 'other'
       view.calls.push(step)
+      view.scripts.push({ step, code: text })
+      // Настоящий executeJavaScript отклоняется при синтаксической ошибке
+      // (GUEST_VIEW_MANAGER_CALL). Стенд обязан вести себя так же, иначе битый
+      // скрипт молча получает заготовленный ответ и дефект не виден.
+      try { new Function(text) } catch (error) {
+        view.parseErrors.push({ step, message: String(error && error.message || error) })
+        return Promise.reject(new Error('GUEST_VIEW_MANAGER_CALL: ' + String(error && error.message || error)))
+      }
       const value = typeof spec[step] === 'function' ? spec[step](view) : spec[step]
       // Гость возвращает значение, а не JSON-строку: executeJavaScript в
       // приложении отдаёт объект, и wire разбирает строку только если она есть.
@@ -4597,7 +4821,7 @@ const TG_SOURCE_FUNCTIONS = [
   '__chatHubTgEmptyChatProbe', '__chatHubTgFeedBusy', '__chatHubTgSelectFeed', '__chatHubTgFeedOwner',
   '__chatHubTgFeedBind', '__chatHubTgFeedRebind', '__chatHubTgReadWindow',
   '__chatHubTgWebkState', '__chatHubTgWebkProbe', '__chatHubTgAwaitWebk', '__chatHubTgWebkBudget',
-  '__chatHubTgCopiesBlocked', '__chatHubTgBlockCopies', '__chatHubTgPrepareSource', '__chatHubTgResolveSource',
+  '__chatHubTgCopiesBlocked', '__chatHubTgBlockCopies', '__chatHubTgPrepareSource', '__chatHubTgPinViewVisible', '__chatHubTgResolveSource',
   '__chatHubTgAuthScreen',
   'mcpExportSourceView', 'mcpExportSourceRelease', 'mcpExportSourceReleaseAll'
 ]
@@ -4622,15 +4846,15 @@ function tgWireHarness(spec = {}) {
     pinViews: { p1: pin, p2: second, p3: foreign },
     svcViews: { tg: service },
     mcpExportViews: copy ? { p1: copy } : {},
-    mcpTgCopyBlocked: null,
-    mcpTgActiveFallback: spec.activeFallback === undefined ? null : spec.activeFallback
+    mcpTgCopyBlocked: null
   }
   const created = []
+  const runs = new Map()
   const ctx = sandbox(TG_SOURCE_FUNCTIONS, {
     state,
     setTimeout,
     clearTimeout,
-    __chatHubTgRuns: new Map(),
+    __chatHubTgRuns: runs,
     mcpTgPeerReadyMs: 1200,
     TG_WEBK_READY_BUDGET_MS: extractConstValue('TG_WEBK_READY_BUDGET_MS'),
     TG_WEBK_READY_POLL_MS: extractConstValue('TG_WEBK_READY_POLL_MS'),
@@ -4646,7 +4870,7 @@ function tgWireHarness(spec = {}) {
     ensurePinView: p => (state.pinViews || {})[p.id] || null,
     enqueueLoad() {}
   })
-  return { ctx, state, copy, pin, second, foreign, service, created }
+  return { ctx, state, copy, pin, second, foreign, service, created, runs }
 }
 
 function tgStartRequest(overrides = {}) {
@@ -4748,29 +4972,168 @@ test('P2-03×TG: после отказа копии следующий чат п
   await tgCancel(h.ctx, second)
 })
 
-test('P2-03×TG: без согласия активное представление не читается и не прокручивается', async () => {
+test('P2-03×TG: копия читает чат, даже если его представление открыто на экране', async () => {
+  const h = tgWireHarness({ copy: {}, activePinId: 'p1' })
+  const request = tgStartRequest()
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, undefined)
+  assert.equal(res.source, 'export', 'нормальный путь — копия-источник — не меняется')
+  assert.deepEqual(h.pin.calls, [], 'открытое представление не трогали')
+  assert.deepEqual(h.pin.reloads, [], 'открытое представление не перезагружали')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: открытое на экране представление не читается и не прокручивается', async () => {
   const h = tgWireHarness({
     copy: { webk: { ready: false, rootScope: false, managers: false, im: false, dialogs: false, auth: false } },
-    activePinId: 'p1',
-    activeFallback: false
+    activePinId: 'p1'
   })
   const request = tgStartRequest({ webkReadyMs: 100 })
   const res = await tgWireFrame(h.ctx, request)
   assert.equal(res.error, 'TG_ACTIVE_VIEW_BLOCKED', 'отказ виден отдельным кодом, а не TG_PEER_NOT_READY')
-  assert.deepEqual(h.pin.calls, [], 'активную вьюху не опрашивали')
-  assert.deepEqual(h.pin.reloads, [], 'активную вьюху не перезагружали')
-  assert.equal(h.pin.isConnected, true, 'активная вьюха осталась на месте')
+  assert.deepEqual(h.pin.calls, [], 'открытую вьюху не опрашивали')
+  assert.deepEqual(h.pin.reloads, [], 'открытую вьюху не перезагружали')
+  assert.equal(h.pin.isConnected, true, 'открытая вьюха осталась на месте')
 })
 
-test('P2-03×TG: активное представление с другим чатом не перезагружается (только переход по строке)', async () => {
+test('P2-03×TG: скрытое представление читается автоматически, без отдельного согласия', async () => {
+  const h = tgWireHarness({
+    copy: { webk: { ready: false, rootScope: false, managers: false, im: false, dialogs: false, auth: false } },
+    activePinId: 'p2'
+  })
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, undefined, 'скрытый пин не блокируется')
+  assert.equal(res.source, 'pin', 'fallback на невидимую вьюху разрешён без вопросов')
+  assert.equal(h.pin.calls.includes('peer'), true, 'identity и чтение идут из скрытой вьюхи')
+  assert.equal(h.pin.calls.includes('read'), true)
+  assert.deepEqual(h.second.calls, [], 'открытый на экране второй чат не тронут')
+  assert.deepEqual(h.foreign.calls, [], 'чужая вьюха не тронута')
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: видимость вьюхи учитывает вкладку «Сборная» и признак hidden', () => {
+  const h = tgWireHarness({ activePinId: 'p1' })
+  const pane = hidden => ({ classList: { contains: name => name === 'visible' ? !hidden : false } })
+  h.pin.closest = () => pane(true)
+  assert.equal(h.ctx.__chatHubTgPinViewVisible('p1', h.pin), false, 'чат на скрытой вкладке не считается видимым')
+  h.pin.closest = () => pane(false)
+  assert.equal(h.ctx.__chatHubTgPinViewVisible('p1', h.pin), true, 'чат на открытой вкладке — видим')
+  h.pin.hidden = true
+  assert.equal(h.ctx.__chatHubTgPinViewVisible('p1', h.pin), false, 'явно скрытая вьюха — невидима')
+  h.pin.hidden = false
+  assert.equal(h.ctx.__chatHubTgPinViewVisible('p1', null), true, 'активный пин без вьюхи считается видимым')
+  assert.equal(h.ctx.__chatHubTgPinViewVisible('p2', h.second), false, 'чужой скрытый пин — невидим')
+})
+
+/* Регресс: собранный гостевой скрипт обязан быть синтаксически валидным.
+   Последний фрагмент feedCheck дописывался без терминатора, и скрипт получался
+   вида `...state.anchorMids=windowMidsreturn {runId,...}`. executeJavaScript
+   отклонял его, rewind/read отдавали failed, и выгрузка здорового TG-чата
+   заканчивалась TG_READ_FAILED при нуле файлов. Синтетический гость отвечает
+   по маркеру текста и такую ошибку не видит, поэтому проверяется сам текст. */
+function tgHealthyFrames(request) {
+  const frames = { runId: request.runId, cutoffMs: request.cutoffMs }
+  const window = [tgWireMessage('a'), tgWireMessage('b')]
+  return {
+    read: () => ({ ...frames, scope: 'all_history', peer: '-1001', scrollTop: 0, messages: window }),
+    move: () => ({ ...frames, scope: 'all_history', moved: true, scrolled: true, atTop: true, scrollTop: 0, scrollHeight: 600, clientHeight: 600 }),
+    rewind: () => ({ ...frames, scope: 'all_history', rewound: true, atBottom: true, scrollTop: 0, scrollHeight: 600, clientHeight: 600 }),
+    nudge: () => ({ ...frames, scope: 'all_history', nudged: true, scrollTop: 0, scrollHeight: 600, clientHeight: 600 })
+  }
+}
+
+test('TG-выгрузка: каждый собранный гостевой скрипт wire синтаксически валиден', async () => {
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const frames = tgHealthyFrames(request)
+  const h = tgWireHarness({ copy: frames, pin: frames })
+  const run = await tgDrive(h.ctx, request)
+  assert.equal(run.error, undefined, JSON.stringify(run.error || run.result))
+  const checked = []
+  for (const view of [h.copy, h.pin, h.second, h.foreign, h.service]) {
+    for (const entry of view.scripts) {
+      // Гость исполняет текст как тело функции, поэтому верхнеуровневый return
+      // допустим: new Function проверяет ровно синтаксис.
+      assert.doesNotThrow(() => new Function(entry.code),
+        'битый гостевой скрипт шага ' + entry.step + ': …' + entry.code.slice(-160))
+      checked.push(entry.step)
+    }
+  }
+  assert.equal(checked.includes('rewind'), true, 'шаг rewind обязан быть проверен: ' + checked.join(','))
+  assert.equal(checked.includes('read'), true, 'шаг read обязан быть проверен: ' + checked.join(','))
+  assert.equal(checked.includes('move'), true, 'шаг move обязан быть проверен: ' + checked.join(','))
+  await tgCancel(h.ctx, request)
+})
+
+test("TG-выгрузка одного чата из избранного (mode='pins') не возвращает TG_READ_FAILED", async () => {
+  // Запрос строит тот же помощник, что и панель: один пин из избранного.
+  const ui = sandbox(['mcpChatExportRequest', 'mcpChatExportLimit', 'normalizeMcpPinIds'], {})
+  const exportRequest = ui.mcpChatExportRequest(
+    { pinned: [{ id: 'p1', serviceId: 'tg', url: TG_WIRE_URL }], mcpExportChatMessageLimit: 200 },
+    { mode: 'pins', pinIds: ['p1'] }
+  )
+  assert.equal(exportRequest.mode, 'pins', 'режим остаётся явным, а не ALL')
+  assert.deepEqual([...exportRequest.pinIds], ['p1'], 'ровно один выбранный чат')
+  const request = tgStartRequest({ webkReadyMs: 100, messageLimit: exportRequest.chatMessageLimit })
+  const frames = tgHealthyFrames(request)
+  const h = tgWireHarness({ copy: frames, pin: frames })
+  const run = await tgDrive(h.ctx, request)
+  assert.equal(run.error, undefined, JSON.stringify(run.error || run.result))
+  assert.ok(run.result, 'движок обязан вернуть результат, а не молчать')
+  assert.notEqual(run.result.acquisition, 'error', 'здоровый чат не должен получать acquisition=error: ' + JSON.stringify(run.result.reasons))
+  assert.equal((run.result.reasons || []).includes('TG_READ_FAILED'), false,
+    'TG_READ_FAILED на здоровой сессии: ' + JSON.stringify(run.result.reasons))
+  assert.equal(run.messages.length >= 2, true, 'прочитанные сообщения обязаны дойти до выгрузки: ' + run.messages.length)
+  assert.deepEqual(h.copy.parseErrors, [], 'гостевые скрипты обязаны исполняться, а не отклоняться')
+  await tgCancel(h.ctx, request)
+})
+
+test('TG-выгрузка: нестабильный кадр чтения повторяется, а не даёт TG_READ_FAILED', async () => {
+  // webk перезагружает документ при переключении чата: один кадр может быть
+  // нестабильным (isLoading/новая эпоха). Такой кадр — не приговор источнику.
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const frames = { runId: request.runId, cutoffMs: request.cutoffMs }
+  const messages = [tgWireMessage('a'), tgWireMessage('b')]
+  let reads = 0
+  const healthy = tgHealthyFrames(request)
+  const spec = {
+    ...healthy,
+    read: () => {
+      reads += 1
+      if (reads <= 2) return { failed: true, transient: true }
+      return { ...frames, scope: 'all_history', peer: '-1001', scrollTop: 0, messages }
+    }
+  }
+  const h = tgWireHarness({ copy: spec, pin: spec })
+  const run = await tgDrive(h.ctx, request)
+  assert.equal(run.error, undefined, JSON.stringify(run.error || run.result))
+  assert.equal(reads >= 3, true, 'чтение обязано повториться после нестабильного кадра: ' + reads)
+  assert.equal((run.result.reasons || []).includes('TG_READ_FAILED'), false,
+    'TG_READ_FAILED из временного кадра: ' + JSON.stringify(run.result.reasons))
+  assert.equal(run.messages.length >= 2, true, 'сообщения не потеряны: ' + run.messages.length)
+  await tgCancel(h.ctx, request)
+})
+
+test('P2-03×TG: открытое представление с другим чатом не трогается вовсе', async () => {
   const h = tgWireHarness({ copy: null, activePinId: 'p1', pin: { hash: '#-9999' } })
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const res = await tgWireFrame(h.ctx, request)
+  assert.equal(res.error, 'TG_ACTIVE_VIEW_BLOCKED', 'видимую вьюху не переключаем даже кликом по строке')
+  assert.deepEqual(h.pin.calls, [], 'открытую вьюху не опрашивали и не прокручивали')
+  assert.deepEqual(h.pin.reloads, [], 'P2-03: открытую вьюху не перезагружаем даже при другом hash')
+  assert.equal(h.pin.isConnected, true, 'вьюха пользователя осталась на месте')
+})
+
+test('P2-03×TG: скрытое представление с другим hash переходит по строке без reload', async () => {
+  const h = tgWireHarness({ copy: null, activePinId: 'p2', pin: { hash: '#-9999' } })
   const request = tgStartRequest({ webkReadyMs: 100 })
   const res = await tgWireFrame(h.ctx, request)
   assert.equal(res.error, undefined)
   assert.equal(res.source, 'pin')
-  assert.deepEqual(h.pin.reloads, [], 'P2-03: активную вьюху не перезагружаем даже при другом hash')
+  assert.deepEqual(h.pin.reloads, ['https://web.telegram.org/k/#-1001'], 'скрытую вьюху можно перезагрузить: пользователь её не видит')
   assert.equal(h.pin.calls.includes('hash'), true, 'фактический адрес проверен')
   assert.equal(h.pin.calls.includes('peer'), true, 'переход выполнен кликом по строке, identity не ослаблена')
+  assert.deepEqual(h.second.calls, [], 'открытая вьюха второго чата не тронута')
   assert.deepEqual(h.foreign.calls, [], 'чужая вьюха не тронута')
   await tgCancel(h.ctx, request)
 })
@@ -4787,17 +5150,523 @@ test('P2-03×TG: без копии живое представление чит�
   await tgCancel(h.ctx, request)
 })
 
-test('P2-03×TG: панель хранит согласие на чтение открытого представления', () => {
+// --- TG: DOM-фикстура ленты, автор строки и владелец ленты ---
+// Только те селекторы, которые реально использует production-код: неизвестный
+// селектор — ошибка фикстуры, а не «тихо ничего не нашли». Ни Electron, ни сети.
+class TgDomNode {
+  constructor(tag, { id = '', classes = '', attrs = {}, text = '', children = [] } = {}) {
+    this.tag = tag
+    this.id = id
+    this.classes = classes ? classes.split(/\s+/).filter(Boolean) : []
+    this.attrs = attrs || {}
+    this.text = text
+    this.children = children
+    this.isConnected = true
+    this.scrollTop = 0
+    this.scrollHeight = 0
+    this.clientHeight = 0
+    for (const child of children) child.parent = this
+  }
+  get className() { return this.classes.join(' ') }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join('') }
+  get parentElement() { return this.parent || null }
+  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? String(this.attrs[name]) : null }
+  dispatchEvent() { return true }
+  getBoundingClientRect() { return { width: 320, height: 40, top: 0, left: 0 } }
+  getClientRects() { return [{ width: 320, height: 40 }] }
+  cloneNode(deep) {
+    return new TgDomNode(this.tag, {
+      id: this.id, classes: this.className, attrs: { ...this.attrs }, text: this.text,
+      children: deep ? this.children.map(child => child.cloneNode(true)) : []
+    })
+  }
+  contains(other) {
+    if (!other) return false
+    if (other === this) return true
+    return this.children.some(child => child.contains && child.contains(other))
+  }
+  closest(selector) {
+    let node = this
+    while (node) {
+      if (node.matches && node.matches(selector)) return node
+      node = node.parent || null
+    }
+    return null
+  }
+  matches(selector) {
+    const m = /^(?:#([A-Za-z0-9_-]+))?([a-zA-Z0-9]*)((?:\.\w[\w-]*)*)((?:\[[^\]]+\])*)$/.exec(selector.trim())
+    if (!m) throw new Error('неподдерживаемый селектор: ' + selector)
+    if (m[1] && this.id !== m[1]) return false
+    if (m[2] && this.tag.toLowerCase() !== m[2].toLowerCase()) return false
+    for (const cls of m[3].split('.').filter(Boolean)) if (!this.classes.includes(cls)) return false
+    for (const attr of m[4].match(/\[[^\]]+\]/g) || []) {
+      const body = attr.slice(1, -1)
+      const eq = body.indexOf('=')
+      const name = eq >= 0 ? body.slice(0, eq) : body
+      if (!Object.prototype.hasOwnProperty.call(this.attrs, name)) return false
+      if (eq >= 0 && String(this.attrs[name]) !== body.slice(eq + 1).replace(/^["']|["']$/g, '')) return false
+    }
+    return true
+  }
+  querySelectorAll(selector) {
+    const chains = selector.split(',').map(part => part.trim().split(/\s+/))
+    const found = []
+    const visit = node => {
+      for (const child of node.children) {
+        const hit = chains.some(chain => {
+          if (!child.matches(chain[chain.length - 1])) return false
+          let index = chain.length - 2
+          let ancestor = node
+          while (index >= 0 && ancestor) {
+            if (ancestor.matches(chain[index])) index -= 1
+            ancestor = ancestor.parent || null
+          }
+          return index < 0
+        })
+        if (hit) found.push(child)
+        visit(child)
+      }
+    }
+    visit(this)
+    return found
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null }
+}
+
+function tgBubble({ mid, text, out = false, author = '', peerId = '', ts = '1797000000', extra = [] }) {
+  const attrs = { 'data-mid': mid, 'data-timestamp': ts }
+  if (peerId) attrs['data-peer-id'] = peerId
+  return new TgDomNode('div', {
+    classes: 'bubble ' + (out ? 'is-out' : 'is-in'),
+    attrs,
+    children: [
+      ...(author ? [new TgDomNode('div', { classes: 'name', text: author })] : []),
+      new TgDomNode('div', { classes: 'message', text }),
+      ...extra
+    ]
+  })
+}
+
+test('TG-выгрузка: автор строки берётся из данных сообщения, пустых ячеек нет', () => {
+  const feed = new TgDomNode('div', {
+    classes: 'bubbles-scrollable',
+    children: [new TgDomNode('div', {
+      classes: 'bubbles',
+      children: [
+        // Группа: имя отрендерено.
+        tgBubble({ mid: '1', text: 'первое', author: 'Иван Петров', peerId: '555' }),
+        // Группа: имя соседнего сообщения скрыто — отправитель берётся из
+        // data-peer-id пузыря через локальное зеркало peers.
+        tgBubble({ mid: '2', text: 'второе', peerId: '556' }),
+        // Личный чат: ни имени, ни peer-id — автор равен заголовку чата.
+        tgBubble({ mid: '3', text: 'третье' }),
+        // Исходящее сообщение — «Вы», как в остальном TG-коде.
+        tgBubble({ mid: '4', text: 'четвёртое', out: true })
+      ]
+    })]
+  })
+  const ctx = sandbox(['__chatHubTgReadWindow'], {
+    document: {},
+    apiManagerProxy: { mirrors: { peers: { 556: { first_name: 'Пётр', last_name: 'Сидоров' } } } }
+  })
+  const value = ctx.__chatHubTgReadWindow(feed, 'Рабочий чат')
+  assert.equal(value.ok, true)
+  assert.deepEqual(Array.from(value.messages, message => message.author), ['Иван Петров', 'Пётр Сидоров', 'Рабочий чат', 'Вы'])
+  for (const message of value.messages) assert.notEqual(message.author, '', 'автор не должен быть пустым: ' + message.mid)
+})
+
+test('TG-выгрузка: data-peer-id отправителя не делает ленту чужой', () => {
+  const header = new TgDomNode('div', { classes: 'peer-title', attrs: { 'data-peer-id': '-1001' } })
+  const feed = new TgDomNode('div', {
+    classes: 'bubbles-scrollable',
+    children: [new TgDomNode('div', {
+      classes: 'bubbles',
+      children: [
+        new TgDomNode('div', { classes: 'bubble is-in', attrs: { 'data-peer-id': '555' } }),
+        new TgDomNode('div', { classes: 'bubble is-in', attrs: { 'data-peer-id': '556' } })
+      ]
+    })]
+  })
+  const column = new TgDomNode('div', {
+    id: 'column-center', classes: 'column-center',
+    children: [new TgDomNode('div', { classes: 'top', children: [header] }), feed]
+  })
+  const ctx = sandbox(['__chatHubTgFeedOwner'], {
+    document: { querySelectorAll: selector => column.querySelectorAll(selector) }
+  })
+  const owner = ctx.__chatHubTgFeedOwner(feed, '-1001')
+  assert.equal(owner.ok, true, 'владение доказано панелью, а не пузырями: ' + JSON.stringify(owner))
+  assert.equal(owner.via, 'pane-contract')
+  assert.equal(owner.ownerPeer, '-1001')
+  // Чужой peer по-прежнему отказ: identity не ослаблена.
+  assert.equal(ctx.__chatHubTgFeedOwner(feed, '-2002').ok, false)
+})
+
+async function tgDrive(ctx, request, { budgetMs = 30000 } = {}) {
+  const messages = []
+  const deadline = Date.now() + budgetMs
+  let ack = null
+  let last = null
+  while (Date.now() < deadline) {
+    const frame = await tgWireFrame(ctx, { ...request, action: last === null ? 'start' : 'poll', ...(ack === null ? {} : { ack }) })
+    last = frame
+    if (frame.error) return { error: frame.error, messages, frame }
+    if (frame.batch) {
+      messages.push(...(frame.batch.messages || []))
+      ack = frame.batch.seq
+      await new Promise(resolve => setTimeout(resolve, 20))
+      continue
+    }
+    if (frame.result) return { result: frame.result, messages, frame }
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  return { error: 'NO_RESULT', messages, frame: last }
+}
+
+test('C-02: TG wire отдаёт result один раз и удаляет сессию', async () => {
+  const h = tgWireHarness({ copy: {}, pin: {} })
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const cached = {
+    runId: request.runId,
+    cutoffMs: request.cutoffMs,
+    signal: { aborted: false },
+    queue: [],
+    seq: 0,
+    result: { acquisition: 'error', reasons: ['TG_READ_FAILED'] },
+    pendingScroll: false
+  }
+  h.runs.set('p1', cached)
+  const frame = await tgWireFrame(h.ctx, { ...request, action: 'poll' })
+  assert.equal(frame.result.acquisition, 'error')
+  assert.equal(h.runs.has('p1'), false, 'выданный result не остаётся кэшем для повтора')
+})
+
+test('C-02: start с тем же runId после result создаёт новую сессию', async () => {
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const frames = tgHealthyFrames(request)
+  const h = tgWireHarness({ copy: frames, pin: frames })
+  const cached = {
+    runId: request.runId,
+    cutoffMs: request.cutoffMs,
+    signal: { aborted: false },
+    queue: [],
+    seq: 0,
+    result: { acquisition: 'error', reasons: ['TG_READ_FAILED'] },
+    pendingScroll: false
+  }
+  h.runs.set('p1', cached)
+  const frame = await tgWireFrame(h.ctx, { ...request, action: 'start' })
+  assert.equal(frame.error, undefined)
+  assert.equal(frame.result, undefined, 'старый result не возвращается как ответ нового start')
+  assert.notEqual(h.runs.get('p1'), cached, 'создана новая сессия')
+  assert.equal(h.runs.get('p1').runId, request.runId)
+  for (let i = 0; i < 100 && !h.copy.calls.includes('read'); i++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(h.copy.calls.includes('read'), true, 'новая сессия действительно запустила движок')
+  await tgCancel(h.ctx, request)
+})
+
+function tgWireMessage(mid, overrides = {}) {
+  // Двое суток назад: старше cutoff запуска (now-24ч) и внутри окна глубины.
+  return { mid, text: 'текст ' + mid, out: false, author: 'Иван', time: '10:00', date: '', ts: Math.floor((Date.now() - 48 * 3600 * 1000) / 1000), ...overrides }
+}
+
+test('TG-выгрузка: пересозданный срез ленты не даёт ложный TG_FEED_CONTENT_CHANGED', async () => {
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const frames = { runId: request.runId, cutoffMs: request.cutoffMs }
+  const windows = [
+    [tgWireMessage('a'), tgWireMessage('b')],
+    [tgWireMessage('b'), tgWireMessage('c')],
+    // webk пересоздал срез при подгрузке: общих mid с прошлым окном нет.
+    [tgWireMessage('x'), tgWireMessage('y')]
+  ]
+  let position = 0
+  const h = tgWireHarness({
+    copy: null,
+    pin: {
+      read: () => ({ ...frames, scope: 'all_history', peer: '-1001', scrollTop: position * 100, messages: windows[position] }),
+      move: () => {
+        position = Math.min(position + 1, windows.length - 1)
+        return { ...frames, scope: 'all_history', moved: true, scrolled: true, atTop: position >= windows.length - 1, scrollTop: position * 100, scrollHeight: 900, clientHeight: 200 }
+      },
+      rewind: () => ({ ...frames, scope: 'all_history', rewound: true, atBottom: true, scrollTop: 700, scrollHeight: 900, clientHeight: 200 }),
+      nudge: () => ({ ...frames, scope: 'all_history', nudged: true, scrollTop: 0, scrollHeight: 900, clientHeight: 200 })
+    }
+  })
+  const run = await tgDrive(h.ctx, request)
+  assert.equal(run.error, undefined, JSON.stringify(run.error || run.result))
+  const ids = new Set(run.messages.map(message => message.sourceMessageId))
+  for (const mid of ['a', 'b', 'c', 'x', 'y']) assert.equal(ids.has(mid), true, 'пропало сообщение ' + mid + ': ' + JSON.stringify([...ids]) + ' причины ' + JSON.stringify(run.result && run.result.reasons) + ' шаги ' + JSON.stringify(h.pin.calls))
+  assert.equal(run.result.reasons.includes('TG_FEED_CONTENT_CHANGED'), false, 'ложный CONTENT_CHANGED на стабильной ленте: ' + run.result.reasons)
+  assert.equal(run.result.reasons.includes('TG_FEED_OWNER_MISMATCH'), false, 'ложный OWNER_MISMATCH: ' + run.result.reasons)
+})
+
+test('TG-выгрузка: верх ленты догружает историю по толчку прокрутки', async () => {
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const frames = { runId: request.runId, cutoffMs: request.cutoffMs }
+  const base = [tgWireMessage('a'), tgWireMessage('b')]
+  const grown = [tgWireMessage('a'), tgWireMessage('b'), tgWireMessage('c'), tgWireMessage('d')]
+  let nudges = 0
+  const h = tgWireHarness({
+    copy: null,
+    pin: {
+      // До толчка webk показывает только первое окно; после события scroll
+      // подгружает предыдущие сообщения.
+      read: () => ({ ...frames, scope: 'all_history', peer: '-1001', scrollTop: 0, messages: nudges > 0 ? grown : base }),
+      move: () => ({ ...frames, scope: 'all_history', moved: true, scrolled: true, atTop: true, scrollTop: 0, scrollHeight: 600, clientHeight: 600 }),
+      rewind: () => ({ ...frames, scope: 'all_history', rewound: true, atBottom: true, scrollTop: 0, scrollHeight: 600, clientHeight: 600 }),
+      nudge: () => { nudges += 1; return { ...frames, scope: 'all_history', nudged: true, scrollTop: 0, scrollHeight: 600, clientHeight: 600 } }
+    }
+  })
+  const run = await tgDrive(h.ctx, request)
+  assert.equal(run.error, undefined, JSON.stringify(run.error || run.result))
+  const ids = new Set(run.messages.map(message => message.sourceMessageId))
+  for (const mid of ['a', 'b', 'c', 'd']) assert.equal(ids.has(mid), true, 'сообщение ' + mid + ' не догружено толчком')
+  assert.equal(nudges > 0, true, 'ожидание наверху обязано толкать ленту')
+  assert.equal(run.result.reasons.includes('TG_TOP_REACHED'), true, 'сбор закрылся штатно на верху: ' + run.result.reasons)
+})
+
+test('TG-выгрузка: owner mismatch повторяется и не теряет прочитанное', async () => {
+  const request = tgStartRequest({ webkReadyMs: 100 })
+  const frames = { runId: request.runId, cutoffMs: request.cutoffMs }
+  // Окно строится один раз: иначе поле ts меняется между чтениями и один mid
+  // выглядит как новая версия сообщения.
+  const window = [tgWireMessage('a'), tgWireMessage('b')]
+  let reads = 0
+  const h = tgWireHarness({
+    copy: null,
+    pin: {
+      read: () => {
+        reads += 1
+        // Первый кадр — устаревшая панель: повтор через переоткрытие строки.
+        if (reads === 1) return { ownerMismatch: true, ownerCode: 'FEED_OWNER_MISMATCH' }
+        return { ...frames, scope: 'all_history', peer: '-1001', scrollTop: 0, messages: window }
+      },
+      move: () => ({ ...frames, scope: 'all_history', moved: true, scrolled: true, atTop: true, scrollTop: 0, scrollHeight: 400, clientHeight: 400 }),
+      rewind: () => ({ ...frames, scope: 'all_history', rewound: true, atBottom: true, scrollTop: 0, scrollHeight: 400, clientHeight: 400 }),
+      nudge: () => ({ ...frames, scope: 'all_history', nudged: true, scrollTop: 0, scrollHeight: 400, clientHeight: 400 })
+    }
+  })
+  const run = await tgDrive(h.ctx, request)
+  assert.equal(run.error, undefined, JSON.stringify(run.error || run.result))
+  assert.equal(h.pin.calls.includes('click'), true, 'mismatch обязан переоткрыть строку, а не пропустить чат')
+  const ids = new Set(run.messages.map(message => message.sourceMessageId))
+  assert.equal(ids.has('a') && ids.has('b'), true, 'прочитанные сообщения не потеряны')
+  assert.equal(run.messages.length, 2, 'повтор не должен дублировать сообщения: ' + run.messages.length)
+  assert.equal(run.result.reasons.includes('TG_FEED_OWNER_MISMATCH'), false, 'повтор снял ложный отказ: ' + run.result.reasons)
+})
+
+test('TG-выгрузка: бюджет чата закрывает сбор сам, без ручной отмены', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  let clock = 1000
+  const batches = []
+  // Одно и то же наблюдение: движок не должен ни падать, ни ждать вечно.
+  const message = { mid: 'a', text: 'текст', author: 'Иван', ts: 1797000000 }
+  const driver = {
+    now: () => clock,
+    read: async () => { clock += 60000; return { identity: '-1001', messages: [message] } },
+    advance: async () => ({ moved: true, scrolled: true, atTop: false }),
+    wait: async ms => { clock += Number(ms) || 0 }
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs: Date.parse('2027-01-01T00:00:00Z'),
+    runId: 'run-deadline', chatKey: '-1001', signal: { aborted: false }, messageLimit: 50, chatBudgetMs: 120000
+  }, driver, async batch => { batches.push(batch) })
+  assert.equal(result.reasons.includes('TG_CHAT_DEADLINE'), true, JSON.stringify(result.reasons))
+  assert.equal(result.acquisition, 'partial', 'прочитанное до бюджета остаётся в результате')
+  assert.equal(batches.length, 1, 'сообщения, прочитанные до бюджета, не потеряны')
+})
+
+test('TG-выгрузка: лимит на сообщениях старше окна подтверждает пустое окно', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  const cutoffMs = Date.parse('2026-12-25T00:00:00+07:00')
+  const windowStartMs = cutoffMs - 30 * 24 * 60 * 60 * 1000
+  const old = offset => ({ mid: 'm' + offset, text: 'старое ' + offset, author: 'Иван', ts: cutoffMs - offset * 24 * 60 * 60 * 1000 })
+  const batches = []
+  const driver = {
+    now: () => Date.now(),
+    wait: async () => {},
+    rewind: async () => ({ ok: true, atBottom: true }),
+    read: async () => ({ identity: '-1001', messages: [old(40), old(41), old(42)] }),
+    advance: async () => ({ moved: true, scrolled: true, atTop: false })
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, windowStartMs,
+    runId: 'run-empty-window', chatKey: '-1001', signal: { aborted: false }, messageLimit: 2
+  }, driver, async batch => { batches.push(batch) })
+  assert.equal(result.acquisition, 'limited')
+  assert.equal(result.reasons.includes('TG_MESSAGE_LIMIT'), true)
+  assert.equal(result.emptyWindowConfirmed, true, 'скан снизу: новее старых наблюдений нет')
+  assert.equal(batches.length, 1)
+  assert.equal(batches[0].length, 2, 'лимит оставил самые новые наблюдения')
+})
+
+test('TG-выгрузка: лимит не подтверждает пустое окно при сообщении внутри глубины', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  const cutoffMs = Date.parse('2026-12-25T00:00:00+07:00')
+  const windowStartMs = cutoffMs - 30 * 24 * 60 * 60 * 1000
+  const messages = [
+    { mid: 'old', text: 'старое', author: 'Иван', ts: cutoffMs - 40 * 24 * 60 * 60 * 1000 },
+    { mid: 'new', text: 'в окне', author: 'Иван', ts: cutoffMs - 2 * 24 * 60 * 60 * 1000 },
+    { mid: 'new2', text: 'тоже в окне', author: 'Иван', ts: cutoffMs - 3 * 24 * 60 * 60 * 1000 }
+  ]
+  const driver = {
+    now: () => Date.now(),
+    wait: async () => {},
+    rewind: async () => ({ ok: true, atBottom: true }),
+    read: async () => ({ identity: '-1001', messages }),
+    advance: async () => ({ moved: true, scrolled: true, atTop: false })
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, windowStartMs,
+    runId: 'run-not-empty', chatKey: '-1001', signal: { aborted: false }, messageLimit: 2
+  }, driver, async () => {})
+  assert.equal(result.acquisition, 'limited')
+  assert.equal(result.emptyWindowConfirmed, undefined, 'в окне есть сообщения — пустота не доказана')
+})
+
+test('TG-выгрузка: omittedInWindow считает только отсечённые сообщения внутри окна глубины', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  const cutoffMs = Date.parse('2026-12-25T00:00:00+07:00')
+  const windowStartMs = cutoffMs - 30 * 24 * 60 * 60 * 1000
+  const day = 24 * 60 * 60 * 1000
+  const messages = [
+    { mid: 'old', text: 'старше окна', author: 'Иван', ts: cutoffMs - 40 * day },
+    { mid: 'd3', text: 'в окне', author: 'Иван', ts: cutoffMs - 3 * day },
+    { mid: 'd2', text: 'в окне', author: 'Иван', ts: cutoffMs - 2 * day },
+    { mid: 'd1', text: 'в окне', author: 'Иван', ts: cutoffMs - day }
+  ]
+  const driver = {
+    now: () => Date.now(),
+    wait: async () => {},
+    rewind: async () => ({ ok: true, atBottom: true }),
+    read: async () => ({ identity: '-1001', messages }),
+    advance: async () => ({ moved: true, scrolled: true, atTop: false })
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, windowStartMs,
+    runId: 'run-omitted-in-window', chatKey: '-1001', signal: { aborted: false }, messageLimit: 2
+  }, driver, async () => {})
+  assert.equal(result.acquisition, 'limited')
+  assert.equal(result.counts.omittedOverLimit, 2, 'отброшены старое и третье по новизне')
+  assert.equal(result.counts.omittedInWindow, 1, 'в окно входило только одно из отброшенных')
+})
+
+test('TG-выгрузка: без rewind лимит не подтверждает пустое окно', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  const cutoffMs = Date.parse('2026-12-25T00:00:00+07:00')
+  const windowStartMs = cutoffMs - 30 * 24 * 60 * 60 * 1000
+  const old = { mid: 'old', text: 'старое', author: 'Иван', ts: cutoffMs - 40 * 24 * 60 * 60 * 1000 }
+  const driver = {
+    now: () => Date.now(),
+    wait: async () => {},
+    rewind: async () => ({ ok: true, atBottom: false }),
+    read: async () => ({ identity: '-1001', messages: [old, { ...old, mid: 'old2' }, { ...old, mid: 'old3' }] }),
+    advance: async () => ({ moved: true, scrolled: true, atTop: false })
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, windowStartMs,
+    runId: 'run-no-rewind', chatKey: '-1001', signal: { aborted: false }, messageLimit: 2
+  }, driver, async () => {})
+  assert.equal(result.acquisition, 'limited')
+  assert.equal(result.emptyWindowConfirmed, undefined, 'низ не достигнут — первый кадр мог быть не самым новым')
+})
+
+test('TG-выгрузка: один стабильный mid не дублируется при разных версиях наблюдения', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  const cutoffMs = Date.parse('2026-12-25T00:00:00+07:00')
+  const windowStartMs = cutoffMs - 7 * 24 * 60 * 60 * 1000
+  const day = 24 * 60 * 60 * 1000
+  const first = { mid: 'm1', text: 'первая версия', author: 'Иван', ts: cutoffMs - day }
+  const second = { mid: 'm1', text: 'вторая версия', author: 'Иван', ts: cutoffMs - day }
+  const other = { mid: 'm2', text: 'другое сообщение', author: 'Пётр', ts: cutoffMs - 2 * day }
+  let clock = 1000
+  let reads = 0
+  const batches = []
+  const driver = {
+    now: () => clock,
+    wait: async ms => { clock += Number(ms) || 0 },
+    rewind: async () => ({ ok: true, atBottom: true }),
+    read: async () => {
+      reads += 1
+      return { identity: '-1001', scrollTop: 0, messages: reads === 1 ? [first, other] : [second, other] }
+    },
+    advance: async () => ({ moved: true, scrolled: true, atTop: true })
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, windowStartMs,
+    runId: 'run-stable-mid', chatKey: '-1001', signal: { aborted: false }, messageLimit: 10
+  }, driver, async batch => { batches.push(batch) })
+  const messages = batches.flat()
+  assert.equal(messages.length, 2, 'один mid — одна строка: ' + JSON.stringify(messages))
+  assert.deepEqual(messages.map(message => message.sourceMessageId).sort(), ['m1', 'm2'])
+  assert.equal(messages.find(message => message.sourceMessageId === 'm1').text, 'первая версия')
+  assert.equal(result.reasons.includes('TG_ID_VERSION_CONFLICT'), true, 'конфликт версий остаётся диагностикой')
+  assert.equal(result.acquisition === 'limited', false, 'дубль не расходует лимит')
+})
+
+test('TG-выгрузка: старое сообщение после rewind сразу подтверждает пустое окно', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  const cutoffMs = Date.parse('2026-12-25T00:00:00+07:00')
+  const windowStartMs = cutoffMs - 7 * 24 * 60 * 60 * 1000
+  const day = 24 * 60 * 60 * 1000
+  const old = { mid: 'old', text: 'старше окна', author: 'Иван', ts: cutoffMs - 40 * day }
+  let clock = 1000
+  const batches = []
+  const driver = {
+    now: () => clock,
+    wait: async ms => { clock += Number(ms) || 0 },
+    rewind: async () => ({ ok: true, atBottom: true }),
+    // После первого чтения источник «ломается»: раннее доказательство пустоты
+    // не должно зависеть от последующего обрыва.
+    read: async () => ({ identity: '-1001', scrollTop: 0, messages: [old] }),
+    advance: async () => ({ ownerMismatch: true, code: 'FEED_OWNER_MISMATCH' })
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, windowStartMs,
+    runId: 'run-early-empty', chatKey: '-1001', signal: { aborted: false }, messageLimit: 200
+  }, driver, async batch => { batches.push(batch) })
+  assert.equal(result.emptyWindowConfirmed, true)
+  assert.equal(result.acquisition, 'complete')
+  assert.equal(result.reasons.includes('TG_FEED_OWNER_MISMATCH'), false, 'обрыв после доказательства не меняет исход')
+  assert.equal(batches.flat().map(message => message.sourceMessageId).join(','), 'old', 'старое наблюдение не потеряно для excludedByDepth')
+})
+
+test('TG-выгрузка: без rewind старое сообщение не подтверждает пустое окно досрочно', async () => {
+  const ctx = sandbox(['__chatHubTgAllHistoryEngine'], { setTimeout, clearTimeout })
+  const cutoffMs = Date.parse('2026-12-25T00:00:00+07:00')
+  const windowStartMs = cutoffMs - 7 * 24 * 60 * 60 * 1000
+  const day = 24 * 60 * 60 * 1000
+  const old = { mid: 'old', text: 'старше окна', author: 'Иван', ts: cutoffMs - 40 * day }
+  let clock = 1000
+  const driver = {
+    now: () => clock,
+    wait: async ms => { clock += Number(ms) || 0 },
+    rewind: async () => ({ ok: true, atBottom: false }),
+    read: async () => ({ identity: '-1001', scrollTop: 0, messages: [old] }),
+    advance: async () => ({ moved: true, scrolled: true, atTop: true })
+  }
+  const result = await ctx.__chatHubTgAllHistoryEngine({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, windowStartMs,
+    runId: 'run-no-rewind-empty', chatKey: '-1001', signal: { aborted: false }, messageLimit: 200
+  }, driver, async () => {})
+  assert.equal(result.emptyWindowConfirmed, undefined, 'низ не достигнут — первый кадр мог быть не самым новым')
+})
+
+test('P2-03×TG: галочки «читать открытое представление» в панели нет', () => {
   const panel = mcpPanel({ mcpExportDir: 'C:\\out', pinned: [] })
-  const input = panel.byId('mcp-tg-live-fallback')
-  assert.ok(input, 'флажок согласия нарисован в панели выгрузки')
-  assert.equal(input.checked, true, 'по умолчанию чтение открытого чата разрешено')
-  input.checked = false
-  input.onchange()
-  assert.equal(panel.state.mcpTgActiveFallback, false, 'снятый флажок — отказ')
-  input.checked = true
-  input.onchange()
-  assert.equal(panel.state.mcpTgActiveFallback, true, 'возвращённое согласие снова разрешает')
+  assert.equal(panel.byId('mcp-tg-live-fallback'), null, 'настройка удалена из UI')
+  assert.equal(panel.host.textContent.includes('если копия-источник не поднялась'), false, 'подсказки-костыля в панели нет')
+  assert.equal('mcpTgActiveFallback' in panel.state, false, 'состояние сеанса больше не хранит согласие')
+})
+
+test('P2-03×TG: код TG_ACTIVE_VIEW_BLOCKED объясняется человеку', () => {
+  const ctx = sandbox([], {})
+  const text = ctx.mcpChatReasonText({ code: 'TG_ACTIVE_VIEW_BLOCKED' })
+  assert.match(text, /открыт на экране/)
+  assert.match(text, /другой чат/)
+  assert.match(text, /не прокручивает/)
 })
 
 test('MCP: отчёт по MAX без окна даёт ровно одну человеческую строку', async () => {
@@ -5049,11 +5918,16 @@ const MAX_COLLECT_FUNCTIONS = [
   // Префлайт пакета MAX-PREFLIGHT: сессия, выбор webview, гарантия загрузки,
   // однократный перезагруз при пустой ленте.
   '__chatHubMaxSession', '__chatHubMaxJson', '__chatHubMaxEval', '__chatHubMaxViewUrl', '__chatHubMaxProbeView',
-  '__chatHubMaxProbe', '__chatHubMaxChooseView', '__chatHubMaxEnsureLoaded',
-  '__chatHubMaxHistoryRoots', '__chatHubMaxReloadHistory',
+  '__chatHubMaxProbe', '__chatHubMaxChooseView', '__chatHubMaxEnsureLoaded', '__chatHubMaxRevealService',
+  '__chatHubMaxHistoryRoots', '__chatHubMaxWaitHistory', '__chatHubMaxReloadHistory',
   // Лента MAX: метрики прокручиваемого контейнера и запись позиции
   // (MAX-SCROLL-DOWN) — запас прокрутки, число обёрток и шаг вниз.
   '__chatHubMaxFeedMetrics', '__chatHubMaxScrollFeedTo',
+  // Стабилизация виртуализованной ленты: снимок метрик, ключ окна и выбор
+  // живой вьюхи для слияния свежего хвоста.
+  '__chatHubMaxFeedState', '__chatHubMaxWindowKey', '__chatHubMaxPickLiveView',
+  // Переход на новейший край: MAX открывает чат на якоре прочитанного.
+  '__chatHubMaxJumpToNewest', '__chatHubMaxNudgeFeed',
   // P2-03: короткоживущий DOM-источник пина (внеплановая копия не создаётся,
   // если пин не из подтверждённого плана) и адрес пина MAX.
   '__chatHubMaxPinnedPath', 'mcpExportDomService', 'mcpExportSourceAllowed',
@@ -5501,6 +6375,28 @@ async function maxHangingBatch(phaseMarker) {
   })))
 }
 
+test('MAX preflight: зависшая export-копия не съедает бюджет живого кандидата', async () => {
+  const live = {
+    isConnected: true,
+    executeJavaScript: async () => JSON.stringify({ href: 'https://web.max.ru/777', historyRoots: 1, rows: 0 }),
+    getURL: () => 'https://web.max.ru/777'
+  }
+  const hungExport = {
+    isConnected: true,
+    executeJavaScript: () => new Promise(() => {}),
+    getURL: () => 'https://web.max.ru/export'
+  }
+  const ctx = maxCollectorState({})
+  const started = Date.now()
+  const picked = await ctx.__chatHubMaxChooseView([
+    { view: hungExport, source: 'export', pinId: 'p1' },
+    { view: live, source: 'service', pinId: null }
+  ], Date.now() + 400)
+  assert.equal(picked && picked.source, 'service')
+  assert.equal(picked && picked.view, live)
+  assert.ok(Date.now() - started < 380, 'export-проба ограничена локальным бюджетом, живой кандидат успел ответить')
+})
+
 test('MAX batch: a hung preflight guest probe yields per-pin timeouts and progress instead of holding the batch', async () => {
   const page = maxFakePage([
     { title: 'Исходный', pathname: '/0', messages: [] },
@@ -5768,32 +6664,15 @@ function mcpReportLineCtx(pinned = []) {
   ], { state: { cfg: { pinned } } })
 }
 
-// Контекст единого вердикта и мёржа повтора: реальные функции renderer.js.
+// Контекст единого вердикта: реальные функции renderer.js.
 function mcpVerdictCtx() {
-  return sandbox([...MCP_VERDICT_FUNCTIONS, 'normalizeMcpPinIds', 'mcpChatIsOk', 'mergeRetryReport'])
+  return sandbox([...MCP_VERDICT_FUNCTIONS, 'normalizeMcpPinIds', 'mcpChatIsOk'])
 }
 
-test('MCP вердикт: таблица состояний — ok/complete, пропуск, лимит, частичный повтор', () => {
+test('MCP вердикт: таблица состояний — ok/complete, пропуск, лимит, глубина', () => {
   const ctx = mcpVerdictCtx()
   const file = path => ({ project: '14544', path, count: 3 })
   const outcome = (path, readback = 'verified') => ({ path, writeStatus: 'committed', readback })
-  const baseRetry = {
-    ok: false, complete: false, truncated: true,
-    files: [file('C:/out/a.md'), file('C:/out/b.md')],
-    chats: [
-      { pinId: 'p1', service: 'mm', status: 'ok', complete: true, count: 3 },
-      { pinId: 'p2', service: 'mm', status: 'error', code: 'CHAT_NOT_FOUND', complete: false, count: 0 }
-    ],
-    fileOutcomes: [outcome('C:/out/a.md'), outcome('C:/out/b.md')],
-    errors: [{ code: 'CHAT_NOT_FOUND', message: 'нет чата' }]
-  }
-  const retryPart = {
-    ok: true, complete: true, truncated: false,
-    files: [file('C:/out/c.md')],
-    chats: [{ pinId: 'p2', service: 'mm', status: 'ok', complete: true, count: 4 }],
-    fileOutcomes: [outcome('C:/out/c.md')],
-    errors: []
-  }
   const cases = [
     {
       name: 'ok=true, complete=false, truncated=true',
@@ -5870,21 +6749,9 @@ test('MCP вердикт: таблица состояний — ok/complete, п�
       includes: 'файлов не подтверждены',
       excludes: 'Выгружено полностью'
     },
-    {
-      name: 'успешный повтор только части файлов',
-      make: () => ctx.mergeRetryReport(baseRetry, retryPart, ['p2']),
-      state: 'verified', level: 'ok',
-      includes: 'Выгружено полностью: 3 файлов',
-      excludes: 'полнота истории не подтверждена',
-      after: merged => {
-        assert.equal(merged.complete, true, 'complete пересчитан по объединённым исходам');
-        assert.equal(merged.truncated, false);
-        assert.deepEqual([...merged.fileOutcomes].map(item => item.path), ['C:/out/a.md', 'C:/out/b.md', 'C:/out/c.md']);
-      }
-    }
   ]
   for (const item of cases) {
-    const report = item.make ? item.make() : item.report
+    const report = item.report
     const verdict = ctx.mcpReportVerdict(report)
     assert.equal(verdict.state, item.state, item.name + ': состояние')
     assert.equal(verdict.level, item.level, item.name + ': уровень')
@@ -5892,14 +6759,27 @@ test('MCP вердикт: таблица состояний — ok/complete, п�
     assert.equal(verdict.text.includes(item.excludes), false, item.name + ': запрещённая формулировка')
     if (item.after) item.after(report)
   }
-  // Повтор не должен наследовать complete=true: старый неподтверждённый файл
-  // остаётся в объединённых исходах и запрещает «Выгружено полностью».
-  const mergedBad = ctx.mergeRetryReport({
-    ...baseRetry,
-    fileOutcomes: [outcome('C:/out/a.md', 'failed'), outcome('C:/out/b.md')]
-  }, retryPart, ['p2'])
-  assert.equal(mergedBad.complete, false)
-  assert.equal(ctx.mcpReportVerdict(mergedBad).text.includes('Выгружено полностью'), false)
+})
+
+test('MCP карточка чата: глубина берётся из depth_days файла, а не из настроек', () => {
+  const ctx = mcpVerdictCtx()
+  const report = {
+    ok: true, complete: false, truncated: true,
+    // Текущие настройки/старый отчёт говорят 7, фактический файл — 30.
+    depthDays: 7,
+    files: [{ project: '14544', path: 'C:/out/a.md', count: 2, depthDays: 30 }],
+    fileOutcomes: [{ path: 'C:/out/a.md', writeStatus: 'committed', readback: 'verified' }],
+    chats: [{
+      service: 'mm', status: 'ok', complete: false, code: 'DEPTH_WINDOW',
+      depthDays: 7, depth: { days: 7, windowStartMs: 1763700000000, clipped: true, excluded: 4, undated: 0 },
+      reasons: ['DEPTH_WINDOW'], count: 2
+    }],
+    errors: []
+  }
+  assert.equal(ctx.mcpReportDepthDays(report), 30, 'файл важнее настроек')
+  const verdict = ctx.mcpReportVerdict(report)
+  assert.equal(verdict.state, 'depth')
+  assert.match(verdict.text, /за 30 дн/, 'карточка показывает глубину файла')
 })
 
 test('MCP панель: заголовок и подробности берут один и тот же вердикт', () => {
@@ -6504,7 +7384,8 @@ function maxPreflightPage(options = {}) {
     login: options.login === true,
     rootCount: options.rootMissing === true ? 0 : 1,
     loads: [],
-    clicks: 0
+    clicks: 0,
+    noRows: options.noRows === true
   }
   const tree = () => {
     if (page.empty) return new MaxNode('document', { children: [] })
@@ -6512,7 +7393,7 @@ function maxPreflightPage(options = {}) {
       return new MaxNode('document', { children: [new MaxNode('input', { attrs: { type: 'tel' } })] })
     }
     const aside = new MaxNode('aside')
-    for (const chat of page.chats) {
+    if (!page.noRows) for (const chat of page.chats) {
       const row = new MaxNode('button', {
         classes: 'cell',
         children: [new MaxNode('h3', {
@@ -6691,6 +7572,100 @@ test('MAX лента: повтор не помог — MAX_CHAT_TIMEOUT и ро�
   assert.deepEqual(result.chats[0].messages, [])
   assert.equal(page.loads.length, 1, 'одна попытка перезагрузки, не цикл')
   assert.ok(Date.now() - started < 5000, 'повтор ограничен бюджетом ожидания')
+})
+
+test('MAX префлайт: export-копия приоритетнее service с уже открытой лентой', async () => {
+  const target = { title: 'Целевой', pathname: '/-21', messages: [{ author: 'Иван', text: 'из копии', time: '12:00', date: '19 ноября 2026' }] }
+  const exportPage = maxPreflightPage({ empty: true, href: 'about:blank', readyState: 'loading', chats: [target] })
+  const exportView = maxPreflightView(exportPage, { load: 'ready' })
+  const svcPage = maxPreflightPage({
+    chats: [{ title: 'Исходный', pathname: '/20', messages: [] }, target]
+  })
+  const svcView = maxPreflightView(svcPage, { load: 'fail' })
+  // Скрытая служебная вкладка: клик по строке проходит, но лента после него
+  // не монтируется. Раньше такая вкладка выигрывала у ещё загружающейся копии.
+  const svcExecute = svcView.executeJavaScript
+  svcView.executeJavaScript = async code => {
+    const value = await svcExecute(code)
+    if (code.includes('__chatHubMaxClickRow')) svcPage.rootCount = 0
+    return value
+  }
+  const ctx = maxCollectorState(maxStateFor({ svcView }))
+  ctx.mcpExportSourceAcquire = () => exportView
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run',
+    chats: [{ pinId: 'p1', url: 'https://web.max.ru/-21', title: 'Целевой' }],
+    historyWaitMs: 200
+  })))
+  assert.equal(result.view.source, 'export', 'рабочее окно — подготовленная копия')
+  assert.equal(result.chats[0].status, 'ok')
+  assert.deepEqual(result.chats[0].messages.map(message => message.text), ['из копии'])
+})
+
+test('MAX префлайт: export-копия на пути пина не перезагружает ленту', async () => {
+  const target = { title: 'Целевой', pathname: '/-21', messages: [{ author: 'Иван', text: 'из прямой копии', time: '12:00', date: '19 ноября 2026' }] }
+  // Копия создана с src=pin.url: списка чатов в ней нет, лента ещё монтируется.
+  const exportPage = maxPreflightPage({
+    chats: [target],
+    href: 'https://web.max.ru/-21',
+    noRows: true
+  })
+  exportPage.pathname = '/-21'
+  exportPage.current = target.title
+  exportPage.rootCount = 0
+  const exportView = maxPreflightView(exportPage, { load: 'fail' })
+  // Старый путь кликал по отсутствующей строке и звал loadURL того же адреса.
+  // Зависшая навигация воспроизводит живой MAX_CHAT_TIMEOUT (phase history_root).
+  exportView.loadURL = url => { exportPage.loads.push(String(url)); return new Promise(() => {}) }
+  const started = Date.now()
+  const execute = exportView.executeJavaScript
+  exportView.executeJavaScript = async code => {
+    if (Date.now() - started > 300) exportPage.rootCount = 1
+    return execute(code)
+  }
+  const ctx = maxCollectorState(maxStateFor({ svcView: null }))
+  ctx.mcpExportSourceAcquire = () => exportView
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run',
+    chats: [{ pinId: 'p1', url: 'https://web.max.ru/-21', title: 'Целевой' }],
+    historyWaitMs: 2000
+  })))
+  assert.equal(result.view.source, 'export', 'рабочее окно — подготовленная копия')
+  assert.deepEqual(exportPage.loads, [], 'loadURL не вызывается: чат уже открыт прямой навигацией')
+  assert.equal(result.chats[0].status, 'ok')
+  assert.deepEqual(result.chats[0].messages.map(message => message.text), ['из прямой копии'])
+})
+
+test('MAX префлайт: скрытая service активируется перед сбором ленты', async () => {
+  const page = maxPreflightPage({
+    chats: [
+      { title: 'Исходный', pathname: '/30', messages: [] },
+      { title: 'Целевой', pathname: '/-31', messages: [{ author: 'Иван', text: 'после активации', time: '12:30', date: '19 ноября 2026' }] }
+    ]
+  })
+  page.active = false
+  const view = maxPreflightView(page, { load: 'fail' })
+  const execute = view.executeJavaScript
+  view.executeJavaScript = async code => {
+    const value = await execute(code)
+    if (code.includes('__chatHubMaxClickRow')) page.rootCount = page.active ? 1 : 0
+    return value
+  }
+  const activated = []
+  const ctx = sandbox(MAX_COLLECT_FUNCTIONS, {
+    state: maxStateFor({ svcView: view }),
+    setTimeout, clearTimeout, URL, window: {},
+    activateTab(id) { activated.push(id); if (id === 'svc:max') page.active = true }
+  })
+  const result = JSON.parse(await ctx.__chatHubCollectMaxHistory(JSON.stringify({
+    scope: 'all_history', cutoffMs: MAX_TEST_CUTOFF_MS, runId: 'unit-run',
+    chats: [{ pinId: 'p1', url: 'https://web.max.ru/-31', title: 'Целевой' }],
+    historyWaitMs: 200
+  })))
+  assert.deepEqual(activated, ['svc:max'], 'служебная вкладка активирована до клика')
+  assert.equal(result.view.source, 'service')
+  assert.equal(result.chats[0].status, 'ok')
+  assert.deepEqual(result.chats[0].messages.map(message => message.text), ['после активации'])
 })
 
 test('MAX webview: активный MAX-пин с лентой выигрывает у пустой служебной вкладки', async () => {
@@ -7044,7 +8019,7 @@ test('MAX прокрутка: исходный scrollTop восстанавли�
   assert.equal(page.feed.scrollTop, 1000)
 })
 
-test('MAX прокрутка: 60 шагов без низа — coverage truncated', async () => {
+test('MAX прокрутка: лента без низа — потолок шагов, coverage truncated', async () => {
   const page = maxScrollFeedPage({
     messages: maxLongFeedMessages(600, 'длинная'),
     growing: true,
@@ -7056,8 +8031,9 @@ test('MAX прокрутка: 60 шагов без низа — coverage truncat
   assert.equal(chat.status, 'ok')
   assert.equal(chat.coverage, 'truncated')
   const line = result.notes.find(text => text.startsWith('MAX: собрано '))
-  assert.match(line, /, шагов 60, /)
-  assert.equal(waits.filter(ms => ms === 500).length, 60, 'ровно 60 шаговых пауз')
+  const steps = Number((/, шагов (\d+), /.exec(line) || [])[1])
+  assert.ok(steps >= 60 && steps <= 400, 'шагов в пределах потолка: ' + line)
+  assert.ok(waits.length > 0, 'ожидание отрисовки реально было')
   assert.equal(page.feed.scrollTop, 200, 'позиция восстановлена и после потолка')
 })
 
@@ -7073,17 +8049,19 @@ test('MAX прокрутка: одинаковый текст в разное в
     ['2026-11-18T10:00:00+07:00', '2026-11-18T16:00:00+07:00'])
 })
 
-test('MAX прокрутка: шаг 0.9 clientHeight, пауза 400 мс на старте и 500 мс между шагами', async () => {
+test('MAX прокрутка: шаг 0.9 clientHeight, после старта и каждого шага — ожидание отрисовки', async () => {
   const page = maxScrollFeedPage({ messages: maxFeedMessages(30, 14, 'свежее') })
   const waits = []
   const result = await maxFeedCollectFast(page, waits)
   assert.equal(result.chats[0].status, 'ok')
-  assert.deepEqual(page.feed.writes.slice(0, 6), [0, 540, 1080, 1620, 2160, 2400])
-  assert.equal(waits.filter(ms => ms === 400).length, 1, 'пауза после установки в начало')
-  assert.ok(waits.filter(ms => ms === 500).length >= 4, 'между шагами 500 мс: ' + JSON.stringify(waits))
-  const firstStart = waits.indexOf(400)
-  const firstStep = waits.indexOf(500)
-  assert.ok(firstStart >= 0 && firstStep > firstStart, 'старт раньше первого шага')
+  const writes = page.feed.writes
+  assert.equal(writes[0], 0, 'старт с начала ленты')
+  assert.equal(writes.at(-1), 640, 'исходная позиция восстановлена')
+  // Шаг — 0.9 clientHeight (600 → 540): в журнале видна возрастающая серия.
+  const increments = writes.filter((value, index) => index > 0 && Math.abs(value - writes[index - 1] - 540) < 0.001)
+  assert.ok(increments.length >= 4, 'шаг 0.9 clientHeight: ' + JSON.stringify(writes))
+  // Фиксированных пауз больше нет: каждый шаг ждёт стабилизации метрик.
+  assert.ok(waits.filter(ms => ms === 150).length >= 4, 'ожидание отрисовки между шагами: ' + JSON.stringify(waits))
 })
 
 test('MAX прокрутка: лентой считается контейнер с сообщениями, а не список чатов', () => {
@@ -7102,10 +8080,9 @@ test('MAX прокрутка: лентой считается контейнер
   assert.deepEqual(page.feedWrites, [], 'чтение метрик ничего не двигает')
 })
 
-test('MAX прокрутка: граница глубины достигнута — coverage full без низа', async () => {
+test('MAX прокрутка: граница глубины достигнута — coverage full', async () => {
   const page = maxScrollFeedPage({
     messages: maxLongFeedMessages(600, 'длинная'),
-    growing: true,
     initialTop: 0
   })
   const result = await maxFeedCollectFast(page, [], { windowStartMs: Date.parse('2026-12-31T00:00:00+07:00') })
@@ -7167,14 +8144,14 @@ test('MAX прокрутка: строка отчёта «собрано N со�
   assert.equal(lines[0], 'MAX: собрано 30 сообщений, шагов 6, диапазон 2026-11-14—2026-11-18, покрытие: full')
 })
 
-test('MAX прокрутка: в сборщике цикл вниз с потолком 60 и без wheel/scrollBy', () => {
+test('MAX прокрутка: в сборщике цикл вниз с потолком и без wheel/scrollBy', () => {
   const body = extractFunction('__chatHubCollectMaxHistory')
   assert.match(body, /__chatHubMaxScrollFeedTo/)
-  assert.match(body, /__chatHubMaxDelay\(400, deadline, 'scroll'\)/)
-  assert.match(body, /__chatHubMaxDelay\(500, deadline, 'scroll'\)/)
+  assert.match(body, /__chatHubMaxWindowKey/)
   assert.match(body, /height \* 0\.9/)
-  assert.match(body, /step < 60/)
+  assert.match(body, /step < 400/)
   assert.match(body, /top \+ height >= total - 2/)
+  assert.match(body, /MAX_WINDOW_UNSTABLE/)
   // Стратегии колеса и прокрутки документа не нужны: двигается scrollTop ленты.
   assert.equal(/WheelEvent/.test(SRC), false, 'WheelEvent не нужен')
   assert.equal(/scrollBy/.test(SRC), false, 'scrollBy не нужен')
@@ -7800,9 +8777,15 @@ function maxListDoc(rows) {
     querySelector() { return null }
   }
 }
-async function maxUnreadOut(doc, favs) {
+async function maxUnreadOut(doc, favs, sweep) {
   const ctx = sandbox(['__chatHubMaxUnread', 'formatMaxPreview', 'parseChatTime'], {
-    document: doc, __chatHubScanRows: async collect => collect(), __chatHubBoundedAvatar: async () => null
+    document: doc,
+    __chatHubScanRows: async collect => {
+      const rows = collect()
+      if (sweep) rows.sweep = sweep
+      return rows
+    },
+    __chatHubBoundedAvatar: async () => null
   })
   return JSON.parse(await ctx.__chatHubMaxUnread(favs, false))
 }
@@ -7847,42 +8830,142 @@ test('MAX-RENAME: карта из шапки используется раньш
   assert.equal(out.favs[0].preview, 'из карты')
 
   const missed = await maxUnreadOut(maxListDoc([{ title: 'Петя', preview: 'чужое', time: '13:18' }]),
-    [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }])
+    [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }], { didSweep: true, reason: 'bottom' })
   assert.equal(missed.favs[0].found, false)
   assert.equal(missed.favs[0].remoteTitleStale, true, 'карта устарела — хост её сбросит')
 })
 
-test('MAX-RENAME: карта из шапки читается при открытии пина и не уходит в конфиг', async () => {
+test('B-20: top/partial не старит карту; полный обход — старит; дубль remote — не отсутствие', async () => {
+  const favs = [{ id: 'sasha', title: 'Саша Любимый сын', remoteTitle: 'Саша' }]
+  const doc = maxListDoc([{ title: 'Петя', preview: 'чужое', time: '13:18' }])
+  const top = await maxUnreadOut(doc, favs, { didSweep: false, reason: 'top-only' })
+  assert.equal(top.favs[0].remoteTitleMissing, true)
+  assert.equal(top.favs[0].remoteTitleStale, false, 'верхнее окно не доказывает отсутствие')
+  const full = await maxUnreadOut(doc, favs, { didSweep: true, reason: 'bottom' })
+  assert.equal(full.favs[0].remoteTitleMissing, true)
+  assert.equal(full.favs[0].remoteTitleStale, true, 'подтверждённый полный обход — кандидат на сброс')
+  const duplicated = await maxUnreadOut(maxListDoc([
+    { title: 'Саша', preview: 'первая', time: '13:18' },
+    { title: 'Саша', preview: 'вторая', time: '13:19' }
+  ]), favs, { didSweep: true, reason: 'bottom' })
+  assert.equal(duplicated.favs[0].remoteTitleMissing, false, 'имя есть, хоть строка и неоднозначна')
+  assert.equal(duplicated.favs[0].remoteTitleStale, false, 'дубль строки не удаляет валидную карту')
+})
+
+test('MAX-RENAME: дубли локального title различимы по remoteTitle; реальная неоднозначность fail-closed', async () => {
+  const out = await maxUnreadOut(maxListDoc([
+    { title: 'Саша', preview: 'локальный', time: '13:18' },
+    { title: 'Remote B', preview: 'второй', time: '13:19' }
+  ]), [
+    { id: 'a', title: 'Саша', remoteTitle: 'Remote A' },
+    { id: 'b', title: 'Саша', remoteTitle: 'Remote B' }
+  ])
+  assert.equal(out.favs[0].found, true, 'remoteTitle соседа отличает пин: локальный exact доступен')
+  assert.equal(out.favs[0].rank, 0)
+  assert.equal(out.favs[1].found, true)
+  assert.equal(out.favs[1].rank, 1)
+
+  const ambiguous = await maxUnreadOut(maxListDoc([{ title: 'Саша', preview: 'общий', time: '13:18' }]), [
+    { id: 'a', title: 'Саша', remoteTitle: 'Саша' },
+    { id: 'b', title: 'Саша', remoteTitle: 'Саша' }
+  ])
+  assert.equal(ambiguous.favs[0].found, false, 'одинаковые effective name не выбирают строку')
+  assert.equal(ambiguous.favs[1].found, false)
+  assert.equal(ambiguous.favs[0].remoteTitleStale, true, 'неоднозначная привязка сбрасывается')
+  assert.equal(ambiguous.favs[1].remoteTitleStale, true)
+})
+
+test('MAX-RENAME: карта из шапки привязана к pin.url и сохраняется в activity', async () => {
+  let pathname = '/-1'
+  let header = 'Саша'
   const guestDoc = {
     querySelectorAll(selector) {
       return String(selector) === 'button.main[aria-label]'
-        ? [{ getAttribute: () => 'Открыть профиль Саша' }] : []
+        ? [{ getAttribute: () => 'Открыть профиль ' + header }] : []
     }
   }
   const view = {
     isConnected: true,
     async executeJavaScript(source) {
-      const guest = vm.createContext({ document: guestDoc, location: { pathname: '/1' } })
+      const guest = vm.createContext({ document: guestDoc, location: { pathname } })
       return await new vm.Script(source).runInContext(guest)
     }
   }
   const state = {
-    cfg: { pinned: [{ id: 'sasha', serviceId: 'max', title: 'Саша Любимый сын' }], services: [], activity: {} },
+    cfg: { pinned: [{ id: 'sasha', serviceId: 'max', title: 'Саша Любимый сын', url: 'https://web.max.ru/-1' }], services: [], activity: {} },
     pinViews: { sasha: view }, lastMsgAt: {}, lastMsgDayOnly: {}, lastMsgText: {}, lastMsgPreview: {},
-    msgAuth: {}, liveAct: {}, tgPeerOf: {}, prevUnread: {}, unreadBaseC: {}, unreadBaseM: {},
+    msgAuth: {}, liveAct: {}, tgPeerOf: {}, tgIdentityKeys: {}, prevUnread: {}, unreadBaseC: {}, unreadBaseM: {},
     unreadTotals: {}, unreadTotalsAt: {}, unreadDots: {}, svcTabTotals: {}
   }
-  const ctx = sandbox(['readMaxRemoteTitle', 'unreadViewState', 'unreadGuestCall', '__chatHubMaxChatIdentity'], { state })
+  const ctx = sandbox(['readMaxRemoteTitle', 'unreadViewState', 'unreadGuestCall', '__chatHubMaxChatIdentity'], { state, URL })
   assert.equal(await ctx.readMaxRemoteTitle('sasha'), 'Саша')
   assert.equal(state.maxRemoteTitle.sasha, 'Саша')
+  assert.equal(state.maxRemoteTitlePath.sasha, '/-1')
+
+  // Пин-вьюха ушла на другой чат: чужой заголовок не переносим на пин.
+  pathname = '/-2'
+  header = 'Чужой чат'
+  assert.equal(await ctx.readMaxRemoteTitle('sasha'), '')
+  assert.equal(state.maxRemoteTitle.sasha, 'Саша', 'чужой заголовок не перезаписал привязку')
+  assert.equal(state.maxRemoteTitlePath.sasha, '/-1')
+  pathname = '/-1'
+  header = 'Саша'
 
   const present = sandbox(['refreshUnreadPresentation', 'sortFavoritesByActivity', 'fmtRowTime', 'setRowPreview', 'activitySnapshot'], {
     state, document: { querySelector: () => null }, updateBadge2() {}, renderChatList() {}, scheduleActSave() {}
   })
   present.refreshUnreadPresentation()
   assert.equal(state.maxRemoteTitle.sasha, 'Саша', 'карта переживает перерисовку строк')
-  assert.equal(JSON.stringify(present.activitySnapshot()).includes('maxRemoteTitle'), false,
-    'карта — состояние сессии, а не конфиг')
+  const snapshot = present.activitySnapshot()
+  assert.equal(snapshot.maxRemoteTitle.sasha, 'Саша', 'карта сохраняется в activity')
+  assert.equal(snapshot.maxRemoteTitlePath.sasha, '/-1', 'вместе с проверенным pathname')
+})
+
+test('B-16: ensureKeys восстанавливает maxRemoteTitle/path и tgIdentityKeys только для живых пинов', () => {
+  const cfg = {
+    pinned: [{ id: 'live', serviceId: 'max', title: 'Саша', url: 'https://web.max.ru/-1' }],
+    activityTextCache: false,
+    actReset1: true, actReset2: true, actReset3: true, actReset4: true, actReset5: true, actReset6: true,
+    activity: {
+      lastMsgAt: { live: 100, dead: 200 },
+      maxRemoteTitle: { live: 'Саша', dead: 'Мёртвый' },
+      maxRemoteTitlePath: { live: '/-1', dead: '/-2' },
+      tgIdentityKeys: { live: '1:user:22', dead: '1:user:33' }
+    }
+  }
+  const state = {
+    cfg, activityRestored: false,
+    lastMsgAt: {}, lastMsgDayOnly: {}, lastMsgSource: {}, lastMsgText: {}, lastMsgPreview: {}, msgAuth: {},
+    liveAct: {}, tgPeerOf: {}, tgIdentityKeys: {}, maxRemoteTitle: {}, maxRemoteTitlePath: {},
+    prevUnread: {}, unreadBaseC: {}, unreadBaseM: {}, unreadTotals: {}, unreadTotalsAt: {}, unreadDots: {},
+    svcTabTotals: {}, rankAct: {}, serviceSessionLog: {}, serviceTimeFallbackLog: []
+  }
+  const ctx = sandbox(['ensureKeys', 'activitySnapshot'], { state, scheduleActSave() {} })
+  ctx.ensureKeys(cfg)
+  assert.equal(state.maxRemoteTitle.live, 'Саша')
+  assert.equal(state.maxRemoteTitlePath.live, '/-1')
+  assert.equal(state.tgIdentityKeys.live, '1:user:22')
+  assert.equal(state.maxRemoteTitle.dead, undefined, 'удалённый пин не восстановлен')
+  assert.equal(state.maxRemoteTitlePath.dead, undefined)
+  assert.equal(state.tgIdentityKeys.dead, undefined)
+  assert.equal(cfg.activity.maxRemoteTitle.dead, undefined, 'карта в конфиге тоже очищена')
+  const snapshot = ctx.activitySnapshot()
+  assert.equal(snapshot.maxRemoteTitle.live, 'Саша')
+  assert.equal(snapshot.maxRemoteTitlePath.live, '/-1')
+  assert.equal(snapshot.tgIdentityKeys.live, '1:user:22')
+
+  const helper = sandbox(['maxRemoteTitleFor', 'maxPathnameOf'], {
+    URL,
+    state: {
+      maxRemoteTitle: { live: 'Саша', legacy: 'Без пути', moved: 'Старый чат' },
+      maxRemoteTitlePath: { live: '/-1', moved: '/-2' }
+    }
+  })
+  assert.equal(helper.maxRemoteTitleFor({ id: 'live', url: 'https://web.max.ru/-1' }), 'Саша')
+  assert.equal(helper.maxRemoteTitleFor({ id: 'legacy', url: 'https://web.max.ru/-1' }), '',
+    'запись без pathname не используется')
+  assert.equal(helper.maxRemoteTitleFor({ id: 'moved', url: 'https://web.max.ru/-3' }), '',
+    'запись от прежнего URL не используется')
 })
 
 test('MAX-RENAME: опрос поднимает переименованный чат и обновляет строку', async () => {

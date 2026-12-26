@@ -2,3 +2,5 @@ node_modules/
 dist/
 QA_ChatHub/
 *.log
+.layer-flash/
+mcp-connectors/*/.venv/

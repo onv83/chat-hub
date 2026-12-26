@@ -432,6 +432,11 @@ async function allHistory(target, ctx) {
   // может не быть вовсе. Любой непустой ответ или любая ошибка запрещают claim.
   let emptyResponses = 0
   let emptyConfirmed = false
+  // Обход дошёл до нижней границы окна глубины (или до конца истории): это
+  // доказывает покрытие запрошенного окна, даже если чат содержит только
+  // сообщения старше него. Без этого флага ноль в окне остаётся неизвестностью.
+  let historyExhausted = false
+  let windowEmptyConfirmed = false
   let failureSeen = false
   // Предел сообщений на чат задаёт мост. Это пользовательское окно, а не бюджет
   // чтения: он считается только по сообщениям внутри глубины, уже после
@@ -450,9 +455,20 @@ async function allHistory(target, ctx) {
   const maxBytes = Math.min(MAX_RESOURCE_BYTES, Number.isSafeInteger(limits.maxBytes) && limits.maxBytes > 0 ? limits.maxBytes : MAX_RESOURCE_BYTES)
   const timeoutMs = Number.isSafeInteger(limits.timeoutMs) && limits.timeoutMs > 0 ? limits.timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS
   const deadlineMs = Number.isSafeInteger(limits.deadlineMs) && limits.deadlineMs > 0 ? limits.deadlineMs : DEFAULT_DEADLINE_MS
+  // Тестовый крючок: бюджет времени можно проверить на детерминированных
+  // часах и таймерах. В обычном запуске используются Date.now и глобальные
+  // setTimeout/clearTimeout, поэтому поведение не меняется.
+  const injectedClock = ctx.clock && typeof ctx.clock === 'object' ? ctx.clock : null
+  const nowMs = injectedClock && typeof injectedClock.now === 'function' ? () => injectedClock.now() : () => Date.now()
+  const setTimer = injectedClock && typeof injectedClock.setTimeout === 'function'
+    ? (fn, ms) => injectedClock.setTimeout(fn, ms)
+    : (fn, ms) => setTimeout(fn, ms)
+  const clearTimer = injectedClock && typeof injectedClock.clearTimeout === 'function'
+    ? id => injectedClock.clearTimeout(id)
+    : id => clearTimeout(id)
   // Return the collected prefix before the bridge's 120s per-chat timeout,
   // which otherwise discards the adapter's still-running result entirely.
-  let deadlineAt = Date.now() + deadlineMs
+  let deadlineAt = nowMs() + deadlineMs
   const cancelled = () => !!(ctx.signal && ctx.signal.aborted)
   // Глубина: сообщения старше windowStartMs мост отсекает как excludedByDepth.
   // Читать их незачем, поэтому день начала окна — нижняя граница обхода.
@@ -472,13 +488,13 @@ async function allHistory(target, ctx) {
   }
 
   async function bounded(fn) {
-    if (Date.now() >= deadlineAt) throw fail('TIMEOUT', 'TIMEOUT')
+    if (nowMs() >= deadlineAt) throw fail('TIMEOUT', 'TIMEOUT')
     let timer
     let onAbort
     try {
       const pending = [
         Promise.resolve().then(fn),
-        new Promise((resolve, reject) => { timer = setTimeout(() => reject(fail('TIMEOUT', 'TIMEOUT')), Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now())) ) })
+        new Promise((resolve, reject) => { timer = setTimer(() => reject(fail('TIMEOUT', 'TIMEOUT')), Math.max(1, Math.min(timeoutMs, deadlineAt - nowMs())) ) })
       ]
       if (ctx.signal) pending.push(new Promise((resolve, reject) => {
         onAbort = () => reject(fail('CANCELLED', 'CANCELLED'))
@@ -487,7 +503,7 @@ async function allHistory(target, ctx) {
       }))
       return await Promise.race(pending)
     } finally {
-      clearTimeout(timer)
+      clearTimer(timer)
       if (onAbort) ctx.signal.removeEventListener('abort', onAbort)
     }
   }
@@ -499,11 +515,19 @@ async function allHistory(target, ctx) {
     // описывает источник и не должно выглядеть как сбой.
     if (emptyConfirmed) reasons.delete('UPSTREAM_LAST_N_ONLY')
     const list = [...reasons]
+    const emptyWindow = emptyConfirmed || windowEmptyConfirmed
+    // C-09: обход дошёл до границы окна/конца истории, ошибок и лимитов не
+    // было, и в окне есть сообщения. Раньше этот факт (historyExhausted)
+    // возвращался только для пустого окна через windowEmptyConfirmed.
+    const windowReadComplete = historyExhausted && !failureSeen && !limited && !budgetStopped &&
+      status === 'unknown' && windowRetained > 0 && pages > 0
     return {
-      messages, acquisition: status, coverage: emptyConfirmed ? 'empty' : (status === 'complete' ? 'full' : 'truncated'),
+      messages, acquisition: status, coverage: emptyWindow ? 'empty' : (status === 'complete' ? 'full' : 'truncated'),
       reason: list.join(', ') || undefined, reasons: list,
       ...(limited ? { limited: true } : {}),
       ...(emptyConfirmed ? { emptyConfirmed: true, emptyNote: 'источник дважды вернул 0 сообщений, ошибок нет' } : {}),
+      ...(windowEmptyConfirmed ? { windowEmptyConfirmed: true, emptyMethod: 'mm_history_exhausted' } : {}),
+      ...(windowReadComplete ? { windowReadComplete: true } : {}),
       eof: { proven: false, method: 'unproven', contractVersion: null },
       snapshot: { proven: false, method: 'unproven' },
       counts: { pages, messages: messages.length, excludedAfterCutoff, duplicates, rangeRequests, reconnects, emptyResponses },
@@ -615,11 +639,13 @@ async function allHistory(target, ctx) {
       if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED'); break }
       if (pages >= maxPages) { budgetStop('RESOURCE_PAGE_LIMIT'); break }
       if (bytes >= maxBytes) { budgetStop('RESOURCE_BYTE_LIMIT'); break }
-      if (Date.now() >= deadlineAt) { budgetStop('RESOURCE_TIME_LIMIT'); break }
+      if (nowMs() >= deadlineAt) { budgetStop('RESOURCE_TIME_LIMIT'); break }
       const rangePage = !paged && rangeAttempted
       if (rangePage && !rangeRefill()) {
-        // Every planned interval was requested exactly once.
+        // Every planned interval was requested exactly once: the sweep covered
+        // the window from cutoff down to its lower boundary.
         reasons.delete('UPSTREAM_LAST_N_ONLY')
+        historyExhausted = true
         status = 'unknown'
         break
       }
@@ -643,7 +669,7 @@ async function allHistory(target, ctx) {
         // A transport failure leaves the stdio client unusable: either reconnect
         // to a fresh client and keep the prefix, or stop explicitly as truncated.
         const recoverable = transportFatal(error) && typeof ctx.reconnect === 'function' &&
-          reconnects < RANGE_MAX_RECONNECTS && Date.now() < deadlineAt
+          reconnects < RANGE_MAX_RECONNECTS && nowMs() < deadlineAt
         reasons.add(limitExceeded ? 'RESOURCE_RANGE_SIZE_LIMIT' : errorCode(error))
         if (!recoverable) { status = messages.length ? 'partial' : 'error'; break }
         reconnects += 1
@@ -793,15 +819,27 @@ async function allHistory(target, ctx) {
           // received prefix, so newer days are not read a second time.
           const planned = rangePlan(timeZone, oldestTimestamp(messages), ctx.cutoffMs)
           rangeAttempted = true
-          if (!planned) { reasons.delete('UPSTREAM_LAST_N_ONLY'); status = 'unknown'; break }
+          if (!planned) {
+            // Префикс уже покрывает всё окно глубины: его самый старый пост
+            // не новее нижней границы, обходить нечего.
+            reasons.delete('UPSTREAM_LAST_N_ONLY')
+            historyExhausted = true
+            status = 'unknown'
+            break
+          }
           continue
         }
         if (prefixCut) status = 'partial'
+        else historyExhausted = true
         break
       }
       if (mcpPaged && page.page_limit === true) { status = 'partial'; reasons.add('RESOURCE_PAGE_LIMIT'); break }
       const next = page.next_cursor
-      if (next === undefined || next === null || next === '') break
+      if (next === undefined || next === null || next === '') {
+        // Курсор кончился: прочитана вся доступная история чата.
+        historyExhausted = true
+        break
+      }
       stalledPages = progress ? 0 : stalledPages + 1
       if (stalledPages >= 32) { status = 'partial'; reasons.add('NO_PROGRESS'); break }
       if (typeof next !== 'string') throw fail('MALFORMED_RESPONSE', 'MALFORMED_RESPONSE')
@@ -818,7 +856,7 @@ async function allHistory(target, ctx) {
         messages.length === 0 && status === 'unknown' && pages > 0) {
       // Обход мог занять весь бюджет времени: второму чтению нужен свой
       // небольшой запас, который всё равно укладывается в таймаут моста.
-      deadlineAt = Math.max(deadlineAt, Date.now() + 5000)
+      deadlineAt = Math.max(deadlineAt, nowMs() + 5000)
       let witness = null
       let witnessError = null
       try {
@@ -843,6 +881,10 @@ async function allHistory(target, ctx) {
         emptyConfirmed = true
       }
     }
+    // Окно доказано пустым: обход покрыл его целиком, ошибок и пределов не
+    // было, а внутри окна не осталось ни одного сообщения.
+    windowEmptyConfirmed = !emptyConfirmed && historyExhausted && !failureSeen && !limited && !budgetStopped &&
+      status === 'unknown' && windowRetained === 0 && pages > 0
   } catch (error) {
     failureSeen = true
     if (cancelled()) { status = 'cancelled'; reasons.add('CANCELLED') }

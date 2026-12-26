@@ -1,3 +1,4 @@
+import './renderer-audit-fixes.test.mjs'
 // P2-11: единая модель состояния сервиса и честная сводка.
 //
 // Пользовательский контракт:
@@ -481,7 +482,7 @@ test('STATE (d2): у MM источник есть — прежнее повед�
 
 const DOCUMENT_FUNCS = ['configuredServiceOf', 'serviceOriginOf', 'isUrlOnServiceOrigin',
   'guestDocumentUrl', 'guestDocumentKind', 'guestSessionMatches', 'guestDocumentState',
-  'guestDocumentUnchanged', 'trackGuestDocumentGeneration', 'guestLoginHost', 'probeGuestLoginState']
+  'guestDocumentUnchanged', 'guestDocumentUrlKey', 'guestDocumentUrlMatchesPin', 'tgChatHash', 'trackGuestDocumentGeneration', 'guestLoginHost', 'probeGuestLoginState']
 
 function pollHarness(serviceId, replies, options = {}) {
   const nowRef = { now: 1000000 }

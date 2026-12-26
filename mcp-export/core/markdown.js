@@ -66,6 +66,12 @@ function localStamp(date, timeZone) {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${offsetStamp(zoneOffsetMinutes(date, timeZone))}`
 }
 
+// Сервисы, у которых источник отдаёт абсолютный момент (UTC/epoch), а файл
+// живёт в зоне FILE_TIME_ZONE: местные часы и явное смещение, как у MM/MAX.
+// Telegram раньше попадал в ветку «исходная зона неизвестна» и печатал UTC,
+// хотя смещение известно точно.
+const FILE_ZONE_SERVICES = new Set(['ydx', 'tg'])
+
 function localDateStamp(date) {
   const parts = dateParts(date)
   return `${parts.day}${parts.month}${parts.year}`
@@ -100,8 +106,9 @@ function toDate(value) {
 function formatTimestamp(value, timeZone, service) {
   const date = toDate(value)
   if (!date) return '—'
-  // Яндекс: единый вид с MM/MAX — местное время файла и явное смещение.
-  if (service === 'ydx') return localStamp(date, FILE_TIME_ZONE)
+  // Яндекс/Telegram: источник отдаёт абсолютный момент — местное время файла
+  // и явное смещение, единый вид с MM/MAX.
+  if (FILE_ZONE_SERVICES.has(service)) return localStamp(date, FILE_TIME_ZONE)
   if (typeof timeZone === 'string' && timeZone) {
     try {
       const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -259,7 +266,11 @@ function renderProjectFile({ project, exportedAt, depthDays, chatSections, chatR
       const stamp = message && message.dayOnly === true
         ? formatDateOnly(message.timestamp)
         : formatTimestamp(message && message.timestamp, chat.timezone, chat.service)
-      lines.push(`| ${stamp}${message && message.cutoffUncertain === true ? ' (принадлежность до cutoff не подтверждена)' : ''} | ${escapeCell(message && message.author)} | ${escapeCell(textWithLinks)} | ${escapeCell(message && message.messageId)} |`)
+      // Пустая ячейка автора — потеря данных. Строки Telegram без имени
+      // (имя отправителя не рендерится вовсе) помечаются явным прочерком,
+      // остальные сервисы сохраняют прежний вид.
+      const authorText = escapeCell(message && message.author) || (chat.service === 'tg' ? '—' : '')
+      lines.push(`| ${stamp}${message && message.cutoffUncertain === true ? ' (принадлежность до cutoff не подтверждена)' : ''} | ${authorText} | ${escapeCell(textWithLinks)} | ${escapeCell(message && message.messageId)} |`)
     }
     lines.push('')
   }

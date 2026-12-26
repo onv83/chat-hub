@@ -337,15 +337,19 @@ test('(b2) успешный опрос сбрасывает отсчёт и со
   assert.equal(api.applyTgSession({ state: 'auth' }).state, 'auth')
 })
 
-test('(b3) признак, удержанный ≥20 с, объявляется и без второго подтверждения', () => {
+test('(b3) B-26: поздний unknown не подтверждает разлогин по старому since', () => {
   const doc = appDocument()
   const state = appState(doc)
   const { api } = appContext({ doc, state })
   api.applyTgSession({ state: 'auth' })
   state.tgSession.since = Date.now() - 21000
-  // Второй опрос мог не отдать признак (страница ещё грузится) — удержанный
-  // 20 секунд экран входа уже считается разлогином.
-  assert.equal(api.applyTgSession({ state: 'unknown' }).state, 'auth')
+  // Второй кадр не отдал признак (страница ещё грузится). Старый since не
+  // должен превращать его в подтверждение: серия сбрасывается.
+  const result = api.applyTgSession({ state: 'unknown' })
+  assert.notEqual(result.state, 'auth')
+  assert.equal(state.tgSession.streak, 0)
+  assert.equal(state.tgSession.since, 0)
+  assert.notEqual(api.applyTgSession({ state: 'auth' }).state, 'auth', 'новая серия начинается с первого auth')
 })
 
 /* ================= (c) уведомления ================= */

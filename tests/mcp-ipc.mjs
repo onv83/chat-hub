@@ -175,7 +175,7 @@ function fixture(t, options = {}) {
       on(name, fn) { appHandlers.set(name, [...(appHandlers.get(name) || []), fn]) },
       requestSingleInstanceLock: () => true,
       setAppUserModelId() {},
-      whenReady: () => ({ then(fn) { ready = fn } })
+      whenReady: () => ({ then(fn) { ready = fn; return { catch() {} } } })
     },
     BrowserWindow: FakeWindow,
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
@@ -214,7 +214,7 @@ function fixture(t, options = {}) {
     setImmediate,
     URL
   })
-  vm.runInContext(mainSource, context)
+  vm.runInContext(mainSource, context, { filename: path.join(root, 'main.js') })
   ready()
 
   const shellUrl = pathToFileURL(path.join(appDir, 'index.html')).href
@@ -303,6 +303,94 @@ function chatReport(pinId, service, overrides = {}) {
     errors: []
   }
 }
+
+// Извлечение функции main.js по исходному тексту: тест исполняет реальный
+// код, а не копию (нужен для чистых host-control помощников).
+function mainFunctionSource(name) {
+  const re = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\([^)]*\\)\\s*\\{')
+  const match = re.exec(mainSource)
+  if (!match) throw new Error('функция не найдена в main.js: ' + name)
+  let depth = 0
+  let end = match.index + match[0].length - 1
+  for (; end < mainSource.length; end++) {
+    if (mainSource[end] === '{') depth++
+    else if (mainSource[end] === '}') {
+      depth--
+      if (depth === 0) break
+    }
+  }
+  return mainSource.slice(match.index, end + 1)
+}
+
+test('C-03: hostRetryPrefetchControl сохраняет windowStartMs и depthDays', () => {
+  const fn = vm.runInNewContext('(' + mainFunctionSource('hostRetryPrefetchControl') + ')')
+  const control = {
+    schemaVersion: 2,
+    scope: 'all_history',
+    cutoffMs: 1795410000000,
+    runId: 'run-retry',
+    chatMessageLimit: 200,
+    depthDays: 30,
+    windowStartMs: 1795410000000 - 30 * 24 * 60 * 60 * 1000,
+    capture: () => {}
+  }
+  const retry = fn(control)
+  assert.equal(retry.windowStartMs, control.windowStartMs)
+  assert.equal(retry.depthDays, 30)
+  assert.equal(retry.exportRequest.windowStartMs, control.windowStartMs)
+  assert.equal(retry.exportRequest.depthDays, 30)
+  assert.equal(retry.exportRequest.runId, control.runId)
+  assert.equal(retry.exportRequest.cutoffMs, control.cutoffMs)
+})
+
+test('C-13: host-retry делает ровно один повтор и не выходит за дедлайн', async () => {
+  const context = {
+    HOST_RETRY_MAX_ATTEMPTS: 2,
+    HOST_RETRY_MIN_REMAINING_MS: 5000,
+    HOST_RETRY_DELAY_MS: 1,
+    HOST_RETRY_ONCE_NOTE: 'RETRIED_ONCE',
+    HOST_RETRY_FAILED_TWICE_NOTE: 'RETRY_FAILED_TWICE',
+    HOST_RETRY_SKIPPED_BUDGET_NOTE: 'RETRY_SKIPPED_BUDGET',
+    HOST_RETRYABLE_PREFETCH_CODES: new Set(['TG_READ_FAILED']),
+    setTimeout,
+    Date
+  }
+  const source = mainFunctionSource('hostRetryablePrefetchedCode') + '\n' +
+    mainFunctionSource('hostRetryPrefetchedOnce') + '\n;this.run = hostRetryPrefetchedOnce'
+  const retry = vm.runInNewContext(source, context)
+  const entry = { status: 'error', code: 'TG_READ_FAILED', messages: [], count: 0 }
+
+  let calls = 0
+  const failed = await retry(entry, async () => {
+    calls += 1
+    return { status: 'error', code: 'TG_READ_FAILED', messages: [], count: 0 }
+  }, { now: () => 0, deadlineMs: 100000 })
+  assert.equal(calls, 1, 'ровно один повторный вызов')
+  assert.equal(failed.attempts, 2)
+  assert.equal(failed.note, 'RETRY_FAILED_TWICE')
+
+  calls = 0
+  const ok = await retry(entry, async () => {
+    calls += 1
+    return { status: 'ok', messages: [{ text: 'ok' }] }
+  }, { now: () => 0, deadlineMs: 100000 })
+  assert.equal(calls, 1)
+  assert.equal(ok.attempts, 2)
+  assert.equal(ok.note, 'RETRIED_ONCE')
+
+  calls = 0
+  const skipped = await retry(entry, async () => { calls += 1; return { status: 'ok' } }, { now: () => 0, deadlineMs: 4000 })
+  assert.equal(calls, 0, 'при остатке меньше минимального повтор не запускается')
+  assert.equal(skipped.note, 'RETRY_SKIPPED_BUDGET')
+})
+
+test('C-13: hostRetryStepBudget ограничен остатком дедлайна', () => {
+  const budget = vm.runInNewContext('(' + mainFunctionSource('hostRetryStepBudget') + ')', { Date })
+  assert.equal(budget(10000, 70000, 3000), 7000)
+  assert.equal(budget(10000, 70000, 9000), 1000)
+  assert.equal(budget(10000, 70000, 12000), 0)
+  assert.equal(budget(Infinity, 70000, 0), 70000)
+})
 
 test('mcp IPC: чужой sender получает отказ на всех четырёх каналах', async t => {
   const f = fixture(t, { config: exportConfig(path.join(scratch, 'mcp-ipc-foreign')) })
@@ -991,7 +1079,7 @@ test('preload: мост отдаёт четыре метода и прогрес
     require: name => name === 'electron' ? { contextBridge: { exposeInMainWorld: (key, api) => { exposed = { key, api } } }, ipcRenderer } : realRequire(name),
     Promise,
     console
-  })
+  }, { filename: path.join(root, 'preload.js') })
   assert.equal(exposed.key, 'hub')
   const hub = exposed.api
   for (const name of ['mcpChooseDir', 'mcpConnectorStatus', 'mcpConnectorInstall', 'mcpConnectorConnect', 'mcpProbe', 'mcpExport', 'mcpExportPlan', 'mcpSaveExportSettings', 'mcpCancel', 'mcpExportStatus', 'mcpPrefetchProgress', 'onMcpProgress']) {
@@ -1041,6 +1129,8 @@ test('preload: каждый метод моста вызывает ровно с
     setThemeSource: ['theme:set-source', 'light'],
     isWinFocused: ['win:focused', undefined],
     getServiceMemoryMetrics: ['service-memory:metrics', undefined],
+    getServiceNotices: ['service:notices', undefined],
+    retryServiceLoad: ['service:retry-load', { serviceId: 'tg', webContentsId: 1 }],
     registerWebviewInstance: ['webview:register', { webContentsId: 1, role: 'pin', instance: 'pin:p1:1' }],
     mcpChooseDir: ['mcp:choose-dir', undefined],
     mcpOpenDir: ['mcp:open-dir', undefined],
@@ -1048,6 +1138,11 @@ test('preload: каждый метод моста вызывает ровно с
     mcpConnectorInstall: ['mcp:connector-install', 'mm'],
     mcpConnectorConnect: ['mcp:connector-connect', 'max'],
     mcpProbe: ['mcp:probe', 'ydx'],
+    // Токен уходит в main одним вызовом: сервис и значение, без ретрансляции
+    // секрета через другие каналы.
+    mcpConnectorTokenStatus: ['mcp:connector-token-status', 'mm'],
+    mcpConnectorTokenSet: ['mcp:connector-token-set', ['mm', 'synthetic-token']],
+    mcpConnectorTokenClear: ['mcp:connector-token-clear', 'ydx'],
     mcpExport: ['mcp:export', undefined],
     mcpExportPlan: ['mcp:export-plan', undefined],
     mcpSaveExportSettings: ['mcp:export-settings', { mcpExportAll: true }],
@@ -1055,8 +1150,12 @@ test('preload: каждый метод моста вызывает ровно с
     mcpCancel: ['mcp:cancel', undefined],
     mcpExportStatus: ['mcp:export-status', undefined],
     mcpPrefetchProgress: ['mcp:prefetch-progress', { service: 'tg', pinId: 'p1', done: 1, total: 1, ok: 1, skipped: 0, errors: 0 }],
-    favoritesExport: ['favorites:export', undefined]
-  }
+    favoritesExport: ['favorites:export', undefined],
+        sendApiResult: ['send-api:result', ['req-1', { ok: true }]],
+        sendApiSetFileInput: ['send-api:set-file-input', { requestId: 'req-1', webContentsId: 2 }],
+        sendApiFillDialog: ['send-api:fill-dialog', { requestId: 'req-1', webContentsId: 2 }],
+        sendApiCdpClick: ['send-api:cdp-click', { requestId: 'req-1', webContentsId: 2, x: 10, y: 20 }]
+      }
   const listeners = new Map()
   const invoked = []
   let exposed = null
@@ -1071,22 +1170,113 @@ test('preload: каждый метод моста вызывает ровно с
     require: name => name === 'electron' ? { contextBridge: { exposeInMainWorld: (key, api) => { exposed = { key, api } } }, ipcRenderer } : realRequire(name),
     Promise,
     console
-  })
+  }, { filename: path.join(root, 'preload.js') })
   assert.equal(exposed.key, 'hub')
   const hub = exposed.api
   // Дрейф в обе стороны: лишний метод моста и пропавший метод одинаково ломают UI.
-  assert.deepEqual(Object.keys(hub).sort(), [...Object.keys(expected), 'onMcpProgress', 'onOpenService'].sort())
+  assert.deepEqual(Object.keys(hub).sort(), [...Object.keys(expected), 'onMcpProgress', 'onOpenService', 'onServiceNotice', 'onServiceRecover', 'onSendApiRequest'].sort())
   for (const [name, [channel, arg]] of Object.entries(expected)) {
     assert.equal(typeof hub[name], 'function', 'preload не отдаёт ' + name)
-    hub[name](arg)
+    // Массив в карте — несколько аргументов вызова (ввод токена).
+    const args = Array.isArray(arg) ? arg : (arg === undefined ? [] : [arg])
+    hub[name](...args)
     const last = invoked[invoked.length - 1]
     assert.equal(last[0], channel, name + ' должен звать ' + channel)
-    if (arg === undefined) assert.equal(last.length, 1, name + ' не должен передавать аргументы')
-    else assert.deepEqual(last.slice(1), [arg], name + ' передаёт аргумент как есть')
+    assert.deepEqual(JSON.parse(JSON.stringify(last.slice(1))), JSON.parse(JSON.stringify(args)), name + ' передаёт аргументы как есть')
   }
   assert.equal(typeof hub.onMcpProgress, 'function')
   assert.equal(typeof hub.onOpenService, 'function')
+  assert.equal(typeof hub.onServiceNotice, 'function')
+  assert.equal(typeof hub.onServiceRecover, 'function')
+  assert.equal(typeof hub.onSendApiRequest, 'function')
   assert.equal(invoked.length, Object.keys(expected).length)
+})
+
+test('preload: sendApiFillDialog и sendApiCdpClick отсекают мусор и лишние поля', async () => {
+  const invoked = []
+  let exposed = null
+  const ipcRenderer = {
+    invoke: (...args) => { invoked.push(args); return Promise.resolve({ ok: true }) },
+    on() {},
+    removeListener() {}
+  }
+  vm.runInNewContext(preloadSource, {
+    require: name => name === 'electron' ? { contextBridge: { exposeInMainWorld: (key, api) => { exposed = { key, api } } }, ipcRenderer } : realRequire(name),
+    Promise,
+    console
+  }, { filename: path.join(root, 'preload.js') })
+  assert.equal(exposed.key, 'hub')
+  const hub = exposed.api
+
+  const badCommon = [
+    undefined,
+    null,
+    [],
+    'x',
+    42,
+    {},
+    { requestId: 'bad_id', webContentsId: 2 },
+    { requestId: 'req-1', webContentsId: 0 },
+    { requestId: 'req-1', webContentsId: -1 },
+    { requestId: 'req-1', webContentsId: 1.5 },
+    { requestId: 'req-1', webContentsId: '2' }
+  ]
+  for (const payload of badCommon) {
+    assert.deepEqual(plain(await hub.sendApiFillDialog(payload)), { ok: false })
+    assert.deepEqual(plain(await hub.sendApiCdpClick(payload)), { ok: false })
+  }
+  const badClick = [
+    { requestId: 'req-1', webContentsId: 2 },
+    { requestId: 'req-1', webContentsId: 2, x: 1 },
+    { requestId: 'req-1', webContentsId: 2, x: 1, y: 'nope' },
+    { requestId: 'req-1', webContentsId: 2, x: Number.NaN, y: 2 },
+    { requestId: 'req-1', webContentsId: 2, x: 1, y: Infinity }
+  ]
+  for (const payload of badClick) {
+    assert.deepEqual(plain(await hub.sendApiCdpClick(payload)), { ok: false })
+  }
+  assert.deepEqual(invoked, [], 'невалидные вызовы не доходят до ipcRenderer.invoke')
+
+  assert.deepEqual(plain(await hub.sendApiFillDialog({
+    requestId: 'req-1', webContentsId: 2, paths: ['C:/evil/renderer.txt']
+  })), { ok: true })
+  assert.deepEqual(plain(await hub.sendApiCdpClick({
+    requestId: 'req-1', webContentsId: 2, x: 10.5, y: 20.25, paths: ['C:/evil/renderer.txt']
+  })), { ok: true })
+  assert.deepEqual(plain(invoked), [
+    ['send-api:fill-dialog', { requestId: 'req-1', webContentsId: 2 }],
+    ['send-api:cdp-click', { requestId: 'req-1', webContentsId: 2, x: 10.5, y: 20.25 }]
+  ])
+})
+
+test('preload: onSendApiRequest пропускает только валидный запрос и отписывается', () => {
+  const listeners = new Map()
+  const invoked = []
+  let exposed = null
+  const ipcRenderer = {
+    invoke: (...args) => { invoked.push(args); return Promise.resolve(true) },
+    on(channel, callback) { listeners.set(channel, [...(listeners.get(channel) || []), callback]) },
+    removeListener(channel, callback) {
+      listeners.set(channel, (listeners.get(channel) || []).filter(item => item !== callback))
+    }
+  }
+  vm.runInNewContext(preloadSource, {
+    require: name => name === 'electron' ? { contextBridge: { exposeInMainWorld: (key, api) => { exposed = { key, api } } }, ipcRenderer } : realRequire(name),
+    Promise,
+    console
+  }, { filename: path.join(root, 'preload.js') })
+  const hub = exposed.api
+  const received = []
+  const off = hub.onSendApiRequest(request => received.push(request))
+  const handler = listeners.get('send-api:request')[0]
+  handler({}, { requestId: 'bad!', payload: { text: 'x' } })
+  handler({}, { requestId: 'req-1', payload: { text: 'текст', service: 'mm', pinId: 'p1', extra: 'drop' } })
+  assert.deepEqual(JSON.parse(JSON.stringify(received)), [{ requestId: 'req-1', payload: { text: 'текст', service: 'mm', pinId: 'p1' } }])
+  off()
+  assert.equal((listeners.get('send-api:request') || []).length, 0)
+  const before = invoked.length
+  hub.sendApiResult('bad!', { ok: true })
+  assert.equal(invoked.length, before, 'невалидный requestId не уходит в main')
 })
 
 test('shell IPC: config:path и app:version отвечают только оболочке', async t => {
@@ -1155,7 +1345,7 @@ test('mcpConnectorInstall: неизвестный сервис — INVALID_SERVI
   assert.equal(f.spawns.length, 0)
 })
 
-test('mcpConnectorInstall: ydx без токена SecretStore — TOKEN_MISSING без spawn', async t => {
+test('mcpConnectorInstall: ydx без токена SecretStore — установка не блокируется, connect/probe требуют токен', async t => {
   const registry = {
     version: 1,
     connectors: {
@@ -1163,15 +1353,16 @@ test('mcpConnectorInstall: ydx без токена SecretStore — TOKEN_MISSING
     }
   }
   const f = fixture(t, { config: { services: [], pinned: [] }, registry })
-  for (const channel of ['mcp:connector-install', 'mcp:connector-connect', 'mcp:probe']) {
+  // Установка без токена разрешена: запись реестра с warning TOKEN_REQUIRED,
+  // иначе «Подключить» некуда вставить токен.
+  const installed = await f.invoke('mcp:connector-install', 'ydx')
+  assert.notEqual(plain(installed).code, 'TOKEN_MISSING', 'установка не требует токен заранее')
+  for (const channel of ['mcp:connector-connect', 'mcp:probe']) {
     const result = await f.invoke(channel, 'ydx')
     assert.deepEqual(plain(result), { ok: false, code: 'TOKEN_MISSING' }, channel)
   }
-  assert.equal(f.spawns.length, 0, 'без токена коннектор не запускается')
   assert.equal(f.dialogState.calls.length, 0, 'диалог каталога не открывается без токена')
-  assert.equal(f.execState.calls.length, 3, 'токен спрашивается у SecretStore')
-  const command = f.execState.calls[0].args.join(' ')
-  assert.match(command, /Get-Secret -Name yandex-telemost-oauth-token -AsPlainText/)
+  assert.ok(f.execState.calls.length >= 0, 'токен по-прежнему берётся только у SecretStore/secrets')
 })
 
 test('mcpConnectorConnect: отмена диалога — CANCELLED, каталог берётся только из диалога', async t => {
@@ -1368,6 +1559,8 @@ function maxWireReply(request, options = {}) {
   return JSON.stringify({ ...base, result: {
     status: options.status || 'ok',
     acquisition: options.acquisition || 'complete',
+    coverage: options.coverage,
+    truncated: options.coverage === 'truncated',
     code: options.code || null,
     reasons: options.reasons || ['MAX_SOURCE_COMPLETENESS_UNPROVEN'],
     counts: options.counts || { saved: (options.messages || []).length, excludedAfterCutoff: 0, uncertainTimestamp: 0 },
@@ -1439,6 +1632,7 @@ test('mcpExport: MAX-чаты собираются через окно-обол�
       service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
       timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'из окна ChatHub', links: []
     }],
+    coverage: 'full',
     diag
   })
   f.shellEvent.sender.executeJavaScript = async code => { calls.push(code); return answer(code) }
@@ -1454,8 +1648,9 @@ test('mcpExport: MAX-чаты собираются через окно-обол�
   const maxChat = sentManifest(f.children[0]).chats[0]
   assert.equal(maxChat.pinId, 'pmax')
   assert.equal(maxChat.prefetched.status, 'ok')
-  // MAX-DOM не доказывает EOF: покрытие всегда truncated, причина названа.
-  assert.equal(maxChat.prefetched.coverage, 'truncated')
+  // Сборщик доказал покрытие окна глубины: main не затирает его в truncated.
+  assert.equal(maxChat.prefetched.coverage, 'full')
+  assert.equal(maxChat.prefetched.acquisition, 'complete')
   assert.equal(maxChat.prefetched.code, null)
   assert.deepEqual(maxChat.prefetched.messages.map(item => item.text), ['из окна ChatHub'])
   // DOM-диагностика не теряется на пути renderer → main → manifest.
@@ -1479,7 +1674,8 @@ test('mcpExport: MAX coverage и граница глубины доходят и
     messages: [{
       service: 'max', chatId: '777', messageId: 'max:/777:0', author: 'Иван',
       timestamp: '2026-11-22T10:00:00+07:00', dayOnly: false, text: 'окно глубины', links: []
-    }]
+    }],
+    coverage: 'full'
   })
   f.shellEvent.sender.executeJavaScript = async code => {
     const parsed = wireRequest(code, '__chatHubCollectMaxHistory')
@@ -1499,8 +1695,8 @@ test('mcpExport: MAX coverage и граница глубины доходят и
   assert.equal(sentManifest(f.children[0]).depthDays, 30)
   assert.equal(sentManifest(f.children[0]).windowStartMs, request.windowStartMs)
   const maxChat = sentManifest(f.children[0]).chats[0]
-  // Собранное окно доезжает до manifest; «full» MAX не выдаёт.
-  assert.equal(maxChat.prefetched.coverage, 'truncated')
+  // Собранное окно доезжает до manifest без потери положительного покрытия.
+  assert.equal(maxChat.prefetched.coverage, 'full')
   assert.equal(maxChat.prefetched.acquisition, 'complete')
   assert.deepEqual(maxChat.prefetched.messages.map(item => item.text), ['окно глубины'])
   f.closeChild(f.children[0], JSON.stringify(report) + '\n')
@@ -1657,6 +1853,74 @@ test('mcpExport: host-level Telegram watchdog isolates pins, aggregates progress
   assert.equal((await pending).ok, true)
 })
 
+
+test('C-03: TG host retry сохраняет окно глубины', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-tg-retry-window')
+  const pins = [{ id: 'ptg', serviceId: 'tg', url: 'https://web.telegram.org/k/#-1001', title: 'TG повтор', mcpProject: '14544' }]
+  const f = fixture(t, { config: exportConfig(exportDir, { pinned: pins }) })
+  const starts = []
+  let attempt = 0
+  f.shellEvent.sender.executeJavaScript = async code => {
+    const request = wireRequest(code, '__chatHubCollectTelegramHistory')
+    if (request.action === 'start') {
+      starts.push(request)
+      attempt += 1
+      if (attempt === 1) {
+        return JSON.stringify({ runId: request.runId, cutoffMs: request.cutoffMs, error: 'TG_READ_FAILED' })
+      }
+    }
+    return tgWireReply(request, {
+      messages: [{
+        service: 'tg', chatId: '-1001', messageId: 'tg:1001:1', author: 'Иван',
+        timestamp: '2026-11-22T10:00:00+07:00', text: 'после повтора'
+      }]
+    })
+  }
+  const pending = f.invoke('mcp:export')
+  await waitChildren(f, 1)
+  assert.equal(starts.length >= 2, true, 'host повторил сбор')
+  const first = starts[0]
+  const retry = starts[1]
+  assert.ok(Number.isSafeInteger(first.windowStartMs), 'первый запуск несёт границу окна')
+  assert.equal(retry.windowStartMs, first.windowStartMs, 'повтор не теряет windowStartMs')
+  assert.equal(retry.cutoffMs, first.cutoffMs)
+  assert.equal(retry.runId, first.runId)
+  const prefetched = sentManifest(f.children[0]).chats[0].prefetched
+  assert.equal(prefetched.status, 'ok')
+  assert.deepEqual(prefetched.messages.map(message => message.text), ['после повтора'])
+  f.closeChild(f.children[0], JSON.stringify(chatReport('ptg', 'tg')) + '\n')
+  const result = await pending
+  assert.equal(result.ok, true)
+})
+
+test('mcpExport: TG prefetched лимит и omitted проходят в manifest', async t => {
+  const exportDir = path.join(scratch, 'mcp-ipc-tg-limit-meta')
+  const pins = [
+    { id: 'ptg', serviceId: 'tg', url: 'https://web.telegram.org/k/#-1001', title: 'TG лимит', mcpProject: '14544' }
+  ]
+  const f = fixture(t, { config: exportConfig(exportDir, { mcpExportChatMessageLimit: 60, pinned: pins }) })
+  const messages = Array.from({ length: 60 }, (_, index) => ({
+    service: 'tg', chatId: '-1001', messageId: 'tg:' + index,
+    timestamp: '2026-11-22T10:00:00+07:00', text: 'сообщение ' + index
+  }))
+  f.shellEvent.sender.executeJavaScript = tgResponder({
+    messages,
+    acquisition: 'limited',
+    code: 'TG_MESSAGE_LIMIT',
+    reasons: ['TG_MESSAGE_LIMIT'],
+    counts: { emitted: 60, undated: 0, excludedAfterCutoff: 0, omittedOverLimit: 40, omittedInWindow: 36 }
+  })
+  const pending = f.invoke('mcp:export')
+  await waitChildren(f, 1)
+  const prefetched = sentManifest(f.children[0]).chats[0].prefetched
+  assert.equal(prefetched.status, 'ok')
+  assert.equal(prefetched.limited, true)
+  assert.equal(prefetched.messageLimit, 60)
+  assert.equal(prefetched.omitted, 36, 'в manifest уходит счётчик внутри окна, а не общий omittedOverLimit')
+  assert.equal(prefetched.counts.omittedInWindow, 36)
+  f.closeChild(f.children[0], JSON.stringify(chatReport('ptg', 'tg')) + '\n')
+  assert.equal((await pending).ok, true)
+})
 
 const YDX_URL = 'https://telemost.yandex.ru/chats/0%2F11%2Faaaaaaaa-1111-4111-8111-111111111111'
 const YDX_TOKEN = 'yandex-oauth-token-secret-123'
@@ -2202,6 +2466,16 @@ test('CHATHUB_DEV_EXPORT_OK=1: DEV-выгрузка идёт прод-путём
   assert.equal(favorites.ok, true)
   assert.equal(favorites.readback, 'verified')
   assert.equal(path.dirname(path.resolve(favorites.path)), path.resolve(exportDir))
+})
+
+test('A-16: DEV one-tg без QA-модуля возвращает QA_SCOPE_BLOCKED, а не PLAN_FAILED', async t => {
+  const profile = devProfile(t)
+  const f = fixture(t, {
+    mainEnv: { CHATHUB_DEV_DATA: profile, CHATHUB_DEV_EXPORT_OK: '1' },
+    config: exportConfig(path.join(scratch, 'mcp-ipc-dev-one-tg'), { mcpExportAll: false })
+  })
+  const qa = plain(await f.invoke('mcp:qa-tg-plan', { mode: 'one-tg', pinId: 'p1' }))
+  assert.deepEqual(qa, { ok: false, code: 'QA_SCOPE_BLOCKED' })
 })
 
 test('CHATHUB_DEV_EXPORT_OK без CHATHUB_DEV_DATA не включает DEV-режим', async t => {

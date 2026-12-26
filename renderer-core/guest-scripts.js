@@ -852,7 +852,9 @@ async function __chatHubTgUnread(favs, allowScroll, options) {
     let fuzzyUnique = false // единственный кандидат по словам названия — тоже безопасен для аватара
     // Самоочистка отравленного pid-кэша: строка по pid найдена, но заголовок
     // не пересекается с заголовком пина (ни одного слова >= 4 символов) и pid
-    // не из URL пина — кэш устарел/ошибочен, строку не засчитываем
+    // не из URL пина. D-08: строку при этом НЕ выбрасываем — для legacy-пина
+    // это может быть переименованный чат. Host получит pidStale вместе с
+    // точным pid, сохранит восстановленный peer и мигрирует URL на canonical.
     let pidStale = false
     if (row) {
       const upid = (String(f.url || '').match(/#(-?\d+)/) || [])[1]
@@ -863,7 +865,7 @@ async function __chatHubTgUnread(favs, allowScroll, options) {
         const ws = String(f.title || '').split(/[\s|,/()]+/).map(w => ns(w)).filter(w => w.length >= 4 && !stopW.has(w))
         const rn = ns(row.title)
         const ok = !!rn && ws.some(w => rn.indexOf(w) >= 0)
-        if (!ok) { pidStale = true; row = null; rowExact = false }
+        if (!ok) { pidStale = true }
       }
     }
     // Username pin without a verified identity: webk rows carry a numeric
@@ -1158,30 +1160,37 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
       for (let i = 0; i < rows.length; i++) if (test(rows[i])) hits.push(i)
       return hits.length === 1 ? hits[0] : -1
     }
-    let remoteStale = false
-    if (remote) {
-      const byRemote = unique(title => title === remote)
-      if (byRemote >= 0) return { index: byRemote, remoteStale: false }
-      remoteStale = true
+    const matching = test => {
+      const hits = []
+      for (let i = 0; i < rows.length; i++) if (test(rows[i])) hits.push(i)
+      return hits
     }
-    if (!local || allowLoose === false) return { index: -1, remoteStale }
+    // remoteMissing — именно ОТСУТСТВИЕ имени в прочитанных строках. Несколько
+    // одинаковых строк — не отсутствие: карта валидна, но выбор неоднозначен.
+    let remoteMissing = false
+    if (remote) {
+      const remoteHits = matching(title => title === remote)
+      if (remoteHits.length === 1) return { index: remoteHits[0], remoteMissing: false }
+      remoteMissing = remoteHits.length === 0
+    }
+    if (!local || allowLoose === false) return { index: -1, remoteMissing }
     const exact = unique(title => title === local)
-    if (exact >= 0) return { index: exact, remoteStale }
+    if (exact >= 0) return { index: exact, remoteMissing }
     // Кандидаты считаются по первому слову локального имени: «Саша 2» рядом
     // с «Саша» делает выбор неоднозначным, а не «единственным похожим».
     const first = local.split(/\s+/)[0]
-    if (!first) return { index: -1, remoteStale }
+    if (!first) return { index: -1, remoteMissing }
     const near = []
     for (let i = 0; i < rows.length; i++) {
       const title = rows[i]
       if (!title || title.length < 2) continue
       if (title === first || title.indexOf(first + ' ') === 0) near.push(i)
     }
-    if (near.length !== 1) return { index: -1, remoteStale }
+    if (near.length !== 1) return { index: -1, remoteMissing }
     const row = rows[near[0]]
-    if (row.length >= local.length || local.indexOf(row) !== 0) return { index: -1, remoteStale }
-    if (!/^[\s.,:;·•|/\\-—–]/.test(local.slice(row.length))) return { index: -1, remoteStale }
-    return { index: near[0], remoteStale }
+    if (row.length >= local.length || local.indexOf(row) !== 0) return { index: -1, remoteMissing }
+    if (!/^[\s.,:;·•|/\-—–]/.test(local.slice(row.length))) return { index: -1, remoteMissing }
+    return { index: near[0], remoteMissing }
   }
 
   // Only a plain safe integer proves an exact unread count. A rounded or
@@ -1215,18 +1224,73 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
     else if (prior.count !== count) ambiguousObservedTitles.add(title)
   }
   const observedItems = [...observedByTitle].filter(([title]) => !ambiguousObservedTitles.has(title)).map(([, row]) => row.item)
+  // Эффективное имя пина: проверенное имя из шапки, иначе локальная подпись.
+  // Дубли считаются по нему: одинаковые локальные title с разными remoteTitle
+  // различимы, а одинаковые effective name — реальная неоднозначность.
+  const effectiveNameOf = fav => {
+    const remote = String((fav && fav.remoteTitle) || '').trim()
+    if (remote) return remote
+    return String((fav && fav.title) || '').trim()
+  }
+  const effectiveCounts = new Map()
+  for (const fav of favs) {
+    const name = effectiveNameOf(fav)
+    if (!name) continue
+    effectiveCounts.set(name, (effectiveCounts.get(name) || 0) + 1)
+  }
+  const titles = items.map(item => nameOf(item))
+  const uniqueRowFor = name => {
+    let found = -1
+    for (let i = 0; i < titles.length; i++) {
+      if (titles[i] !== name) continue
+      if (found >= 0) return -1
+      found = i
+    }
+    return found
+  }
+  // Кто реально заберёт строку своим проверенным remoteTitle. Это нужно,
+  // чтобы локальный fallback не увёл строку у соседа с таким же title.
+  const remoteClaims = new Map()
+  for (const fav of favs) {
+    const name = effectiveNameOf(fav)
+    if (!name || effectiveCounts.get(name) > 1) continue
+    const remote = String((fav && fav.remoteTitle) || '').trim()
+    if (remote && uniqueRowFor(remote) >= 0) remoteClaims.set(fav.id, true)
+  }
+  // Подтверждённый полный обход: только он даёт право считать карту реального
+  // имени устаревшей. Top/partial/event-проходы видят лишь часть списка.
+  const scanComplete = !!(scanned.sweep && scanned.sweep.didSweep === true)
   for (const f of favs) {
     let unread = false
     let count = 0
     let rank = 9999
     let time = null
     let avatar = null
-    const duplicatePin = favs.some(other => other.id !== f.id && String(other.title).trim() === String(f.title).trim())
+    const effective = effectiveNameOf(f)
+    const duplicatePin = !!effective && effectiveCounts.get(effective) > 1
+    const local = String((f && f.title) || '').trim()
+    let fallbackBlocked = duplicatePin
+    if (!fallbackBlocked && local) {
+      for (const other of favs) {
+        if (!other || other.id === f.id) continue
+        const otherLocal = String(other.title || '').trim()
+        const otherEffective = effectiveNameOf(other)
+        // Строка уже принадлежит эффективному имени другого пина.
+        if (otherEffective === local) { fallbackBlocked = true; break }
+        // Сосед с тем же локальным title тоже может уйти в fallback: выбор
+        // между двумя одинаковыми подписями без remote — гадание.
+        if (otherLocal === local && !remoteClaims.get(other.id)) { fallbackBlocked = true; break }
+      }
+    }
     // Локальная подпись пина может быть переименована: «Саша Любимый сын» в
     // «Избранном» против «Саша» в MAX. Сначала карта реального имени из шапки,
-    // затем точное имя, затем единственное частичное совпадение.
-    const picked = pickRow(items.map(item => nameOf(item)), f.title,
-      f.remoteTitle || '', !duplicatePin)
+    // затем точное имя, затем единственное частичное совпадение. При реальной
+    // неоднозначности не используем ни remote, ни локальный fallback.
+    const picked = pickRow(titles, f.title,
+      duplicatePin ? '' : (f.remoteTitle || ''), !fallbackBlocked)
+    const remoteAmbiguous = duplicatePin && !!String(f.remoteTitle || '').trim()
+    const remoteMissing = picked.remoteMissing === true
+    const remoteTitleStale = remoteAmbiguous || (scanComplete && remoteMissing)
     const idx = picked.index
     const observedCount = idx >= 0 ? countOf(items[idx]) : null
     if (idx >= 0 && observedCount !== null) {
@@ -1245,7 +1309,8 @@ async function __chatHubMaxUnread(favs, allowScroll, options) {
     // автор вшит в начало текста. Формируем единое «Автор: текст».
     const authorEl = idx >= 0 ? items[idx].querySelector('span.author') : null
     preview = formatMaxPreview(preview, authorEl ? authorEl.textContent : '')
-    out.push({ id: f.id, found: idx >= 0 && observedCount !== null, unread: unread, count: count, mentions: 0, rank: rank, time: time, avatar: avatar, preview: preview.slice(0, 110), remoteTitleStale: picked.remoteStale })
+    out.push({ id: f.id, found: idx >= 0 && observedCount !== null, unread: unread, count: count, mentions: 0, rank: rank, time: time, avatar: avatar, preview: preview.slice(0, 110),
+      remoteTitleStale: remoteTitleStale, remoteTitleMissing: remoteMissing, remoteTitleAmbiguous: remoteAmbiguous })
   }
   // п.20: общая сумма непрочитанных по ВСЕМУ списку MAX — на вкладку.
   // Маркеров упоминаний список MAX не показывает — только общее число.
@@ -1469,6 +1534,540 @@ async function __chatHubYdxUnread(favs, allowScroll) {
   return JSON.stringify({ favs: out, svcTotals: null, observedTotals: { total: svcTotal, mentions: svcMentions }, coverage: { complete: false }, sweep: rows.sweep })
 }
 
+/* ---------- Отправка сообщений (локальный API) ---------- */
+
+// Mattermost: разбор pin.url. Тот же route-контракт, что в mmLastPosts:
+// /<team>/channels/<slug> или /<team>/messages/@user (ровно три сегмента).
+function __chatHubMmParseRoute(raw) {
+  try {
+    const url = new URL(String(raw || ''))
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null
+    const parts = url.pathname.split('/').filter(Boolean).map(part => decodeURIComponent(part))
+    if (parts.length !== 3 || !['channels', 'messages'].includes(parts[1])) return null
+    if (!parts[0] || !parts[2]) return null
+    return { origin: url.origin, team: parts[0], kind: parts[1], slug: parts[2] }
+  } catch (e) { return null }
+}
+
+// Выбор канала по уже загруженным метаданным MM. Неоднозначность — не выбор:
+// возвращаем null, а не первый похожий канал.
+async function __chatHubMmResolveChannel(route, me, channels, teams, resolveUsername) {
+  try {
+    if (!route || typeof route !== 'object') return null
+    if (!me || typeof me.id !== 'string' || !me.id) return null
+    const list = (Array.isArray(channels) ? channels : []).filter(ch =>
+      ch && typeof ch.id === 'string' && ch.id && !ch.delete_at &&
+      typeof ch.name === 'string' && typeof ch.type === 'string')
+    const unique = [...new Map(list.map(ch => [ch.id, ch])).values()]
+    let matches = []
+    if (route.kind === 'messages' && typeof route.slug === 'string' && route.slug.startsWith('@')) {
+      if (typeof resolveUsername !== 'function') return null
+      const username = route.slug.slice(1)
+      if (!username) return null
+      const uid = await resolveUsername(username)
+      if (typeof uid !== 'string' || !uid) return null
+      const name = [me.id, uid].sort().join('__')
+      matches = unique.filter(ch => ch.type === 'D' && ch.name === name)
+    } else if (route.kind === 'messages') {
+      matches = unique.filter(ch => ch.type === 'G' && ch.name === route.slug)
+    } else if (route.kind === 'channels') {
+      const team = (Array.isArray(teams) ? teams : []).filter(item =>
+        item && item.name === route.team && typeof item.id === 'string' && item.id)
+      if (team.length !== 1) return null
+      matches = unique.filter(ch => (ch.type === 'O' || ch.type === 'P') &&
+        ch.team_id === team[0].id && ch.name === route.slug)
+    } else {
+      return null
+    }
+    return matches.length === 1 ? matches[0] : null
+  } catch (e) { return null }
+}
+
+// Общий путь MM: direct channelId или route → метаданные → channel_id.
+// Возвращает {ok:true, channelId, meId} либо {ok:false, code}. Сеть — только
+// same-origin API текущей MM-сессии, без токенов и внешних адресов.
+async function __chatHubMmResolveTarget(request, resolveChannel) {
+  try {
+    const req = request && typeof request === 'object' ? request : {}
+    let channelId = typeof req.channelId === 'string' ? req.channelId : ''
+    let meId = ''
+    const get = async path => {
+      const response = await fetch(path, { headers: { 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'same-origin' })
+      if (!response.ok) throw new Error('MM_METADATA_HTTP')
+      return response.json()
+    }
+    if (channelId) {
+      if (!/^[A-Za-z0-9]{1,64}$/.test(channelId)) return { ok: false, code: 'BAD_REQUEST' }
+    } else {
+      if (!req.route || typeof resolveChannel !== 'function') return { ok: false, code: 'NOT_FOUND' }
+      if (req.route.origin && req.route.origin !== location.origin) return { ok: false, code: 'NOT_FOUND' }
+      const me = await get('/api/v4/users/me')
+      if (!me || typeof me.id !== 'string' || !me.id) return { ok: false, code: 'SEND_FAILED' }
+      meId = me.id
+      const userPath = '/api/v4/users/' + encodeURIComponent(me.id)
+      const channels = await get(userPath + '/channels')
+      if (!Array.isArray(channels)) return { ok: false, code: 'SEND_FAILED' }
+      let teams = []
+      if (req.route.kind === 'channels') {
+        try { const value = await get(userPath + '/teams'); if (Array.isArray(value)) teams = value } catch (e) {}
+      }
+      const resolveUsername = async username => {
+        try {
+          const user = await get('/api/v4/users/username/' + encodeURIComponent(username))
+          return user && user.username === username && typeof user.id === 'string' ? user.id : null
+        } catch (e) { return null }
+      }
+      const channel = await resolveChannel(req.route, me, channels, teams, resolveUsername)
+      if (!channel || typeof channel.id !== 'string') return { ok: false, code: 'NOT_FOUND' }
+      channelId = channel.id
+    }
+    return { ok: true, channelId, meId }
+  } catch (e) {
+    return { ok: false, code: 'SEND_FAILED' }
+  }
+}
+
+// Mattermost: POST /api/v4/posts из сервисной webview. Сессия/куки уже там;
+// X-Requested-With обязателен для API MM, как и в существующих чтениях.
+// Для прямой (не-pin) цели request.channelId — это уже channel_id.
+// Файлы: сначала POST /api/v4/files (multipart), затем post с file_ids.
+async function __chatHubMmSend(request, resolveChannel) {
+  try {
+    const req = request && typeof request === 'object' ? request : {}
+    const text = typeof req.text === 'string' ? req.text.trim() : ''
+    const files = Array.isArray(req.files) ? req.files.filter(file =>
+      file && typeof file === 'object' && typeof file.base64 === 'string' &&
+      typeof file.name === 'string' && file.name && file.name.length <= 255) : []
+    if (files.length > 5) return { ok: false, code: 'BAD_REQUEST', detail: 'TOO_MANY_FILES' }
+    if ((!text && files.length === 0) || text.length > 4000) return { ok: false, code: 'BAD_REQUEST' }
+    const resolved = await __chatHubMmResolveTarget(req, resolveChannel)
+    if (!resolved.ok) return { ok: false, code: resolved.code }
+    const channelId = resolved.channelId
+    const fileIds = []
+    for (const file of files) {
+      if (typeof File !== 'function' || typeof Blob !== 'function' || typeof FormData !== 'function') {
+        return { ok: false, code: 'SEND_FAILED', detail: 'FILE_API_UNAVAILABLE' }
+      }
+      const binary = atob(file.base64)
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+      const mime = typeof file.mime === 'string' && file.mime ? file.mime : 'application/octet-stream'
+      const body = new FormData()
+      body.append('channel_id', channelId)
+      body.append('files', new File([bytes], file.name, { type: mime }), file.name)
+      const uploaded = await fetch('/api/v4/files', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'same-origin',
+        body
+      })
+      if (!uploaded || uploaded.ok !== true) {
+        const status = uploaded && Number.isSafeInteger(uploaded.status) ? uploaded.status : 0
+        return { ok: false, code: 'SEND_FAILED', detail: 'FILE_UPLOAD_HTTP_' + status }
+      }
+      const info = await uploaded.json()
+      const first = info && Array.isArray(info.file_infos) ? info.file_infos[0] : null
+      if (!first || typeof first.id !== 'string' || !first.id) {
+        return { ok: false, code: 'SEND_FAILED', detail: 'FILE_UPLOAD_FAILED' }
+      }
+      fileIds.push(first.id)
+    }
+    const postBody = { channel_id: channelId, message: text }
+    if (fileIds.length) postBody.file_ids = fileIds
+    const response = await fetch('/api/v4/posts', {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(postBody)
+    })
+    if (!response || response.ok !== true) {
+      const status = response && Number.isSafeInteger(response.status) ? response.status : 0
+      return { ok: false, code: 'SEND_FAILED', detail: 'HTTP_' + status }
+    }
+    const post = await response.json()
+    if (!post || typeof post.id !== 'string' || !post.id) return { ok: false, code: 'SEND_FAILED' }
+    return { ok: true, messageId: post.id, channelId }
+  } catch (e) {
+    return { ok: false, code: 'SEND_FAILED' }
+  }
+}
+
+// Чтение последних постов MM без побочных эффектов. endpoint — пользовательский
+// вариант /posts (как в контракте чтения); при 404 пробуем канальный вариант,
+// который есть в стандартном API MM. Имена авторов кэшируются в globalThis.
+async function __chatHubMmRead(request, resolveChannel) {
+  try {
+    const req = request && typeof request === 'object' ? request : {}
+    const limit = Number.isSafeInteger(req.limit) && req.limit >= 1 && req.limit <= 200 ? req.limit : 20
+    const resolved = await __chatHubMmResolveTarget(req, resolveChannel)
+    if (!resolved.ok) return { ok: false, code: resolved.code }
+    const channelId = resolved.channelId
+    const get = async path => {
+      const response = await fetch(path, { headers: { 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'same-origin' })
+      if (!response.ok) {
+        const error = new Error('MM_HTTP_' + response.status)
+        error.status = response.status
+        throw error
+      }
+      return response.json()
+    }
+    const me = await get('/api/v4/users/me')
+    if (!me || typeof me.id !== 'string' || !me.id) return { ok: false, code: 'SEND_FAILED' }
+    let data = null
+    try {
+      data = await get('/api/v4/users/' + encodeURIComponent(me.id) + '/channels/' +
+        encodeURIComponent(channelId) + '/posts?per_page=' + limit)
+    } catch (e) {
+      if (!e || e.status !== 404) throw e
+      data = await get('/api/v4/channels/' + encodeURIComponent(channelId) + '/posts?per_page=' + limit)
+    }
+    const order = data && Array.isArray(data.order) ? data.order : null
+    const posts = data && data.posts && typeof data.posts === 'object' ? data.posts : null
+    if (!order || !posts) return { ok: false, code: 'SEND_FAILED' }
+    const cache = globalThis.__chatHubMmUserCache || (globalThis.__chatHubMmUserCache = Object.create(null))
+    const ids = [...new Set(order.map(id => posts[id] && posts[id].user_id)
+      .filter(id => typeof id === 'string' && id && id !== me.id))]
+    for (const id of ids) {
+      if (cache[id]) continue
+      try {
+        const user = await get('/api/v4/users/' + encodeURIComponent(id))
+        const full = [user.first_name, user.last_name].filter(value => typeof value === 'string' && value.trim()).join(' ')
+        cache[id] = String(user.username || full || user.nickname || id).slice(0, 200)
+      } catch (e) {
+        cache[id] = id
+      }
+    }
+    const messages = []
+    for (const id of order.slice(0, limit)) {
+      const post = posts[id]
+      if (!post || typeof post !== 'object') continue
+      const created = Number(post.create_at)
+      const ts = Number.isFinite(created) && created > 0 ? new Date(created).toISOString() : ''
+      messages.push({
+        id: String(post.id || id),
+        ts,
+        author: post.user_id === me.id ? 'Я' : (cache[post.user_id] || String(post.user_id || '')),
+        out: post.user_id === me.id,
+        text: typeof post.message === 'string' ? post.message : ''
+      })
+    }
+    messages.reverse()
+    return { ok: true, messages }
+  } catch (e) {
+    return { ok: false, code: 'SEND_FAILED' }
+  }
+}
+
+// UI-автоматизация TG/MAX/Телемоста. Функция исполняется ВНУТРИ гостя и потому
+// самодостаточна. Подтверждение — новый исходящий пузырь с тем же текстом:
+// клик/Enter без такого пузыря успехом не считается. Для ydx селекторы
+// реализованы, но dispatcher помечает путь NOT_VERIFIED до живой проверки.
+async function __chatHubUiSend(request) {
+  const req = request && typeof request === 'object' ? request : {}
+  const service = String(req.service || '')
+  const text = typeof req.text === 'string' ? req.text.trim() : ''
+  const files = Array.isArray(req.files) ? req.files.filter(file =>
+    file && typeof file === 'object' && typeof file.base64 === 'string' &&
+    typeof file.name === 'string' && file.name && file.name.length <= 255).slice(0, 5) : []
+  if (files.length > 5) return { ok: false, code: 'BAD_REQUEST', detail: 'TOO_MANY_FILES' }
+  if (!text && files.length === 0 && req.prefilled !== true && req.skipAttach !== true) return { ok: false, code: 'BAD_REQUEST' }
+  if (text.length > 4000) return { ok: false, code: 'BAD_REQUEST' }
+  if (service === 'ydx' && files.length) return { ok: false, code: 'UNSUPPORTED_SERVICE' }
+  const config = {
+    tg: {
+      composer: ['.input-message-input[contenteditable="true"]', '.input-message-input[contenteditable]',
+        '.chat-input [contenteditable="true"]', '#column-center [contenteditable="true"]'],
+      send: ['.btn-send', '.send-btn', 'button[aria-label*="Send" i]', 'button[title*="Send" i]',
+        'button[aria-label*="Отправ" i]', 'button[title*="Отправ" i]'],
+      own: ['.bubble.is-out'],
+      text: ['.message', '.translatable-message'],
+      attach: ['.btn-icon.btn-attach', '.btn-attach', '.attach-file', '.btn-icon.tgico-attach',
+        '.btn-icon.tgico-clip', 'button[aria-label*="Attach" i]', 'button[title*="Attach" i]',
+        'button[aria-label*="Прикреп" i]', 'button[title*="Прикреп" i]', '[class*="attach" i]']
+    },
+    max: {
+      // MAX (Svelte): живое поле — div.contenteditable[contenteditable=""]
+      // с role="textbox". Атрибут может быть пустой строкой, поэтому
+      // [contenteditable="true"] его не находит.
+      composer: ['[contenteditable="true"][role="textbox"]', '[contenteditable][role="textbox"]',
+        '.composer [contenteditable]:not([contenteditable="false"])',
+        '.chat-input [contenteditable]:not([contenteditable="false"])',
+        'footer [contenteditable]:not([contenteditable="false"])',
+        '.contenteditable[contenteditable]', 'div[contenteditable]',
+        '[contenteditable="true"]', '[contenteditable]:not([contenteditable="false"])', 'textarea'],
+      send: ['button[aria-label*="Отправ" i]', 'button[title*="Отправ" i]',
+        'button[aria-label*="Send" i]', 'button[title*="Send" i]', '[class*="send" i]'],
+      own: ['.messageWrapper', '.message--isOut', '[data-bubbles-variant="outgoing"]'],
+      text: ['span.text[data-message-markup]', '[data-message-markup]', '.bubbleContent .text'],
+      attach: ['button[aria-label*="Прикреп" i]', 'button[title*="Прикреп" i]',
+        'button[aria-label*="Attach" i]', 'button[title*="Attach" i]', '[class*="attach" i]']
+    },
+    ydx: {
+      composer: ['.yamb-chat-input [contenteditable="true"]', '.composer [contenteditable="true"]',
+        'footer [contenteditable="true"]', '[contenteditable="true"]', 'textarea', '[role="textbox"]'],
+      send: ['button[aria-label*="Отправ" i]', 'button[title*="Отправ" i]',
+        '[class*="send" i]', '[data-testid*="send" i]'],
+      own: ['[class*="outgoing" i]', '[class*="is-out"]', '[data-direction="outgoing"]', '[data-outgoing="true"]'],
+      text: ['[class*="message" i]', '[class*="text" i]'],
+      attach: ['button[aria-label*="Прикреп" i]', 'button[title*="Прикреп" i]', '[class*="attach" i]']
+    }
+  }[service]
+  if (!config) return { ok: false, code: 'UNSUPPORTED_SERVICE' }
+  const budget = Math.max(1000, Math.min(30000, Number(req.timeoutMs) || 20000))
+  const deadline = Date.now() + budget
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const norm = value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim()
+  const visible = el => {
+    if (!el || el.isConnected === false) return false
+    try {
+      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
+      if (rect && (!(Number(rect.width) > 0) || !(Number(rect.height) > 0))) return false
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return false
+    } catch (e) { return false }
+    return true
+  }
+  const queryAll = selector => {
+    try { return Array.from(document.querySelectorAll(selector)) } catch (e) { return [] }
+  }
+  const findVisible = selectors => {
+    for (const selector of selectors) {
+      const found = queryAll(selector).find(visible)
+      if (found) return found
+    }
+    return null
+  }
+  const editable = el => {
+    if (!el) return false
+    const tag = String(el.tagName || '').toLowerCase()
+    if (tag === 'textarea' || tag === 'input') return true
+    if (el.isContentEditable === true) return true
+    if (typeof el.getAttribute !== 'function') return false
+    // contenteditable="" (пустая строка) — тоже редактируемое поле: так
+    // выглядит composer MAX. Отбрасываем только явное false.
+    const attr = el.getAttribute('contenteditable')
+    return attr !== null && String(attr).toLowerCase() !== 'false'
+  }
+  const asEditable = el => {
+    if (editable(el)) return el
+    try {
+      const nested = el && typeof el.querySelector === 'function'
+        ? el.querySelector('[contenteditable]:not([contenteditable="false"]), textarea, input')
+        : null
+      return editable(nested) ? nested : null
+    } catch (e) { return null }
+  }
+  let composer = null
+  while (!composer && Date.now() < deadline) {
+    composer = asEditable(findVisible(config.composer))
+    if (composer) break
+    await sleep(100)
+  }
+  if (!composer) return { ok: false, code: 'SEND_FAILED', detail: 'COMPOSER_NOT_FOUND' }
+  const readComposer = () => {
+    try {
+      if (typeof composer.value === 'string') return String(composer.value)
+      return String(composer.textContent || '')
+    } catch (e) { return '' }
+  }
+  if (req.prefilled !== true && norm(readComposer())) return { ok: false, code: 'SEND_FAILED', detail: 'COMPOSER_NOT_EMPTY' }
+  const ownNodes = () => {
+    const found = new Set()
+    for (const selector of config.own) {
+      for (const node of queryAll(selector)) {
+        if (service === 'max') {
+          let own = false
+          try {
+            own = (typeof node.matches === 'function' && node.matches('.message--isOut, [data-bubbles-variant="outgoing"]')) ||
+              !!(node.querySelector && node.querySelector('.message--isOut, [data-bubbles-variant="outgoing"]'))
+          } catch (e) { own = false }
+          if (!own) continue
+        }
+        found.add(node)
+      }
+    }
+    return found
+  }
+  const lastOwnId = () => {
+    const nodes = [...ownNodes()]
+    const node = nodes[nodes.length - 1]
+    if (!node || typeof node.getAttribute !== 'function') return ''
+    try { return String(node.getAttribute('data-mid') || node.getAttribute('data-id') || '') } catch (e) { return '' }
+  }
+  const beforeOwn = ownNodes().size
+  const attachFiles = async () => {
+    if (!files.length || req.skipAttach === true) return { ok: true }
+    let input = queryAll('input[type="file"]')[0] || null
+    const waitInput = async ms => {
+      const until = Date.now() + ms
+      while (!input && Date.now() < until) {
+        await sleep(100)
+        input = queryAll('input[type="file"]')[0] || null
+      }
+      return input
+    }
+    if (!input) {
+      const trigger = findVisible(config.attach || [])
+      if (trigger && typeof trigger.click === 'function') {
+        try { trigger.click() } catch (e) {}
+      }
+      await waitInput(2500)
+    }
+    if (!input) {
+      // TG может создать input только после пункта меню «Фото/Файл».
+      const menuItem = findVisible([
+        '.btn-menu-item', '[class*="attach-menu" i] button', '[class*="attach-menu" i] [role="menuitem"]',
+        '[class*="menu-item" i]'
+      ])
+      if (menuItem && typeof menuItem.click === 'function') {
+        try { menuItem.click() } catch (e) {}
+        await waitInput(2500)
+      }
+    }
+    if (!input) return { ok: false, code: 'SEND_FAILED', detail: 'FILE_INPUT_NOT_FOUND' }
+    if (typeof DataTransfer !== 'function') {
+      return { ok: false, code: 'SEND_FAILED', detail: 'DATA_TRANSFER_UNAVAILABLE' }
+    }
+    if (typeof File !== 'function' || typeof Blob !== 'function') {
+      return { ok: false, code: 'SEND_FAILED', detail: 'FILE_API_UNAVAILABLE' }
+    }
+    try {
+      const transfer = new DataTransfer()
+      for (const file of files) {
+        const binary = atob(file.base64)
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+        const mime = typeof file.mime === 'string' && file.mime ? file.mime : 'application/octet-stream'
+        transfer.items.add(new File([bytes], file.name, { type: mime }))
+      }
+      input.files = transfer.files
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    } catch (e) {
+      return { ok: false, code: 'SEND_FAILED', detail: 'FILE_ATTACH_FAILED' }
+    }
+    await sleep(250)
+    return { ok: true }
+  }
+  const attached = await attachFiles()
+  if (!attached.ok) return attached
+  // После вложения TG/MAX могут пересоздать поле подписи (модалка/панель).
+  // Перечитываем его, но только если текст действительно нужен.
+  if (text) {
+    const refreshed = asEditable(findVisible(config.composer))
+    if (refreshed) composer = refreshed
+  }
+  const cleanText = el => {
+    try {
+      if (!el) return ''
+      if (typeof el.cloneNode === 'function') {
+        const copy = el.cloneNode(true)
+        if (copy && typeof copy.querySelectorAll === 'function') {
+          copy.querySelectorAll('.time, .message-time, .meta, .reactions, .reaction, .tail')
+            .forEach(node => { try { node.remove() } catch (e) {} })
+        }
+        return norm(copy && copy.textContent)
+      }
+      return norm(el.textContent)
+    } catch (e) { return '' }
+  }
+  const ownMessages = () => {
+    const out = []
+    for (const selector of config.own) {
+      for (const node of queryAll(selector)) {
+        if (service === 'max') {
+          let own = false
+          try {
+            own = (typeof node.matches === 'function' && node.matches('.message--isOut, [data-bubbles-variant="outgoing"]')) ||
+              !!(node.querySelector && node.querySelector('.message--isOut, [data-bubbles-variant="outgoing"]'))
+          } catch (e) { own = false }
+          if (!own) continue
+        }
+        let body = ''
+        for (const textSelector of config.text) {
+          let el = null
+          try { el = typeof node.querySelector === 'function' ? node.querySelector(textSelector) : null } catch (e) {}
+          if (!el && typeof node.matches === 'function') {
+            try { if (node.matches(textSelector)) el = node } catch (e) {}
+          }
+          if (el) { body = cleanText(el); if (body) break }
+        }
+        if (!body && (service === 'ydx' || service === 'max')) body = cleanText(node)
+        if (!body) continue
+        let id = ''
+        try { id = String(node.getAttribute('data-mid') || node.getAttribute('data-id') || '') } catch (e) {}
+        out.push({ text: body, id })
+      }
+    }
+    return out
+  }
+  const wanted = norm(text)
+    const before = wanted ? ownMessages().filter(item => item.text === wanted).length : 0
+    if (text) {
+      try {
+        if (typeof composer.focus === 'function') composer.focus()
+        const tag = String(composer.tagName || '').toLowerCase()
+        if (tag === 'textarea' || tag === 'input') {
+          const proto = Object.getPrototypeOf(composer)
+          const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set
+          if (setter) setter.call(composer, text)
+          else composer.value = text
+          composer.dispatchEvent(new Event('input', { bubbles: true }))
+        } else {
+          let inserted = false
+          try {
+            const escapeHtml = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+            const html = String(text).split(String.fromCharCode(13)).join('').split(String.fromCharCode(10)).map(escapeHtml).join('<br>');
+            inserted = typeof document.execCommand === 'function' && document.execCommand('insertHTML', false, html) === true
+          } catch (e) { inserted = false }
+          if (!inserted) {
+            try {
+              inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, text) === true
+            } catch (e) { inserted = false }
+          }
+          if (!inserted) {
+            composer.textContent = text
+            try { composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text })) } catch (e) {
+              try { composer.dispatchEvent(new Event('input', { bubbles: true })) } catch (e2) {}
+            }
+          }
+        }
+      } catch (e) {
+        return { ok: false, code: 'SEND_FAILED', detail: 'INPUT_FAILED' }
+      }
+      await sleep(80)
+      if (norm(readComposer()) !== wanted) return { ok: false, code: 'SEND_FAILED', detail: 'INPUT_FAILED' }
+    }
+  const sendButton = findVisible(config.send)
+  let activated = false
+  if (sendButton && typeof sendButton.click === 'function' &&
+      sendButton.disabled !== true && sendButton.getAttribute?.('aria-disabled') !== 'true') {
+    try { sendButton.click(); activated = true } catch (e) {}
+  }
+  if (!activated) {
+    try {
+      for (const type of ['keydown', 'keypress', 'keyup']) {
+        const event = typeof KeyboardEvent === 'function'
+          ? new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })
+          : new Event(type, { bubbles: true, cancelable: true })
+        composer.dispatchEvent(event)
+      }
+      activated = true
+    } catch (e) {}
+  }
+  if (!activated) return { ok: false, code: 'SEND_FAILED', detail: 'SEND_CONTROL_NOT_FOUND' }
+  while (Date.now() < deadline) {
+      const matches = wanted ? ownMessages().filter(item => item.text === wanted) : []
+      const ownGrew = ownNodes().size > beforeOwn
+      if ((wanted && matches.length > before) || (wanted && files.length > 0 && ownGrew) || (!wanted && ownGrew)) {
+        const last = matches.length ? matches[matches.length - 1] : null
+        return { ok: true, messageId: (last && last.id) || lastOwnId() || null }
+      }
+      await sleep(150)
+    }
+  return { ok: false, code: 'TIMEOUT', detail: 'CONFIRM_TIMEOUT' }
+}
+
 const api = {
   __chatHubGrabAvatar,
   parseChatTime,
@@ -1482,7 +2081,13 @@ const api = {
   __chatHubMaxSession,
   __chatHubMaxUnread,
   __chatHubYdxAuthScreen,
-  __chatHubYdxUnread
+  __chatHubYdxUnread,
+  __chatHubMmParseRoute,
+  __chatHubMmResolveChannel,
+  __chatHubMmResolveTarget,
+  __chatHubMmSend,
+  __chatHubMmRead,
+  __chatHubUiSend
 }
 if (typeof module === 'object' && module.exports) module.exports = api
 else {

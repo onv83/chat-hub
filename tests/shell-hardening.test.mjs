@@ -77,7 +77,7 @@ function fixture(t, initial) {
       on() {},
       requestSingleInstanceLock: () => true,
       setAppUserModelId() {},
-      whenReady: () => ({ then(fn) { ready = fn } })
+      whenReady: () => ({ then(fn) { ready = fn; return { catch() {} } } })
     },
     BrowserWindow: FakeWindow,
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
@@ -98,6 +98,7 @@ function fixture(t, initial) {
       if (name === 'electron') return electron
       if (name === 'child_process') return childProcessStub
       if (name === './guest-notification-policy') return require('../guest-notification-policy')
+      if (name === './service-proxy') return require('../service-proxy')
       return require(name)
     },
     process: { env: {}, pid: process.pid, platform: process.platform, resourcesPath: '', execPath: '' },
@@ -108,7 +109,7 @@ function fixture(t, initial) {
     clearTimeout,
     setImmediate
   })
-  vm.runInContext(source, ctx)
+  vm.runInContext(source, ctx, { filename: path.join(root, 'main.js') })
   ready()
   assert.ok(windows.length >= 1, 'createWindow должен создать окно оболочки')
   const win = windows[0]

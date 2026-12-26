@@ -190,7 +190,7 @@ test('seed: пустой baseDir не даёт кандидата, устано�
   assert.equal(fs.existsSync(registryPath), false)
 })
 
-test('probe: tools/list и whoami дают ok, tools и identity, клиент закрыт', async () => {
+test('probe: tools/list и whoami дают ok, tools и только user, клиент закрыт', async () => {
   const entry = {
     mode: 'bundled',
     command: path.win32.join(seed.DEFAULT_BASE_DIR, 'astra-mattermost-dc-mcp', '.venv', 'Scripts', MM_EXE),
@@ -198,7 +198,7 @@ test('probe: tools/list и whoami дают ok, tools и identity, клиент �
     env: { MMCHAT_READ_ONLY: 'true' },
     tools: ['mmchat_whoami', 'mmchat_read_channel']
   }
-  const fake = fakeClient({ tools: ['mmchat_whoami', 'mmchat_read_channel'], whoami: { structuredContent: { user: 'иван' } } })
+  const fake = fakeClient({ tools: ['mmchat_whoami', 'mmchat_read_channel'], whoami: { structuredContent: { user: 'иван', email: 'secret@example.test', roles: ['admin'] } } })
   let created = null
   const result = await install.probeConnector('mm', entry, {
     timeoutMs: 5000,
@@ -206,7 +206,9 @@ test('probe: tools/list и whoami дают ok, tools и identity, клиент �
   })
   assert.equal(result.ok, true)
   assert.deepEqual(result.tools, ['mmchat_whoami', 'mmchat_read_channel'])
-  assert.deepEqual(result.identity, { user: 'иван' })
+  assert.equal(result.user, 'иван')
+  assert.equal('identity' in result, false)
+  assert.equal(JSON.stringify(result).includes('secret@example.test'), false, 'лишние поля whoami не уходят наружу')
   assert.equal(created.command, entry.command)
   assert.deepEqual(created.args, [])
   assert.deepEqual(created.env, entry.env)
@@ -285,6 +287,23 @@ test('install: пишет валидный JSON атомарно, без вре�
   // запись читается валидатором реестра с теми же корнями
   const loaded = loadRegistry(registryPath, [baseDir])
   assert.deepEqual(loaded.connectors.mm, result.entry)
+})
+
+test('install: без токена запись сохраняется и помечается TOKEN_REQUIRED', async t => {
+  const dir = tempDir(t)
+  const baseDir = path.join(dir, 'mcp')
+  fakePackage(baseDir, 'mm')
+  const registryPath = path.join(dir, 'connectors.json')
+  const result = await install.installConnector('mm', {
+    baseDir,
+    registryPath,
+    roots: [baseDir],
+    probe: async () => ({ ok: false, code: 'CONNECTOR_EXIT', message: 'startup failed: could not read the OS keychain: NoKeyringError' })
+  })
+  assert.equal(result.ok, true, 'отсутствие токена не отменяет установку')
+  assert.equal(result.warning, 'TOKEN_REQUIRED')
+  const written = readJson(registryPath)
+  assert.ok(written.connectors.mm, 'запись реестра нужна, чтобы затем принять токен')
 })
 
 test('install: неудачная проверка не пишет реестр и не трогает существующий', async t => {
@@ -668,7 +687,8 @@ test('F3: probe с whoami без поля ok остаётся успешным',
   const fake = fakeClient({ tools: ['mmchat_whoami'], whoami: { structuredContent: { user: 'иван' } } })
   const result = await install.probeConnector('mm', entry, { createClient: () => fake.client })
   assert.equal(result.ok, true)
-  assert.deepEqual(result.identity, { user: 'иван' })
+  assert.equal(result.user, 'иван')
+  assert.equal('identity' in result, false)
 })
 
 // --- M9-R4 P2-1: connect-existing MAX берёт исходник из выбранного каталога ---

@@ -149,3 +149,176 @@ test('branded launcher restores the prior valid executable when replacement fail
   )
   assert.equal(sha256(await fs.readFile(target)), sha256(prior), 'replacement failure must leave the prior launcher in place')
 })
+
+test('DEV start with CHATHUB_DEV_DATA never calls branding and launches electron directly', async () => {
+  let ensureCalls = 0
+  let devCalls = 0
+  let launched = null
+  const child = { on() {} }
+  await startBranded({
+    args: ['--disable-gpu'],
+    env: { CHATHUB_DEV_DATA: 'C:/tmp/chathub-dev-profile' },
+    resolveLauncher: async () => { ensureCalls++; return 'C:/shared/ChatHub.exe' },
+    resolveDevLauncher: async () => { devCalls++; return 'C:/shared/electron.exe' },
+    spawnImpl(executable, args, options) { launched = { executable, args, options }; return child }
+  })
+  assert.equal(ensureCalls, 0, 'ensureBrandedLauncher не вызывается')
+  assert.equal(devCalls, 1)
+  assert.deepEqual(launched, {
+    executable: 'C:/shared/electron.exe',
+    args: ['.', '--disable-gpu'],
+    options: { cwd: root, stdio: 'inherit', windowsHide: false }
+  })
+})
+
+test('branded launcher single-flight: parallel calls brand once and leave no lock', async t => {
+  await fs.mkdir(scratch, { recursive: true })
+  const dir = await fs.mkdtemp(path.join(scratch, 'chathub-brand-lock-'))
+  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }) })
+  const dist = path.join(dir, 'dist')
+  await fs.mkdir(dist)
+  const source = path.join(dist, 'electron.exe')
+  const target = path.join(dist, 'ChatHub.exe')
+  const icon = path.join(dir, 'icon.ico')
+  await fs.writeFile(source, Buffer.from('electron-parallel'))
+  await fs.writeFile(icon, Buffer.from('fixture-icon'))
+  let edits = 0
+  const options = {
+    platform: 'win32',
+    resolveElectron: () => source,
+    iconPath: icon,
+    lockRetryMs: 5,
+    editResources: async file => { edits++; await fs.appendFile(file, Buffer.from('|brand')) }
+  }
+  const [first, second] = await Promise.all([
+    ensureBrandedLauncher(options),
+    ensureBrandedLauncher(options)
+  ])
+  assert.equal(first, target)
+  assert.equal(second, target)
+  assert.equal(edits, 1, 'второй процесс использует готовый launcher, а не брендирует заново')
+  assert.equal(await fs.readFile(target, 'utf8'), 'electron-parallel|brand')
+  await assert.rejects(fs.stat(path.join(dist, '.chathub-launcher.lock')), { code: 'ENOENT' })
+})
+
+test('branded launcher with a held lock exits without renaming the target', async t => {
+  await fs.mkdir(scratch, { recursive: true })
+  const dir = await fs.mkdtemp(path.join(scratch, 'chathub-brand-held-'))
+  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }) })
+  const dist = path.join(dir, 'dist')
+  await fs.mkdir(dist)
+  const source = path.join(dist, 'electron.exe')
+  const target = path.join(dist, 'ChatHub.exe')
+  const icon = path.join(dir, 'icon.ico')
+  const prior = Buffer.from('previous-good-launcher')
+  await fs.writeFile(source, Buffer.from('electron-held'))
+  await fs.writeFile(target, prior)
+  await fs.writeFile(icon, Buffer.from('fixture-icon'))
+  await fs.writeFile(path.join(dist, '.chathub-launcher.lock'), JSON.stringify({ pid: 999, token: 'other', createdAt: Date.now() }) + '\n')
+  let renames = 0
+  const fsOps = {
+    copyFile: fs.copyFile,
+    readFile: fs.readFile,
+    rename: async (from, to) => { renames++; return fs.rename(from, to) },
+    rm: fs.rm,
+    stat: fs.stat,
+    writeFile: fs.writeFile
+  }
+  const launcher = await ensureBrandedLauncher({
+    platform: 'win32',
+    resolveElectron: () => source,
+    iconPath: icon,
+    editResources: async () => { throw new Error('must not brand') },
+    fsOps,
+    lockTimeoutMs: 25,
+    lockRetryMs: 5
+  })
+  assert.equal(launcher, target, 'возвращаем существующий launcher')
+  assert.equal(renames, 0, 'ни одного переименования при чужом lock')
+  assert.equal(sha256(await fs.readFile(target)), sha256(prior))
+})
+
+test('branded launcher keeps target and old marker when replacement fails after backup', async t => {
+  await fs.mkdir(scratch, { recursive: true })
+  const dir = await fs.mkdtemp(path.join(scratch, 'chathub-brand-marker-'))
+  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }) })
+  const dist = path.join(dir, 'dist')
+  await fs.mkdir(dist)
+  const source = path.join(dist, 'electron.exe')
+  const target = path.join(dist, 'ChatHub.exe')
+  const marker = path.join(dist, '.chathub-launcher.json')
+  const icon = path.join(dir, 'icon.ico')
+  const prior = Buffer.from('previous-good-launcher')
+  const oldMarker = '{"version":3,"old":true}\n'
+  await fs.writeFile(source, Buffer.from('electron-v3'))
+  await fs.writeFile(target, prior)
+  await fs.writeFile(marker, oldMarker)
+  await fs.writeFile(icon, Buffer.from('fixture-icon'))
+  const fsOps = {
+    copyFile: fs.copyFile,
+    readFile: fs.readFile,
+    rename: async (from, to) => {
+      if (path.basename(from).includes('.tmp') && path.basename(to) === 'ChatHub.exe') {
+        const error = new Error('forced replacement failure')
+        error.code = 'EPERM'
+        throw error
+      }
+      return fs.rename(from, to)
+    },
+    rm: fs.rm,
+    stat: fs.stat,
+    writeFile: fs.writeFile
+  }
+  await assert.rejects(
+    ensureBrandedLauncher({ platform: 'win32', resolveElectron: () => source, iconPath: icon, editResources: async () => {}, fsOps }),
+    /forced replacement failure/
+  )
+  assert.equal(sha256(await fs.readFile(target)), sha256(prior), 'target остаётся на месте')
+  assert.equal(await fs.readFile(marker, 'utf8'), oldMarker, 'старый маркер не удалён раньше времени')
+  await assert.rejects(fs.stat(path.join(dist, '.chathub-launcher.lock')), { code: 'ENOENT' })
+})
+
+test('branded launcher keeps installed target when marker replacement fails after backup', async t => {
+  await fs.mkdir(scratch, { recursive: true })
+  const dir = await fs.mkdtemp(path.join(scratch, 'chathub-brand-marker-fail-'))
+  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }) })
+  const dist = path.join(dir, 'dist')
+  await fs.mkdir(dist)
+  const source = path.join(dist, 'electron.exe')
+  const target = path.join(dist, 'ChatHub.exe')
+  const marker = path.join(dist, '.chathub-launcher.json')
+  const icon = path.join(dir, 'icon.ico')
+  const oldMarker = '{"version":3,"old":true}\n'
+  await fs.writeFile(source, Buffer.from('electron-v4'))
+  await fs.writeFile(target, Buffer.from('previous-good-launcher'))
+  await fs.writeFile(marker, oldMarker)
+  await fs.writeFile(icon, Buffer.from('fixture-icon'))
+  const fsOps = {
+    copyFile: fs.copyFile,
+    readFile: fs.readFile,
+    rename: async (from, to) => {
+      if (path.basename(from).startsWith('.chathub-launcher.json.') && path.basename(to) === '.chathub-launcher.json') {
+        const error = new Error('forced marker failure')
+        error.code = 'EPERM'
+        throw error
+      }
+      return fs.rename(from, to)
+    },
+    rm: fs.rm,
+    stat: fs.stat,
+    writeFile: fs.writeFile
+  }
+  await assert.rejects(
+    ensureBrandedLauncher({
+      platform: 'win32',
+      resolveElectron: () => source,
+      iconPath: icon,
+      editResources: async file => { await fs.appendFile(file, Buffer.from('|brand')) },
+      fsOps
+    }),
+    /forced marker failure/
+  )
+  assert.equal(await fs.readFile(target, 'utf8'), 'electron-v4|brand', 'новый launcher остаётся установленным')
+  assert.equal(await fs.readFile(marker, 'utf8'), oldMarker, 'старый маркер не удалён')
+  await assert.rejects(fs.stat(path.join(dist, '.chathub-launcher.lock')), { code: 'ENOENT' })
+})

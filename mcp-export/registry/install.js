@@ -6,8 +6,10 @@ const crypto = require('node:crypto')
 
 const { ALLOWED_ROOTS, defaultRegistryPath, loadRegistry, validateConnector } = require('../bridge/registry')
 const { unwrapToolResult } = require('../bridge/mcp-client')
-const { buildTrustRecord, verifyEntryTrust } = require('../bridge/trust')
-const { candidates, prepareMaxProfile } = require('./seed')
+const { buildTrustRecord, verifyEntryTrust, migrateLegacyTrustEntry } = require('../bridge/trust')
+const { candidates, prepareMaxProfile, sourcePackageDir, expectedExecutable } = require('./seed')
+const { isWindows, p } = require('../bridge/platform-path')
+const { identityUser } = require('./secrets')
 
 const DEFAULT_PROBE_TIMEOUT_MS = 45000
 // Безвредная проверка личности: только она вызывается при probe, переписки не читаются.
@@ -33,16 +35,14 @@ function messageOf(error) {
   return String(error && error.message ? error.message : error || '')
 }
 
-// Ответ whoami уже развёрнут unwrapToolResult: остаётся вычистить секреты.
+// A-14: из ответа whoami наружу нужен только короткий user. Полный объект
+// (email, id, роли и возможные служебные поля) остаётся внутри процесса и не
+// становится частью IPC-контракта renderer.
 function pickIdentity(value, safe) {
-  if (value === null || value === undefined) return null
-  if (typeof value !== 'object') return safe(String(value))
-  // Круговой рейс через JSON вычищает секреты во всех строковых полях.
-  try {
-    return JSON.parse(safe(JSON.stringify(value)))
-  } catch {
-    return null
-  }
+  const user = identityUser(value)
+  if (!user) return null
+  const clean = safe(user)
+  return clean ? String(clean).slice(0, 120) : null
 }
 
 // Проверка соединения: tools/list, сверка с ожидаемыми инструментами и whoami.
@@ -83,7 +83,7 @@ async function probeConnector(service, entry, options = {}) {
     }
     const whoami = WHOAMI_TOOLS[service]
     // Неизвестному сервису whoami не назначаем: проверяем только протокол.
-    if (!whoami) return { ok: true, tools, identity: null }
+    if (!whoami) return { ok: true, tools, user: null }
     const raw = await client.request('tools/call', { name: whoami, arguments: {} })
     // Ответ FastMCP — CallToolResult: разворачиваем до полезной нагрузки.
     const payload = unwrapToolResult(raw)
@@ -93,7 +93,7 @@ async function probeConnector(service, entry, options = {}) {
       const code = typeof payload.code === 'string' && payload.code ? safe(payload.code) : 'IDENTITY_FAILED'
       return { ok: false, code }
     }
-    return { ok: true, tools, identity: pickIdentity(payload, safe) }
+    return { ok: true, tools, user: pickIdentity(payload, safe) }
   }
 
   const deadline = new Promise((resolve, reject) => {
@@ -268,6 +268,15 @@ function probeFailure(verdict) {
   return result
 }
 
+// Коннектор может стартовать, но не пройти проверку из-за отсутствия токена —
+// это не поломка установки: запись реестра нужна, чтобы затем принять токен
+// через «Подключить» и повторить probe уже с ним.
+function isTokenGateFailure(failed) {
+  if (!failed) return false
+  const text = String(failed.code || '') + ' ' + String(failed.message || '')
+  return /token|keychain|credential|unauthor|not logged|401|403/i.test(text)
+}
+
 function storeEntry(service, registryPath, roots, entry) {
   let registry
   try {
@@ -318,10 +327,13 @@ async function installConnector(service, options = {}) {
     throw error
   }
   const failed = probeFailure(verdict)
-  if (failed) {
+  if (failed && !isTokenGateFailure(failed)) {
     discardProfile(profile)
     return failed
   }
+  // Отсутствие токена — не поломка установки: запись реестра нужна, чтобы
+  // «Подключить» принял токен и повторил probe уже с ним.
+  const tokenGate = !!failed
   const committed = commitProfile(profile, built.entry)
   if (!committed.ok) {
     discardProfile(profile)
@@ -332,7 +344,9 @@ async function installConnector(service, options = {}) {
     .then(() => ({ ok: true }))
     .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
   if (!finalTrust.ok) return finalTrust
-  return storeEntry(service, registryPath, roots, built.entry)
+  const stored = storeEntry(service, registryPath, roots, built.entry)
+  if (stored.ok && tokenGate) stored.warning = 'TOKEN_REQUIRED'
+  return stored
 }
 
 // Подключение уже распакованного exe: путь приходит из диалога выбора каталога,
@@ -379,10 +393,13 @@ async function connectExisting(service, options = {}) {
     throw error
   }
   const failed = probeFailure(verdict)
-  if (failed) {
+  if (failed && !isTokenGateFailure(failed)) {
     discardProfile(profile)
     return failed
   }
+  // Отсутствие токена — не поломка установки: запись реестра нужна, чтобы
+  // «Подключить» принял токен и повторил probe уже с ним.
+  const tokenGate = !!failed
   const committed = commitProfile(profile, built.entry)
   if (!committed.ok) {
     discardProfile(profile)
@@ -393,7 +410,173 @@ async function connectExisting(service, options = {}) {
     .then(() => ({ ok: true }))
     .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
   if (!finalTrust.ok) return finalTrust
-  return storeEntry(service, registryPath, roots, built.entry)
+  const stored = storeEntry(service, registryPath, roots, built.entry)
+  if (stored.ok && tokenGate) stored.warning = 'TOKEN_REQUIRED'
+  return stored
 }
 
-module.exports = { connectExisting, installConnector, probeConnector, readRegistryOrEmpty }
+// Установка из исходников репозитория (<repo>/mcp-connectors/<service>).
+// Windows-раскладка — готовый .exe; на Linux пакета нет, поэтому «Установить/
+// Обновить» означает: создать venv внутри каталога исходников, поставить пакет
+// в editable-режиме и записать в реестр путь .venv/bin/<console_script>.
+// Внешние команды внедряются через options.run — тесты не запускают pip.
+const SOURCE_INSTALL_TIMEOUT_MS = 300000
+
+function defaultRunner(command, args, options) {
+  // execFileSync без shell: аргументы не склеиваются в строку команды.
+  const { execFileSync } = require('node:child_process')
+  execFileSync(command, args, { stdio: 'pipe', windowsHide: true, timeout: options.timeoutMs })
+}
+
+function packageHasProject(dir) {
+  for (const marker of ['pyproject.toml', 'setup.py', 'setup.cfg']) {
+    try {
+      if (fs.statSync(p.join(dir, marker)).isFile()) return true
+    } catch {}
+  }
+  return false
+}
+
+function venvPython(venvDir) {
+  return isWindows ? p.join(venvDir, 'Scripts', 'python.exe') : p.join(venvDir, 'bin', 'python')
+}
+
+function sourceInstallError(code, message) {
+  return { ok: false, code, message }
+}
+
+async function installFromSource(service, options = {}) {
+  const registryPath = options.registryPath || defaultRegistryPath()
+  const roots = rootsOf(options.roots)
+  const probe = typeof options.probe === 'function' ? options.probe : probeConnector
+  const run = typeof options.run === 'function' ? options.run : defaultRunner
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : SOURCE_INSTALL_TIMEOUT_MS
+  const packageDir = typeof options.packageDir === 'string' && options.packageDir.trim()
+    ? p.resolve(options.packageDir.trim())
+    : sourcePackageDir(service)
+  if (!packageDir) return sourceInstallError('CONNECTOR_PACKAGE_MISSING', 'для сервиса нет исходников коннектора')
+  if (!fs.existsSync(packageDir) || !fs.statSync(packageDir).isDirectory()) {
+    return sourceInstallError('CONNECTOR_PACKAGE_MISSING', `каталог коннектора не найден: ${packageDir}`)
+  }
+  if (!packageHasProject(packageDir)) {
+    return sourceInstallError('CONNECTOR_PACKAGE_MISSING', `в каталоге нет pyproject.toml/setup.py: ${packageDir}`)
+  }
+  const venvDir = p.join(packageDir, '.venv')
+  const python = venvPython(venvDir)
+  try {
+    if (!fs.existsSync(python)) {
+      const systemPython = typeof options.python === 'string' && options.python.trim() ? options.python.trim() : 'python3'
+      run(systemPython, ['-m', 'venv', venvDir], { cwd: packageDir, timeoutMs })
+    }
+    run(python, ['-m', 'pip', 'install', '--disable-pip-version-check', '-e', '.'], { cwd: packageDir, timeoutMs })
+  } catch (error) {
+    const reason = error && error.message ? String(error.message) : ''
+    return sourceInstallError(
+      'CONNECTOR_INSTALL_FAILED',
+      'не удалось подготовить venv/pip' + (reason ? `: ${reason.slice(0, 200)}` : '')
+    )
+  }
+  const command = expectedExecutable(service, packageDir)
+  if (!command || !fs.existsSync(command)) {
+    return sourceInstallError('CONNECTOR_NOT_FOUND', `после установки не найден исполняемый файл: ${command || packageDir}`)
+  }
+  const base = candidates(service, { baseDir: p.dirname(packageDir), chatHubConfig: options.chatHubConfig })
+    || candidates(service, { baseDir: packageDir, chatHubConfig: options.chatHubConfig })
+  if (!base) return sourceInstallError('CONNECTOR_PACKAGE_MISSING', `пакет коннектора не распознан: ${packageDir}`)
+  // Профиль MAX нужен и здесь: коннектор читает chat_hub_config из своего конфига.
+  const profile = withMaxProfile(service, base, { ...options, baseDir: packageDir }, registryPath)
+  if (!profile.ok) return profile
+  const built = buildEntry('bundled', command, base, roots, service)
+  if (!built.ok) {
+    discardProfile(profile)
+    return built
+  }
+  const trusted = await attachTrust(built.entry, service, options)
+    .then(() => ({ ok: true }))
+    .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
+  if (!trusted.ok) {
+    discardProfile(profile)
+    return trusted
+  }
+  let verdict
+  try {
+    verdict = await probe(service, built.entry, options.probeOptions)
+  } catch (error) {
+    discardProfile(profile)
+    throw error
+  }
+  const failed = probeFailure(verdict)
+  if (failed && !isTokenGateFailure(failed)) {
+    discardProfile(profile)
+    return failed
+  }
+  // Отсутствие токена — не поломка установки: запись реестра нужна, чтобы
+  // «Подключить» принял токен и повторил probe уже с ним.
+  const tokenGate = !!failed
+  const committed = commitProfile(profile, built.entry)
+  if (!committed.ok) {
+    discardProfile(profile)
+    return committed
+  }
+  const finalTrust = await attachTrust(built.entry, service, options)
+    .then(() => ({ ok: true }))
+    .catch(error => ({ ok: false, code: codeOf(error, 'CONNECTOR_TRUST_UNVERIFIABLE'), message: messageOf(error) }))
+  if (!finalTrust.ok) return finalTrust
+  const stored = storeEntry(service, registryPath, roots, built.entry)
+  if (stored.ok && tokenGate) stored.warning = 'TOKEN_REQUIRED'
+  return stored
+}
+
+// Явная одноразовая миграция legacy-записи (реестр v1 без trust). Runtime
+// такие записи не запускает: сначала владелец должен подтвердить миграцию,
+// после чего текущий файл фиксируется отпечатком и запись сохраняется уже с
+// trust. Повторный вызов отклоняется — trust существует. options.probe,
+// если передан, проверяет коннектор до записи реестра.
+async function migrateLegacyConnectorTrust(service, options = {}) {
+  if (options.confirm !== true) {
+    return {
+      ok: false,
+      code: 'CONNECTOR_TRUST_MIGRATION_REQUIRED',
+      message: 'требуется явное подтверждение одноразовой миграции доверия'
+    }
+  }
+  const registryPath = options.registryPath || defaultRegistryPath()
+  const roots = rootsOf(options.roots)
+  let registry
+  try {
+    registry = readRegistryOrEmpty(registryPath, roots)
+  } catch (error) {
+    return { ok: false, code: codeOf(error, 'REGISTRY_INVALID'), message: messageOf(error) }
+  }
+  const entry = registry.connectors ? registry.connectors[service] : null
+  if (!entry) {
+    return { ok: false, code: 'NOT_INSTALLED', message: 'коннектор не установлен' }
+  }
+  const migrated = migrateLegacyTrustEntry(entry, service, {
+    confirm: true,
+    now: options.now,
+    signature: options.signature
+  })
+  if (!migrated.ok) return migrated
+  if (typeof options.probe === 'function') {
+    let verdict
+    try {
+      verdict = await options.probe(service, migrated.entry, { trustChecked: true })
+    } catch (error) {
+      return { ok: false, code: codeOf(error, 'PROBE_FAILED'), message: messageOf(error) }
+    }
+    const failed = probeFailure(verdict)
+    if (failed) return failed
+  }
+  return storeEntry(service, registryPath, roots, migrated.entry)
+}
+
+module.exports = {
+  connectExisting,
+  installConnector,
+  installFromSource,
+  migrateLegacyConnectorTrust,
+  migrateLegacyTrust: migrateLegacyConnectorTrust,
+  probeConnector,
+  readRegistryOrEmpty
+}

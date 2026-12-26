@@ -9,7 +9,7 @@
 // закрытый список: сервис получает только те ключи, которые ему действительно
 // нужны, и только с ожидаемым значением.
 
-const path = require('node:path')
+const { p } = require('./platform-path')
 
 const MAX_ENV_VALUE_LENGTH = 4096
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/
@@ -46,7 +46,7 @@ function checkValue(key, type, value) {
   if (typeof value !== 'string') throw schemaError(`env.${key} должен быть строкой`)
   if (value.length > MAX_ENV_VALUE_LENGTH) throw schemaError(`env.${key} длиннее ${MAX_ENV_VALUE_LENGTH} символов`)
   if (CONTROL_CHARS.test(value)) throw schemaError(`env.${key} содержит управляющие символы`)
-  if (type === 'path' && !path.win32.isAbsolute(value)) throw schemaError(`env.${key} должен быть абсолютным путём`)
+  if (type === 'path' && !p.isAbsolute(value)) throw schemaError(`env.${key} должен быть абсолютным путём`)
   if (type === 'url' && !/^https?:\/\/[^\s]+$/i.test(value)) throw schemaError(`env.${key} должен быть http(s)-адресом`)
   if (type === 'bool' && value !== 'true' && value !== 'false') throw schemaError(`env.${key} должен быть true или false`)
 }

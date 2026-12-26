@@ -2,35 +2,45 @@
 
 const fs = require('node:fs')
 const os = require('node:os')
-const path = require('node:path')
 const crypto = require('node:crypto')
 
+const { p, isWindows, bundledConnectorsDir } = require('../bridge/platform-path')
 const { YANDEX_INTEGRATION_ROOT } = require('../bridge/registry')
 
 // Реестр «известных» коннекторов: где лежит уже распакованный пакет и какие
 // инструменты он обязан отдавать. Никаких сетевых загрузок здесь нет —
 // установка означает «взять то, что уже лежит на диске».
-const DEFAULT_BASE_DIR = path.win32.join(os.homedir(), 'mcp')
+//
+// Мест два: готовая Windows-раскладка (~/mcp) и исходники в репозитории
+// (<repo>/mcp-connectors/<service>). На Linux второе — единственное: venv
+// создаётся внутри каталога исходников, запись реестра указывает на .venv/bin.
+const DEFAULT_BASE_DIR = isWindows ? p.join(os.homedir(), 'mcp') : bundledConnectorsDir()
 
 // Базовый адрес Mattermost для коннектора берётся из окружения, чтобы в
 // публичном коде не было конкретного хоста.
 const MM_BASE_URL = process.env.CHATHUB_MM_URL || 'https://mattermost.example.com'
 
+// Имя исполняемого файла: в Windows-пакете это .exe, в POSIX-venv — скрипт без
+// расширения (console_scripts).
+function exeName(name) {
+  return isWindows ? name + '.exe' : name
+}
+
 const CONNECTORS = Object.freeze({
   mm: Object.freeze({
     dir: 'astra-mattermost-dc-mcp',
-    exe: 'astra-mattermost-mcp.exe',
+    exe: 'astra-mattermost-mcp',
     tools: Object.freeze(['mmchat_whoami', 'mmchat_list_channels', 'mmchat_read_channel', 'mmchat_history_range', 'mmchat_day_summary'])
   }),
   max: Object.freeze({
     dir: 'max-mcp-b22-runtime',
-    exe: 'max-user-history-mcp.exe',
+    exe: 'max-user-history-mcp',
     tools: Object.freeze(['max_whoami', 'max_list_chats', 'max_resolve_chat', 'max_read_history'])
   }),
   // Готовый коннектор избранного Телемоста: только read-only favorite_*.
   ydx: Object.freeze({
     dir: 'yandex-telemost-favorites-mcp',
-    exe: 'yandex-telemost-favorites-mcp.exe',
+    exe: 'yandex-telemost-favorites-mcp',
     tools: Object.freeze([
       'favorite_chats_list',
       'favorite_chat_messages_list',
@@ -40,11 +50,19 @@ const CONNECTORS = Object.freeze({
   })
 })
 
-// Яндекс живёт не в ~/mcp, а в каталоге интеграций Hermes: пользователь разрешил
-// ровно этот каталог (узкое исключение allowlist в bridge/registry.js).
+// Яндекс на Windows живёт не в ~/mcp, а в каталоге интеграций Hermes:
+// пользователь разрешил ровно этот каталог (узкое исключение allowlist в
+// bridge/registry.js). На Linux интеграция ставится из репозитория.
 function defaultBaseDirFor(service) {
-  if (service === 'ydx') return path.win32.dirname(YANDEX_INTEGRATION_ROOT)
+  if (service === 'ydx' && isWindows) return p.dirname(YANDEX_INTEGRATION_ROOT)
   return DEFAULT_BASE_DIR
+}
+
+// Каталог исходников конкретного коннектора в репозитории.
+function sourcePackageDir(service) {
+  const spec = CONNECTORS[service]
+  if (!spec) return null
+  return p.join(bundledConnectorsDir(), spec.dir)
 }
 
 function homeDir() {
@@ -53,30 +71,49 @@ function homeDir() {
 }
 
 function roamingDir() {
-  if (process.env.APPDATA) return process.env.APPDATA
-  return path.win32.join(os.homedir(), 'AppData', 'Roaming')
+  if (isWindows) {
+    if (process.env.APPDATA) return process.env.APPDATA
+    return p.join(os.homedir(), 'AppData', 'Roaming')
+  }
+  // Linux: коннектор Яндекса читает профиль ChatHub из $HOME/.config.
+  if (process.env.XDG_CONFIG_HOME) return process.env.XDG_CONFIG_HOME
+  return p.join(process.env.HOME || os.homedir(), '.config')
 }
 
 // config.json профиля ChatHub: portable/dev-копия передаёт свой путь явно,
 // иначе остаётся прежний %APPDATA%/ChatHub/config.json.
 function favoritesFile(chatHubConfig) {
   if (typeof chatHubConfig === 'string' && chatHubConfig.trim() !== '') {
-    return path.win32.resolve(chatHubConfig)
+    return p.resolve(chatHubConfig)
   }
-  return path.win32.join(roamingDir(), 'ChatHub', 'config.json')
+  return p.join(roamingDir(), 'ChatHub', 'config.json')
+}
+
+// Адрес Mattermost: из профиля ChatHub (services[mm].url), иначе плейсхолдер/
+// переменная окружения. На Linux без этого установка писала example.com и probe
+// не мог подключиться к реальному серверу.
+function mmBaseUrl(chatHubConfig) {
+  try {
+    if (typeof chatHubConfig === 'string' && chatHubConfig.trim() !== '') {
+      const cfg = JSON.parse(fs.readFileSync(chatHubConfig, 'utf8'))
+      const mm = (cfg.services || []).find(s => s && s.id === 'mm')
+      if (mm && typeof mm.url === 'string' && /^https:\/\//i.test(mm.url.trim())) return mm.url.trim()
+    }
+  } catch {}
+  return MM_BASE_URL
 }
 
 // env коннектора: только пути и флаги, никаких токенов.
 function envFor(service, baseDir, chatHubConfig) {
   if (service === 'mm') {
     return {
-      MMCHAT_BASE_URL: MM_BASE_URL,
+      MMCHAT_BASE_URL: mmBaseUrl(chatHubConfig),
       MMCHAT_READ_ONLY: 'true',
       MMCHAT_FAVORITES_FILE: favoritesFile(chatHubConfig)
     }
   }
   if (service === 'max') {
-    return { MAX_MCP_CONFIG: path.win32.join(baseDir, 'max-mcp.config.json') }
+    return { MAX_MCP_CONFIG: p.join(baseDir, 'max-mcp.config.json') }
   }
   if (service === 'ydx') {
     // Только системные пути, которые коннектор читает сам (профиль ChatHub —
@@ -91,12 +128,19 @@ function envFor(service, baseDir, chatHubConfig) {
   return {}
 }
 
-// Путь к exe внутри выбранного каталога коннектора: '<dir>/.venv/Scripts/<exe>'.
-function executableIn(service, dir) {
+// Путь к исполняемому файлу внутри каталога коннектора:
+// '<dir>/.venv/Scripts/<exe>.exe' (Windows) либо '<dir>/.venv/bin/<exe>' (Linux).
+function expectedExecutable(service, dir) {
   const spec = CONNECTORS[service]
-  if (!spec) return null
-  if (typeof dir !== 'string' || dir.trim() === '') return null
-  const target = path.win32.join(dir, '.venv', 'Scripts', spec.exe)
+  if (!spec || typeof dir !== 'string' || dir.trim() === '') return null
+  return isWindows
+    ? p.join(dir, '.venv', 'Scripts', exeName(spec.exe))
+    : p.join(dir, '.venv', 'bin', exeName(spec.exe))
+}
+
+function executableIn(service, dir) {
+  const target = expectedExecutable(service, dir)
+  if (!target) return null
   try {
     if (!fs.existsSync(target)) return null
     if (!fs.statSync(target).isFile()) return null
@@ -115,7 +159,7 @@ function makeError(code, message) {
 // Временный профиль MAX: пишем в каталог состояния, фиксируем на диск, права 0600.
 // Итоговое имя появляется только после успешного probe (rename делает install).
 function writeProfileTemp(directory, text) {
-  const temporary = path.win32.join(
+  const temporary = p.join(
     directory,
     `max-mcp.config.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
   )
@@ -153,8 +197,8 @@ function prepareMaxProfile(options = {}) {
   if (!baseDir) {
     throw makeError('REGISTRY_INVALID', 'baseDir не передан: исходный конфиг MAX неизвестен')
   }
-  const root = path.win32.resolve(baseDir)
-  const source = path.win32.join(root, 'max-mcp.config.json')
+  const root = p.resolve(baseDir)
+  const source = p.join(root, 'max-mcp.config.json')
   let raw
   try {
     raw = fs.readFileSync(source, 'utf8')
@@ -175,7 +219,7 @@ function prepareMaxProfile(options = {}) {
     throw makeError('REGISTRY_INVALID', 'chatHubConfig не передан: генерировать профиль MAX не из чего')
   }
   const registryDir = typeof settings.registryPath === 'string' && settings.registryPath.trim() !== ''
-    ? path.win32.dirname(path.win32.resolve(settings.registryPath))
+    ? p.dirname(p.resolve(settings.registryPath))
     : root
   try {
     fs.mkdirSync(registryDir, { recursive: true })
@@ -184,9 +228,9 @@ function prepareMaxProfile(options = {}) {
   }
   const payload = {
     ...parsed,
-    chat_hub_config: path.win32.resolve(chatHubConfig)
+    chat_hub_config: p.resolve(chatHubConfig)
   }
-  const finalPath = path.win32.join(registryDir, 'max-mcp.config.json')
+  const finalPath = p.join(registryDir, 'max-mcp.config.json')
   const tempPath = writeProfileTemp(registryDir, JSON.stringify(payload, null, 2) + '\n')
   return { tempPath, finalPath }
 }
@@ -196,7 +240,7 @@ function prepareMaxProfile(options = {}) {
 function packageDirIn(service, root) {
   const spec = CONNECTORS[service]
   if (!spec) return null
-  const nested = path.win32.join(root, spec.dir)
+  const nested = p.join(root, spec.dir)
   if (executableIn(service, nested)) return nested
   if (executableIn(service, root)) return root
   return null
@@ -212,7 +256,7 @@ function candidates(service, options) {
     : options && typeof options === 'object' ? options : {}
   const baseDir = settings.baseDir === undefined ? defaultBaseDirFor(service) : settings.baseDir
   if (typeof baseDir !== 'string' || baseDir.trim() === '') return null
-  const root = path.win32.resolve(baseDir)
+  const root = p.resolve(baseDir)
   const packageDir = packageDirIn(service, root)
   if (!packageDir) return null
   return {
@@ -225,4 +269,13 @@ function candidates(service, options) {
   }
 }
 
-module.exports = { DEFAULT_BASE_DIR, candidates, envFor, executableIn, prepareMaxProfile }
+module.exports = {
+  CONNECTORS,
+  DEFAULT_BASE_DIR,
+  candidates,
+  envFor,
+  executableIn,
+  expectedExecutable,
+  prepareMaxProfile,
+  sourcePackageDir
+}

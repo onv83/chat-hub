@@ -11,6 +11,31 @@ const { spawn, execFile } = require('child_process')
 const os = require('os')
 const crypto = require('crypto')
 const { installGuestNotificationPolicy } = require('./guest-notification-policy')
+// Проверка прокси перед setProxy: мёртвый локальный порт не должен превращать
+// загрузку сервиса в немой белый экран chrome-error.
+const {
+  DEFAULT_PROXY_PROBE_TIMEOUT_MS,
+  probeProxyEndpoint,
+  proxyDisplay,
+  resolveProxyConfig
+} = require('./service-proxy')
+// A-13: единый владелец CDP-сессий webContents (вставка файла, trusted click,
+// тема). Параллельные захваты делят одну attach-сессию, чужой отладчик не
+// отсоединяется.
+let createCdpSessionRegistry = null
+let cdpSessions = null
+// Ленивая инициализация: config-тесты грузят main.js в узком vm-стенде без
+// нового модуля. До первого CDP-захвата зависимость не нужна.
+function cdpSessionRegistry() {
+  if (!cdpSessions) {
+    if (!createCdpSessionRegistry) ({ createCdpSessionRegistry } = require('./cdp-session'))
+    cdpSessions = createCdpSessionRegistry()
+  }
+  return cdpSessions
+}
+// Тема держит подключение живым для Emulation.setEmulatedMedia; это один
+// долгоживущий захват на webContents, а не attach на каждый вызов.
+const themeCdpReleases = new WeakMap()
 
 // P2-12: общий с мостом потоковый декодер и пределы чтения. Модуль грузится
 // лениво, как остальные mcp-export-модули: main.js должен загружаться и без него.
@@ -70,8 +95,7 @@ function logTelemostConnection(payload) {
   const scope = payload?.scope
   if (!['retry-visible', 'retry-cleared'].includes(state) || !['pin', 'service'].includes(scope)) return false
   try {
-    fs.appendFileSync(TELEMOST_CONNECTION_LOG, '[' + new Date().toISOString() + '] ' + state + ' ' + scope + '\n')
-    return true
+    return appendLocalLog(TELEMOST_CONNECTION_LOG, '[' + new Date().toISOString() + '] ' + state + ' ' + scope + '\n')
   } catch { return false }
 }
 
@@ -229,7 +253,7 @@ function validateConfig(value) {
     for (const item of value[key]) {
       if (!configObject(item) || typeof item.id !== 'string' || !item.id || item.id.length > CONFIG_LIMITS.id || ids.has(item.id)) invalid()
       ids.add(item.id)
-      const required = key === 'services' ? ['url'] : ['serviceId', 'url']
+      const required = key === 'services' ? ['url', 'partition'] : ['serviceId', 'url']
       for (const field of required) {
         if (typeof item[field] !== 'string' || !item[field] || item[field].length > CONFIG_LIMITS.url) invalid()
       }
@@ -307,6 +331,13 @@ function validateConfig(value) {
   if ('serviceMemoryGuard' in value && typeof value.serviceMemoryGuard !== 'boolean') invalid()
   if ('priorityPollingEnabled' in value && typeof value.priorityPollingEnabled !== 'boolean') invalid()
   if ('priorityPollingCount' in value && (!Number.isInteger(value.priorityPollingCount) || value.priorityPollingCount < 1 || value.priorityPollingCount > 500)) invalid()
+  // Границы MCP-параметров проверяются тем же контрактом, что и остальные
+  // настройки. Отсутствие ключей у старых конфигов допустимо: loadConfig
+  // дополнит их значениями DEFAULT_CONFIG.
+  if ('mcpExportChatMessageLimit' in value && (!Number.isInteger(value.mcpExportChatMessageLimit) ||
+      value.mcpExportChatMessageLimit < 10 || value.mcpExportChatMessageLimit > 1000)) invalid()
+  if ('mcpTgPeerReadyMs' in value && (!Number.isInteger(value.mcpTgPeerReadyMs) ||
+      value.mcpTgPeerReadyMs < 1000 || value.mcpTgPeerReadyMs > 120000)) invalid()
   // Новые ключи не нормализуем: null и значения других типов отклоняем.
   if ('mcpExportDir' in value && (typeof value.mcpExportDir !== 'string' || value.mcpExportDir.length > 500 || /[\x00-\x1F]/.test(value.mcpExportDir))) invalid()
   // Legacy depth is retained verbatim but ignored by the v2 export.
@@ -366,7 +397,8 @@ const PIN_ACTIVITY_MAPS = [
   'lastMsgAt', 'lastMsgDayOnly', 'lastMsgText', 'lastMsgSource', 'lastMsgPreview',
   'msgAuth', 'liveAct', 'rankAct', 'prevUnread', 'lastUsed', 'tgPeerOf',
   'tgIdentityKeys', 'pinAvatars', 'unreadBaseC', 'unreadBaseM', 'unreadTotals',
-  'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle'
+  'unreadTotalsAt', 'unreadDots', 'mmPinCounts', '__prevLastMsgAt', 'maxRemoteTitle',
+  'maxRemoteTitlePath'
 ]
 
 // Удалённая запись не должна оставлять активность ни в одной версии конфига:
@@ -392,17 +424,54 @@ function pruneActivityForLivePins(cfg) {
   return cfg
 }
 
+// Старые конфиги могли не хранить partition у известных сервисов. До строгой
+// валидации достраиваем его из defaults по id — иначе обновление превратило бы
+// рабочий профиль в «повреждённый». Чужие сервисы без partition не мигрируем:
+// их безопасную сессию угадать нельзя, они отклоняются валидацией.
+function migrateServicePartitions(value) {
+  if (!configObject(value) || !Array.isArray(value.services)) return value
+  for (const svc of value.services) {
+    if (!configObject(svc)) continue
+    if (typeof svc.partition === 'string' && svc.partition) continue
+    const known = DEFAULT_CONFIG.services.find(item => item.id === svc.id)
+    if (known && typeof known.partition === 'string' && known.partition) svc.partition = known.partition
+  }
+  return value
+}
+
+// Старые сборки не проверяли границы двух MCP-полей и могли оставить в файле
+// любое число/тип. При загрузке не объявляем такой профиль повреждённым:
+// конечное число приводим к ближайшей границе, остальное удаляем (действует
+// DEFAULT_CONFIG). Через IPC эти значения по-прежнему строго валидируются.
+function migrateConfigForLoad(value) {
+  const migrated = migrateServicePartitions(value)
+  if (!configObject(migrated)) return migrated
+  const normalize = (key, min, max) => {
+    if (!(key in migrated)) return
+    const current = migrated[key]
+    if (Number.isInteger(current) && current >= min && current <= max) return
+    if (typeof current === 'number' && Number.isFinite(current)) {
+      migrated[key] = Math.min(max, Math.max(min, Math.round(current)))
+      return
+    }
+    delete migrated[key]
+  }
+  normalize('mcpExportChatMessageLimit', 10, 1000)
+  normalize('mcpTgPeerReadyMs', 1000, 120000)
+  return migrated
+}
+
 function loadConfig() {
   let saved, original, missing = false
   try {
     original = fs.readFileSync(CONFIG_PATH, 'utf8')
-    saved = validateConfig(JSON.parse(original))
+    saved = validateConfig(migrateConfigForLoad(JSON.parse(original)))
   } catch (error) {
     missing = error.code === 'ENOENT'
     let backupText
     try {
       backupText = fs.readFileSync(CONFIG_PATH + '.bak', 'utf8')
-      saved = validateConfig(JSON.parse(backupText))
+      saved = validateConfig(migrateConfigForLoad(JSON.parse(backupText)))
     } catch (backupError) {
       // Only a truly new profile may autosave defaults. Corruption/read errors
       // must never turn an automatic renderer/window save into a factory reset.
@@ -438,6 +507,13 @@ function loadConfig() {
     merged.columnCss = { ...merged.columnCss, ...base.columnCss }
     merged.cssDefaultsVersion = base.cssDefaultsVersion
   }
+  // Старое согласие «читать открытое представление Telegram» больше не
+  // настройка: запасной источник выбирается автоматически по видимости вьюхи
+  // (скрытая — можно, открытая на экране — TG_ACTIVE_VIEW_BLOCKED). Значение
+  // true/false из прежних сборок игнорируется и при следующей записи уходит
+  // из файла, а не влияет на поведение.
+  delete merged.mcpTgLiveFallback
+  delete merged.mcpTgActiveFallback
   // Старая версия конфига могла хранить предпросмотр чатов, которых уже нет
   // в избранном (и текст при выключенной опции). В память не пускаем.
   return pruneActivityForLivePins(merged)
@@ -547,7 +623,7 @@ async function persistConfig(next = config) {
     let previous
     try { previous = await fs.promises.readFile(CONFIG_PATH, 'utf8') } catch (e) { if (e.code !== 'ENOENT') throw e }
     if (previous !== undefined) {
-      validateConfig(JSON.parse(previous))
+      validateConfig(migrateConfigForLoad(JSON.parse(previous)))
       await atomicConfigWrite(CONFIG_PATH + '.bak', previous)
     }
     await atomicConfigWrite(CONFIG_PATH, text)
@@ -573,43 +649,433 @@ function enqueueConfigChange(buildNext) {
     const next = pruneActivityForLivePins(buildNext(previous))
     await persistConfig(next)
     config = next
-    applyServiceChanges(previousTransport, next)
+    await applyServiceChanges(previousTransport, next)
     return true
   })
   configSaveChain = run.then(() => {}, () => {})
   return run
 }
 
+// MAX блокирует неофициальные клиенты (моды и сторонние приложения), а UA
+// Electron выдаёт ChatHub: «ChatHub/0.5.7 Chrome/156 Electron/45.3.4». Гостевой
+// сессии MAX представляемся обычным Chrome — версия берётся из фактического
+// Chromium, чтобы отпечаток совпадал с браузером.
+function maxGuestUserAgent() {
+  const chrome = process.versions.chrome || '120.0.0.0'
+  return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' + chrome + ' Safari/537.36'
+}
+
 // Прокси на уровне сессии каждого мессенджера: например, Telegram
 // недоступен с этой машины напрямую и ходит через локальный прокси.
+//
+// Мёртвый прокси (порт не слушает) раньше применялся вслепую, и webview
+// оставался на белом chrome-error без объяснений. Теперь перед
+// setProxy({proxyRules}) делаем короткую TCP-пробу. Недоступный прокси не
+// применяем: сессия идёт напрямую, настройка остаётся в config, а оболочка
+// получает заметное уведомление с кнопкой повтора.
+const serviceProxyStates = new Map()   // serviceId -> состояние последней проверки
+const serviceProxyApplySeq = new Map() // serviceId -> поколение применения (гонка проб)
+const serviceLoadFailures = new Map()  // webContents.id -> последняя ошибка главного фрейма
+
+function configuredServiceById(serviceId) {
+  return (config.services || []).find(svc => svc && svc.id === serviceId) || null
+}
+
+function serviceDisplayName(serviceId) {
+  const svc = configuredServiceById(serviceId)
+  return String((svc && svc.name) || serviceId || 'Сервис')
+}
+
+// Уведомления уходят только в окна-оболочки, созданные createWindow. Гостям и
+// произвольным BrowserWindow этот канал недоступен.
+function shellServiceNoticeTargets() {
+  const targets = []
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      const wc = win && win.webContents
+      if (!wc || wc.isDestroyed?.()) continue
+      if (!shellContents.has(wc)) continue
+      targets.push(wc)
+    }
+  } catch {}
+  return targets
+}
+
+function sendServiceNotice(payload) {
+  for (const wc of shellServiceNoticeTargets()) {
+    try { wc.send('service:notice', payload) } catch {}
+  }
+}
+
+// CDP-fallback вставки файлов: renderer не смог положить File в input через
+// DataTransfer. Main ставит файлы в уже найденный input гостя по абсолютному
+// пути. Пути остаются в main; renderer передаёт только requestId и id webview.
+async function setFileInputInGuest(request) {
+  const paths = Array.isArray(request && request.paths) ? request.paths.filter(value => typeof value === 'string') : []
+  const wcId = request && request.webContentsId
+  if (!paths.length || !Number.isSafeInteger(wcId) || wcId <= 0) return { ok: false, error: 'BAD_REQUEST' }
+  const guest = findWebContentsById(wcId)
+  if (!guest || guest.isDestroyed?.() || guest.getType?.() !== 'webview') return { ok: false, error: 'NOT_FOUND' }
+  if (!guestServiceIds.has(guest) || guestServiceIds.get(guest) !== request.service) {
+    return { ok: false, error: 'NOT_ALLOWED' }
+  }
+  const host = guestHostContents.get(guest)
+  if (!host || !shellContents.has(host) || host.id !== request.senderId) return { ok: false, error: 'NOT_ALLOWED' }
+  let releaseCdp = null
+  try {
+    releaseCdp = cdpSessionRegistry().acquire(guest)
+    await guest.debugger.sendCommand('DOM.enable')
+    const doc = await guest.debugger.sendCommand('DOM.getDocument', { depth: 1 })
+    const rootId = doc && doc.root && doc.root.nodeId
+    if (!rootId) return { ok: false, error: 'SEND_FAILED' }
+    const found = await guest.debugger.sendCommand('DOM.querySelector', {
+      nodeId: rootId,
+      selector: 'input[type="file"]'
+    })
+    if (!found || !found.nodeId) return { ok: false, error: 'NOT_FOUND' }
+    await guest.debugger.sendCommand('DOM.setFileInputFiles', { nodeId: found.nodeId, files: paths })
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: 'SEND_FAILED' }
+  } finally {
+    if (releaseCdp) releaseCdp()
+  }
+}
+
+// Локальный HTTP API отправки. Модуль грузится лениво: main.js остаётся
+// загружаемым без него, а старт происходит после загрузки окна-оболочки.
+let sendApiRuntime = null
+let sendApiStarting = null
+function ensureSendApiStarted() {
+  if (sendApiStarting) return sendApiStarting
+  try {
+    const { createSendApi } = require('./send-api')
+    const runtime = createSendApi({
+      userDataDir: app.getPath('userData'),
+      version: app.getVersion(),
+      env: process.env,
+      getPinned: () => (Array.isArray(config.pinned) ? config.pinned : []),
+      getShellContents: () => shellServiceNoticeTargets().find(wc => typeof wc.send === 'function') || null,
+      setFileInput: setFileInputInGuest
+    })
+    sendApiRuntime = runtime
+    sendApiStarting = runtime.start().catch(error => {
+      if (sendApiRuntime === runtime) sendApiRuntime = null
+      sendApiStarting = null
+      throw error
+    })
+    return sendApiStarting
+  } catch (error) {
+    sendApiStarting = null
+    return Promise.reject(error)
+  }
+}
+
+// A-15: наружу уходит только origin сбоя. Полный validatedURL (query/hash
+// могут содержать OAuth code и идентификаторы чата) остаётся в main и
+// используется только для точного retry.
+function publicLoadFailure(failure) {
+  const source = failure && typeof failure === 'object' ? failure : {}
+  const origin = safeOrigin(source.url)
+  return {
+    serviceId: typeof source.serviceId === 'string' ? source.serviceId : '',
+    serviceName: typeof source.serviceName === 'string' ? source.serviceName : '',
+    errorCode: Number(source.errorCode) || 0,
+    errorDescription: typeof source.errorDescription === 'string' ? source.errorDescription : '',
+    url: origin && origin !== 'null' ? origin : '',
+    webContentsId: Number(source.webContentsId) || 0,
+    failedAt: Number(source.failedAt) || 0
+  }
+}
+
+function serviceNoticeSnapshot() {
+  const notices = []
+  // Несколько вьюх одного сервиса (служебная вкладка + пины) могут упасть
+  // одновременно. В renderer уходит одно уведомление на сервис — последнее
+  // по времени; точный webContentsId остаётся для «Повторить».
+  const byService = new Map()
+  for (const failure of serviceLoadFailures.values()) {
+    if (!failure || typeof failure.serviceId !== 'string') continue
+    const previous = byService.get(failure.serviceId)
+    if (!previous || (Number(failure.failedAt) || 0) >= (Number(previous.failedAt) || 0)) {
+      byService.set(failure.serviceId, failure)
+    }
+  }
+  for (const failure of byService.values()) {
+    notices.push({ type: 'load-error', ...publicLoadFailure(failure) })
+  }
+  for (const record of guestCrashNotices.values()) {
+    if (!record || typeof record.serviceId !== 'string') continue
+    notices.push({ type: 'render-gone', ...publicGuestCrashNotice(record) })
+  }
+  for (const [serviceId, state] of serviceProxyStates) {
+    if (!state || state.proxyFallback !== true) continue
+    notices.push({
+      type: 'proxy-fallback',
+      serviceId,
+      serviceName: serviceDisplayName(serviceId),
+      proxy: state.proxy,
+      reason: state.reason || 'unreachable'
+    })
+  }
+  return notices
+}
+
+function findWebContentsById(id) {
+  try {
+    if (typeof webContents.fromId === 'function') {
+      const found = webContents.fromId(id)
+      if (found) return found
+    }
+  } catch {}
+  try {
+    return (webContents.getAllWebContents() || []).find(wc => wc && Number(wc.id) === id) || null
+  } catch {
+    return null
+  }
+}
+
+// Снимок нужен при старте: fallback мог сработать до того, как renderer
+// подписался на service:notice (проверка прокси начинается до createWindow).
+ipcMain.handle('service:notices', event => {
+  requireShellSender(event)
+  return serviceNoticeSnapshot()
+})
+
+// «Повторить» в уведомлении: заново проверяем прокси, применяем его (или
+// fallback) и только потом перезагружаем именно ту гостевую вьюху.
+ipcMain.handle('service:retry-load', async (event, payload) => {
+  requireShellSender(event)
+  const serviceId = typeof payload?.serviceId === 'string' ? payload.serviceId : ''
+  const service = configuredServiceById(serviceId)
+  if (!service) return { ok: false, error: 'unknown-service' }
+  let applied = null
+  try { applied = await applyServiceSettings(service) } catch {}
+  const requestedId = Number(payload?.webContentsId)
+  const requestedCrashId = Number.isInteger(requestedId) && requestedId > 0 ? requestedId : 0
+  let target = requestedCrashId ? findWebContentsById(requestedCrashId) : null
+  if (target && (target.getType?.() !== 'webview' || guestServiceIdOf(target) !== serviceId)) target = null
+  if (!target) {
+    try {
+      target = (webContents.getAllWebContents() || []).find(wc => {
+        if (!wc || wc.getType?.() !== 'webview') return false
+        return guestServiceIdOf(wc) === serviceId
+      }) || null
+    } catch {}
+  }
+  // Упавший renderer не лечится reload(): main возвращает renderer'у команду
+  // пересоздать именно эту вьюху (service — авто/вручную, pin — по кнопке).
+  let crash = requestedCrashId ? guestRenderGone.get(requestedCrashId) : null
+  if (crash && crash.serviceId !== serviceId) crash = null
+  if (!crash && target) {
+    const targetCrash = guestRenderGone.get(Number(target.id))
+    if (targetCrash && targetCrash.serviceId === serviceId) crash = targetCrash
+  }
+  if (!crash && !target) {
+    for (const record of guestCrashNotices.values()) {
+      if (!record || record.serviceId !== serviceId || record.role === 'export') continue
+      if (!crash || (Number(record.failedAt) || 0) >= (Number(crash.failedAt) || 0)) crash = record
+    }
+  }
+  if (crash) {
+    // Ручной повтор — новое явное действие: лимит авто-попыток снова доступен.
+    resetGuestCrashRecovery(serviceId)
+    return {
+      ok: true,
+      proxy: applied,
+      recreate: {
+        serviceId,
+        webContentsId: Number(crash.webContentsId) || 0,
+        role: crash.role === 'service' || crash.role === 'pin' ? crash.role : '',
+        instance: typeof crash.instance === 'string' ? crash.instance : ''
+      }
+    }
+  }
+  if (!target) return { ok: false, error: 'view-not-found', proxy: applied }
+  try {
+    const currentUrl = typeof target.getURL === 'function' ? String(target.getURL() || '') : ''
+    // Сбой принадлежит конкретной вьюхе: чужой failure того же сервиса не
+    // должен подменять адрес повтора.
+    const failure = serviceLoadFailures.get(Number(target.id))
+    const failedUrl = failure && failure.serviceId === serviceId && /^https:\/\//i.test(failure.url)
+      ? failure.url
+      : ''
+    if (failedUrl && typeof target.loadURL === 'function') {
+      // Повторяем именно неудавшуюся навигацию, а не chrome-error поверх неё.
+      await target.loadURL(failedUrl)
+    } else if (/^https:\/\//i.test(currentUrl) && typeof target.reload === 'function') {
+      target.reload()
+    } else if (typeof target.loadURL === 'function') {
+      await target.loadURL(service.url)
+    } else if (typeof target.reload === 'function') {
+      target.reload()
+    }
+  } catch {
+    try { if (typeof target.loadURL === 'function') await target.loadURL(service.url) } catch {}
+  }
+  return { ok: true, proxy: applied }
+})
+
+async function trySetSessionProxy(ses, proxyConfig) {
+  try {
+    await ses.setProxy(proxyConfig)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function proxyFailureState(proxy, reason, extra = {}) {
+  return {
+    proxy: proxyDisplay(proxy),
+    reachable: false,
+    proxyFallback: true,
+    proxyUnreachable: true,
+    unverified: true,
+    reason: reason || 'unreachable',
+    checkedAt: Date.now(),
+    ...extra
+  }
+}
+
+function sendProxyFallbackNotice(service, state) {
+  sendServiceNotice({
+    type: 'proxy-fallback',
+    serviceId: service.id,
+    serviceName: serviceDisplayName(service.id),
+    proxy: state.proxy,
+    reason: state.reason || 'unreachable'
+  })
+}
+
+async function applyServiceProxy(service, ses) {
+  const proxy = String(service.proxy || '').trim()
+  const seq = (serviceProxyApplySeq.get(service.id) || 0) + 1
+  serviceProxyApplySeq.set(service.id, seq)
+  if (!proxy) {
+    const applied = await trySetSessionProxy(ses, { mode: 'system' })
+    if (serviceProxyApplySeq.get(service.id) !== seq) return { stale: true }
+    const previous = serviceProxyStates.get(service.id)
+    if (!applied) {
+      // A-07: не делаем вид, что системный режим применился. Состояние и
+      // уведомление честно показывают сбой применения, proxy-ok не шлём.
+      const state = proxyFailureState('', 'proxy-apply-failed', { proxyApplyFailed: true })
+      serviceProxyStates.set(service.id, state)
+      sendProxyFallbackNotice(service, state)
+      return { mode: 'system', proxyFallback: true, reason: state.reason }
+    }
+    serviceProxyStates.delete(service.id)
+    if (previous && previous.proxyFallback) {
+      sendServiceNotice({ type: 'proxy-ok', serviceId: service.id, serviceName: serviceDisplayName(service.id), proxy: previous.proxy || '' })
+    }
+    return { mode: 'system' }
+  }
+  const decision = await resolveProxyConfig(proxy, {
+    probe: probeProxyEndpoint,
+    timeoutMs: DEFAULT_PROXY_PROBE_TIMEOUT_MS
+  })
+  if (serviceProxyApplySeq.get(service.id) !== seq) return { stale: true }
+  if (decision.proxyRules) {
+    const applied = await trySetSessionProxy(ses, { proxyRules: decision.proxyRules })
+    if (serviceProxyApplySeq.get(service.id) !== seq) return { stale: true }
+    if (applied) {
+      const previous = serviceProxyStates.get(service.id)
+      serviceProxyStates.set(service.id, {
+        proxy: proxyDisplay(proxy),
+        reachable: true,
+        proxyFallback: false,
+        proxyUnreachable: false,
+        unverified: false,
+        reason: '',
+        checkedAt: Date.now()
+      })
+      if (previous && previous.proxyFallback) {
+        sendServiceNotice({ type: 'proxy-ok', serviceId: service.id, serviceName: serviceDisplayName(service.id), proxy: proxyDisplay(proxy) })
+      }
+      return { proxyRules: decision.proxyRules }
+    }
+  }
+  // Прокси не отвечает, не разобран или не смог примениться: не даём Chromium
+  // уйти в chrome-error через него и не сообщаем об успехе.
+  const directApplied = await trySetSessionProxy(ses, { mode: 'system' })
+  if (serviceProxyApplySeq.get(service.id) !== seq) return { stale: true }
+  const failedToApply = !!decision.proxyRules || !directApplied
+  const reason = failedToApply ? 'proxy-apply-failed' : (decision.reason || 'unreachable')
+  const state = proxyFailureState(proxy, reason, {
+    // Probe мог быть успешным, но фактическое применение — нет. Эти поля не
+    // дают спутать «порт слушается» и «Chromium принял настройки».
+    reachable: decision.reachable === true,
+    proxyApplyFailed: failedToApply,
+    directApplied,
+    unverified: decision.unverified === true || failedToApply
+  })
+  serviceProxyStates.set(service.id, state)
+  sendProxyFallbackNotice(service, state)
+  return {
+    mode: 'system',
+    proxyFallback: true,
+    reason,
+    ...(failedToApply ? { proxyApplyFailed: true } : {}),
+    directApplied
+  }
+}
+
 function applyServiceProxies() {
   for (const svc of config.services) {
     try {
       const ses = session.fromPartition(svc.partition)
-      const proxy = String(svc.proxy || '').trim()
-      if (proxy) ses.setProxy({ proxyRules: proxy })
-      else ses.setProxy({ mode: 'system' })
+      if (svc.id === 'max') ses.setUserAgent(maxGuestUserAgent())
+      // Проверки асинхронные и идут параллельно: старт окна не ждёт сеть.
+      applyServiceProxy(svc, ses).catch(() => {})
     } catch {}
   }
 }
 
+// defaultSession и popup не принадлежат service partition. Для них достаточно
+// одной установки deny-политики; service-сессии по-прежнему переустанавливают
+// обработчики при смене транспорта (P2-02).
+const shellPermissionPolicySessions = new WeakSet()
+function installShellPermissionPolicy(ses) {
+  try {
+    if (!ses || (typeof ses !== 'object' && typeof ses !== 'function')) return false
+    if (shellPermissionPolicySessions.has(ses)) return true
+    installGuestNotificationPolicy(ses)
+    shellPermissionPolicySessions.add(ses)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function applyServiceNotificationPolicy() {
-  for (const svc of config.services) {
-    installGuestNotificationPolicy(session.fromPartition(svc.partition))
+  // A-09: defaultSession используется оболочкой и нативными OAuth-popup.
+  // Гостевые partition настраиваются ниже; default/popup не должны оставаться
+  // с разрешающей политикой Electron по умолчанию.
+  installShellPermissionPolicy(session.defaultSession)
+  // Один битый сервис/partition не должен ронять всю стартовую цепочку:
+  // политика остальных сессий и создание окна продолжаются.
+  for (const svc of Array.isArray(config.services) ? config.services : []) {
+    try {
+      if (!svc || typeof svc.partition !== 'string' || !svc.partition) continue
+      installGuestNotificationPolicy(session.fromPartition(svc.partition))
+    } catch (e) {
+      try { console.error('[notifications] policy failed for service:', String(svc && svc.id || '' )) } catch {}
+    }
   }
 }
 
 // Политика уведомлений и прокси зависят только от partition/proxy сервиса.
 // Повторная запись настроек без изменения этих полей не должна заново
 // назначать обработчики всем сессиям (P2-02).
-function applyServiceSettings(service) {
+async function applyServiceSettings(service) {
   try { installGuestNotificationPolicy(session.fromPartition(service.partition)) } catch {}
   try {
     const ses = session.fromPartition(service.partition)
-    const proxy = String(service.proxy || '').trim()
-    if (proxy) ses.setProxy({ proxyRules: proxy })
-    else ses.setProxy({ mode: 'system' })
-  } catch {}
+    if (service.id === 'max') ses.setUserAgent(maxGuestUserAgent())
+    return await applyServiceProxy(service, ses)
+  } catch {
+    return null
+  }
 }
 
 function serviceTransportChanged(previous, next) {
@@ -629,11 +1095,15 @@ function snapshotServiceTransport(cfg) {
   return map
 }
 
-function applyServiceChanges(previousServices, nextConfig) {
+async function applyServiceChanges(previousServices, nextConfig) {
+  const pending = []
   for (const svc of (nextConfig && nextConfig.services) || []) {
     if (!svc || typeof svc.id !== 'string') continue
-    if (serviceTransportChanged(previousServices.get(svc.id), svc)) applyServiceSettings(svc)
+    if (serviceTransportChanged(previousServices.get(svc.id), svc)) pending.push(applyServiceSettings(svc))
   }
+  // config:save отвечает после применения транспорта: вызывающий (и тест)
+  // видит уже установленный прокси/fallback, а не промежуточное состояние.
+  await Promise.all(pending)
 }
 
 function isShellSender(event) {
@@ -685,6 +1155,77 @@ ipcMain.handle('diagnostics:telemost-connection', (event, payload) => {
   requireShellSender(event)
   return logTelemostConnection(payload)
 })
+// Результат выполнения send-запроса renderer'ом. Только окно-оболочка; main
+// дополнительно сверяет requestId и webContents, которому запрос отправлялся.
+ipcMain.handle('send-api:result', (event, requestId, result) => {
+  requireShellSender(event)
+  if (!sendApiRuntime || typeof requestId !== 'string') return false
+  return sendApiRuntime.acceptRendererResult(requestId, result, event.sender && event.sender.id)
+})
+// CDP-fallback вставки файла: renderer передаёт только requestId и id своего
+// webview; пути main берёт из pending send-запроса, а не от renderer.
+ipcMain.handle('send-api:set-file-input', async (event, payload) => {
+  requireShellSender(event)
+  if (!sendApiRuntime || !payload || typeof payload !== 'object') return { ok: false, error: 'BAD_REQUEST' }
+  return sendApiRuntime.setFileInput(payload.requestId, payload.webContentsId, event.sender && event.sender.id)
+})
+// Заполнение нативного диалога «Открытие» (Windows) для MAX: renderer уже
+// открыл диалог trusted-кликом; main берёт пути вложений из pending-запроса
+// и передаёт их PowerShell-скрипту (UIA + WM_SETTEXT + BM_CLICK).
+ipcMain.handle('send-api:fill-dialog', async (event, payload) => {
+  requireShellSender(event)
+  if (!sendApiRuntime || !payload || typeof payload !== 'object') return { ok: false, error: 'BAD_REQUEST' }
+  const paths = sendApiRuntime.getRequestPaths(payload.requestId, event.sender && event.sender.id)
+  if (!paths || !paths.length) return { ok: false, error: 'NOT_FOUND' }
+  const scriptPath = path.join(__dirname, 'scripts', 'win-open-dialog-fill.ps1')
+  const names = paths.map(item => '"' + path.win32.normalize(String(item)).replace(/"/g, '') + '"').join(' ')
+  return await new Promise(resolve => {
+    let out = ''
+    let doneOnce = false
+    const finish = res => { if (!doneOnce) { doneOnce = true; resolve(res) } }
+    try {
+      const { spawn } = require('child_process')
+      const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Names', names], { windowsHide: true })
+      child.stdout.on('data', chunk => { out += String(chunk) })
+      child.stderr.on('data', () => {})
+      const timer = setTimeout(() => { try { child.kill() } catch (e) {} ; finish({ ok: false, error: 'SEND_FAILED', detail: 'PS_TIMEOUT' }) }, 25000)
+      child.on('error', () => { clearTimeout(timer); finish({ ok: false, error: 'SEND_FAILED', detail: 'PS_SPAWN_ERR' }) })
+      child.on('close', () => {
+        clearTimeout(timer)
+        if (out.indexOf('SET_OK') !== -1 && out.indexOf('INVOKED') !== -1) { finish({ ok: true }); return }
+        const safe = String(out || '').replace(/[^A-Za-z0-9_]+/g, '_').slice(0, 40)
+        finish({ ok: false, error: 'SEND_FAILED', detail: 'PS_' + (safe || 'EMPTY') })
+      })
+    } catch (e) { finish({ ok: false, error: 'SEND_FAILED', detail: 'PS_EXC' }) }
+  })
+})
+// Клик в гостя через CDP (trusted): системный диалог выбора файла MAX
+// открывается только на такой клик, sendInputEvent его не показывает.
+ipcMain.handle('send-api:cdp-click', async (event, payload) => {
+  requireShellSender(event)
+  if (!sendApiRuntime || !payload || typeof payload !== 'object') return { ok: false, error: 'BAD_REQUEST' }
+  const wcId = payload.webContentsId
+  const x = Number(payload.x)
+  const y = Number(payload.y)
+  if (!Number.isSafeInteger(wcId) || wcId <= 0 || !Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, error: 'BAD_REQUEST' }
+  const allowed = sendApiRuntime.getRequestPaths(payload.requestId, event.sender && event.sender.id)
+  if (!allowed || !allowed.length) return { ok: false, error: 'NOT_FOUND' }
+  const guest = findWebContentsById(wcId)
+  if (!guest || guest.isDestroyed?.() || guest.getType?.() !== 'webview') return { ok: false, error: 'NOT_FOUND' }
+  if (!guestServiceIds.has(guest) || guestServiceIds.get(guest) !== 'max') return { ok: false, error: 'NOT_ALLOWED' }
+  let releaseCdp = null
+  try {
+    releaseCdp = cdpSessionRegistry().acquire(guest)
+    await guest.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+    await guest.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 })
+    await guest.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 })
+    return { ok: true }
+  } catch (e) {
+    return { ok: false, error: 'SEND_FAILED' }
+  } finally {
+    if (releaseCdp) releaseCdp()
+  }
+})
 ipcMain.handle('app:version', event => { requireShellSender(event); return app.getVersion() })
 // P3-04: проверка поставки без внешних сервисов. Канал включается только на
 // время проверки (CHATHUB_DELIVERY_CHECK=1), не принимает аргументов и пишет
@@ -710,13 +1251,24 @@ ipcMain.handle('app:delivery-check', async event => {
 // media query через CDP-эмуляцию ЖИВО, без перезагрузки страниц. Телемост
 // (theme_auto) и Telegram-webk следуют системной теме и перекрашиваются
 // мгновенно; MM держит тему в настройках аккаунта — его переключаем там
+// Тема держит CDP-подключение на весь срок жизни webview: это один захват
+// общего владельца, а не attach на каждый вызов. Повторный applyThemeToWC
+// переиспользует его; операционные захваты (файл/клик) делят ту же сессию.
+function retainThemeCdp(wc) {
+  if (themeCdpReleases.has(wc)) return themeCdpReleases.get(wc)
+  try {
+    const release = cdpSessionRegistry().acquire(wc)
+    themeCdpReleases.set(wc, release)
+    return release
+  } catch { return null }
+}
 function applyThemeToWC(wc, v) {
   if (!wc || wc.isDestroyed() || wc.getType() !== 'webview') return
   try {
-    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3')
-    wc.debugger.sendCommand('Emulation.setEmulatedMedia', {
+    if (!retainThemeCdp(wc)) return
+    ignoreRejection(wc.debugger.sendCommand('Emulation.setEmulatedMedia', {
       features: [{ name: 'prefers-color-scheme', value: v }]
-    })
+    }))
   } catch {}
 }
 function applyThemeToAllWebviews() {
@@ -878,6 +1430,11 @@ const TG_COPY_READY_MAX_MS = 15000
 // аварийно ограниченным; отмена всё равно доступна до запуска моста.
 const MAX_PREFETCH_TOTAL_MS = 2 * 60 * 1000
 const TG_PREFETCH_TOTAL_MS = 30 * 60 * 1000
+// Бюджет одного TG-чата внутри общего сбора: зависший чат закрывается сам, уже
+// прочитанные сообщения остаются в результате, остальные чаты продолжаются.
+// Потолок нужен, чтобы первый прогон не приходилось отменять вручную.
+const TG_CHAT_PREFETCH_MS = 180 * 1000
+const TG_CHAT_PREFETCH_MAX_MS = 5 * 60 * 1000
 let mcpExportState = null
 let mcpExportActive = null
 let exportAudioStates = null
@@ -1062,6 +1619,57 @@ function notifyMcpExportIdle() {
   for (const finish of waiters) { try { finish() } catch {} }
 }
 
+// A-04: renderer оболочки может умереть без события closed. Тогда владелец
+// экспорта больше не способен ни видеть прогресс, ни отменить запуск, а
+// mcpExportActive блокирует новые старты. Снимаем владельца и активный запуск
+// сразу, не дожидаясь закрытия окна.
+function logShellRenderGone(details) {
+  if (process.env.CHATHUB_DEV_DATA) return
+  try {
+    const rawReason = details && typeof details.reason === 'string' ? details.reason : ''
+    const reason = /^[a-z][a-z0-9-]{0,39}$/i.test(rawReason) ? rawReason : 'unknown'
+    const exitCode = Number.isSafeInteger(details && details.exitCode) ? details.exitCode : 0
+    // Только reason/exitCode: URL окна и его query в журнал не попадают.
+    appendLocalLog(OPEN_LOG, '[' + new Date().toISOString() + '] shell-render-process-gone reason=' + reason + ' exitCode=' + exitCode + '\n')
+  } catch {}
+}
+
+function offerShellReload(contents) {
+  try {
+    Promise.resolve(dialog.showMessageBox({
+      type: 'error',
+      buttons: ['Перезагрузить', 'Закрыть'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+      message: 'Окно ChatHub перестало отвечать',
+      detail: 'Активная выгрузка остановлена. Перезагрузите окно, чтобы продолжить работу.'
+    })).then(result => {
+      if (!result || result.response !== 0) return
+      try {
+        if (contents && typeof contents.reload === 'function' && !contents.isDestroyed?.()) contents.reload()
+      } catch {}
+    }).catch(() => {})
+  } catch {}
+}
+
+function handleShellRenderProcessGone(contents, details) {
+  if (!contents || !shellContents.has(contents)) return false
+  const active = mcpExportActive
+  if (active && mcpOwnerMatchesSender(contents)) {
+    try { requestMcpExportCancel(active) } catch {}
+    active.cancelled = true
+    if (mcpExportActive === active) mcpExportActive = null
+    if (mcpOwnerMatchesSender(contents)) mcpExportOwner = null
+    notifyMcpExportIdle()
+  } else if (mcpOwnerMatchesSender(contents)) {
+    mcpExportOwner = null
+  }
+  logShellRenderGone(details)
+  offerShellReload(contents)
+  return true
+}
+
 // Встроенный префетч сообщает только счётчики. Main сверяет pinId с текущим
 // manifest и берёт название из него, поэтому renderer не может подменить
 // служебную строку произвольным текстом или передать содержимое сообщения.
@@ -1186,7 +1794,7 @@ function resolveExportDir(raw, options = {}) {
       if (options.mustExist === false) return { ok: true, path: canonical }
       if (options.create !== true) return { ok: false, code: 'EXPORT_DIR_MISSING' }
       try {
-        fs.mkdirSync(canonical)
+        fs.mkdirSync(canonical, { recursive: true })
       } catch (mkdirError) {
         const mkdirCode = mkdirError && typeof mkdirError.code === 'string' ? mkdirError.code : ''
         if (mkdirCode === 'EACCES' || mkdirCode === 'EPERM' || mkdirCode === 'EROFS') return { ok: false, code: 'EXPORT_DIR_NOT_WRITABLE' }
@@ -1379,8 +1987,15 @@ function mcpExportPlan(request) {
   }
   let blocked = null
   if (!confirmed.dir) blocked = 'EXPORT_DIR_MISSING'
-  else if (mcpExportDirIsForbidden(confirmed.dir)) blocked = 'EXPORT_DIR_FORBIDDEN'
-  else if (!total) blocked = 'NO_PROJECTS'
+  else {
+    // Тот же canonical/realpath/тип/запрет-проверяющий путь, что у запуска и
+    // диалога. Несуществующий лист допустим: экспорт создаст его после этих
+    // проверок. Файл, symlink/junction и запрещённый корень блокируются здесь,
+    // а не всплывают только при записи.
+    const checkedDir = resolveExportDir(confirmed.dir, { mustExist: false })
+    if (!checkedDir.ok) blocked = checkedDir.code
+  }
+  if (!blocked && !total) blocked = 'NO_PROJECTS'
   return {
     ok: true,
     dir: confirmed.dir,
@@ -1406,13 +2021,17 @@ function mcpExportSettingsRefusal(code, message) {
   return { ok: false, code, message, plan: mcpExportPlan(null) }
 }
 
-// Токен Яндекса: Windows SecretStore, имя yandex-telemost-oauth-token. main
-// читает его только когда в manifest есть ydx-чаты, и передаёт мосту ровно одним
-// способом — env CHATHUB_YDX_TOKEN. В manifest, отчёт, журнал и аргументы
-// командной строки он не попадает. Ошибка чтения не блокирует MM/MAX: ydx-чаты
-// получат TOKEN_MISSING от моста.
+// Токены коннекторов. Два источника, один порядок:
+//   1) secrets.json профиля ChatHub (ввод в настройках выгрузки, шифрование
+//      safeStorage/DPAPI либо файл 0600) — им управляет пользователь;
+//   2) прежний SecretStore Windows для Яндекса (yandex-telemost-oauth-token) —
+//      чтобы уже настроенная машина продолжила работать без повторного ввода.
+// main передаёт токен мосту ровно одним способом — env дочернего процесса
+// (CHATHUB_YDX_TOKEN / CHATHUB_MM_TOKEN). В manifest, отчёт, журнал, аргументы
+// командной строки и реестр коннекторов он не попадает.
 const YANDEX_SECRET_NAME = 'yandex-telemost-oauth-token'
 const YANDEX_TOKEN_ENV = 'CHATHUB_YDX_TOKEN'
+const MM_TOKEN_ENV = 'CHATHUB_MM_TOKEN'
 const YANDEX_TOKEN_TIMEOUT_MS = 15000
 
 function readYandexToken() {
@@ -1442,12 +2061,58 @@ function readYandexToken() {
   })
 }
 
-// Запись для probe: токен живёт только в этом объекте и в env коннектора,
-// в реестр он не записывается.
+// Файл секретов коннекторов лежит в userData рядом с config.json. В реестр и
+// config.json токены не пишутся — это проверяется тестами.
+function connectorSecretsPath() {
+  return path.join(app.getPath('userData'), 'secrets.json')
+}
+
+function connectorSecretsModule() {
+  return require('./mcp-export/registry/secrets')
+}
+
+// Токен сервиса из secrets.json. Ошибка чтения = пустая строка: без токена
+// коннектор просто попросит его ввести, панель не должна падать.
+function storedConnectorToken(service) {
+  if (service !== 'mm' && service !== 'ydx') return ''
+  try {
+    return connectorSecretsModule().tokenFor(connectorSecretsPath(), service) || ''
+  } catch {
+    return ''
+  }
+}
+
+// Итоговый токен для запуска/проверки. Яндекс дополнительно смотрит в прежний
+// SecretStore — только на Windows и только если в secrets.json пусто.
+async function resolveConnectorToken(service) {
+  const stored = storedConnectorToken(service)
+  if (stored) return stored
+  if (service === 'ydx' && process.platform === 'win32') {
+    try {
+      return await readYandexToken()
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+// Сервисы, у которых есть токен в настройках выгрузки. Имена переменных
+// окружения живут в mcp-export/registry/token-env.js — там же, где подстановка.
+const TOKEN_SERVICES = Object.freeze(['mm', 'ydx'])
+
+// Запись для probe/запуска: токен живёт только в этом объекте и в env
+// коннектора, в реестр он не записывается.
+function mcpConnectorEntryWithToken(service, entry, token) {
+  // Ленивый require: main не тянет модуль при загрузке, а стенды, которые
+  // подменяют require для проверки конфига, не натыкаются на лишний модуль.
+  return require('./mcp-export/registry/token-env').withToken(service, entry, token)
+}
+
+// Обратная совместимость: прежнее имя использовалось только для Яндекса.
 function mcpConnectorEntryForYandex(service, entry, token) {
-  if (service !== 'ydx' || !token) return entry
-  const base = entry && entry.env && typeof entry.env === 'object' ? entry.env : {}
-  return { ...entry, env: { ...base, YANDEX_TELEMOST_OAUTH_TOKEN: token } }
+  if (service !== 'ydx') return entry
+  return mcpConnectorEntryWithToken(service, entry, token)
 }
 
 // P2-05: издатель пакета, если система умеет проверить Authenticode. Это
@@ -1744,10 +2409,15 @@ async function collectMaxPrefetchedOne(sender, chats, control) {
       const safeCode = typeof reportedCode === 'string' && allowedCodes.includes(reportedCode) ? reportedCode
         : (reportedCode != null || acquisition === 'error' ? 'MAX_COLLECT_FAILED' : null)
       const reportedReasons = wireArray(wireData(item, 'reasons'), 128)
+      const reportedStatus = wireData(item, 'status')
+      const safeStatus = ['ok', 'error', 'skipped'].includes(reportedStatus) ? reportedStatus : null
+      const reportedCoverage = wireData(item, 'coverage')
+      const safeCoverage = ['full', 'truncated', 'window', 'empty'].includes(reportedCoverage) ? reportedCoverage : null
       const safeReasons = reportedReasons ? reportedReasons.filter(reason => [
         'MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS',
         'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE',
-        'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT'
+        'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT',
+        'MAX_WINDOW_UNSTABLE', 'MAX_FEED_NOT_READY', 'MAX_LIVE_VIEW_MERGED', 'MAX_LIVE_VIEW_FALLBACK'
       ].includes(reason)) : ['MAX_OVERLAP_UNPROVEN']
       const safeCounts = {}, reportedCounts = wireData(item, 'counts')
       for (const key of ['saved', 'excludedAfterCutoff', 'uncertainTimestamp']) {
@@ -1772,6 +2442,9 @@ async function collectMaxPrefetchedOne(sender, chats, control) {
         }
       }
       return done(acquisition, safeCode, { reasons: safeReasons, counts: safeCounts,
+        ...(safeStatus ? { status: safeStatus } : {}),
+        ...(safeCoverage ? { coverage: safeCoverage, truncated: safeCoverage === 'truncated' } : {}),
+        ...(wireData(item, 'emptyWindowConfirmed') === true ? { emptyWindowConfirmed: true } : {}),
         ...(diag ? { diag } : {}), ...(Object.keys(detail).length ? { detail } : {}) })
     } else if (wireData(payload, 'pending') !== true) {
       cancelGuest(); return done(windows.length ? 'partial' : 'error', 'MAX_WIRE_INVALID')
@@ -1852,6 +2525,7 @@ async function collectMaxPrefetchedOneLegacy(sender, chats, control) {
       // A MAX DOM edge cannot prove EOF or snapshot consistency.
       coverage: 'truncated',
       truncated: true,
+      ...(item.emptyWindowConfirmed === true ? { emptyWindowConfirmed: true } : {}),
       acquisition: ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(item.acquisition) ? item.acquisition : (status === 'error' ? 'error' : 'unknown'),
       eof: { proven: false, method: 'unverified_dom', contractVersion: null },
       snapshot: { proven: false, method: 'unverified_dom' },
@@ -1859,7 +2533,8 @@ async function collectMaxPrefetchedOneLegacy(sender, chats, control) {
       reasons: Array.isArray(item.reasons) ? item.reasons.filter(reason => [
         'MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_CUTOFF_UNAVAILABLE',
         'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE',
-        'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT'
+        'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT',
+        'MAX_WINDOW_UNSTABLE', 'MAX_FEED_NOT_READY', 'MAX_LIVE_VIEW_MERGED', 'MAX_LIVE_VIEW_FALLBACK'
       ].includes(reason)) : ['MAX_SOURCE_COMPLETENESS_UNPROVEN'],
       counts: item.counts && typeof item.counts === 'object' ? {
         saved: Number.isSafeInteger(item.counts.saved) && item.counts.saved >= 0 ? item.counts.saved : 0,
@@ -1982,7 +2657,7 @@ function telegramPrefetchedDetail(value) {
 // результат: ретрай моста сюда не доходит и помечает RETRY_SKIPPED_PREFETCHED.
 // Поэтому ровно один повтор плавающего сбоя делает host — новым вызовом
 // сборщика для того же пина, а не перечитыванием сломанного состояния.
-const HOST_RETRY_MAX_ATTEMPTS = 3
+const HOST_RETRY_MAX_ATTEMPTS = 2
 const HOST_RETRY_DELAY_MS = 1500
 const HOST_RETRYABLE_PREFETCH_CODES = new Set([
   'TG_PEER_NOT_READY',
@@ -2002,6 +2677,16 @@ const HOST_RETRY_MIN_REMAINING_MS = 5000
 // Watchdog повтора ограничен одним шагом сбора: 65 с — timeoutMs запроса
 // MAX-сборщика, +5 с запаса. Второй вызов не должен удваивать бюджет прогона.
 const HOST_RETRY_MAX_STEP_MS = 65000 + 5000
+
+// Таймаут одной повторной попытки не выходит за остаток общего дедлайна
+// прогона. Возвращаем 0, если бюджет исчерпан: mcpPrefetchRun всё равно
+// применит свой минимальный watchdog, но вызывающий код не продлит прогон.
+function hostRetryStepBudget(deadlineMs, stepMs, nowMs) {
+  const cap = Number.isFinite(stepMs) && stepMs > 0 ? Math.floor(stepMs) : 1000
+  if (!Number.isFinite(deadlineMs)) return cap
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now()
+  return Math.max(0, Math.min(cap, Math.floor(deadlineMs - now)))
+}
 
 // Код, при котором host вправе повторить сборку этого чата, или ''.
 // count=0 — только пустая запись: частичный сбой с уже прочитанными
@@ -2075,13 +2760,25 @@ function applyHostRetryRecords(result, records) {
 // Свежий control повтора: тот же запуск (runId/cutoff/лимит), но без capture и
 // прогресса — уведомления и файл остаются однократными.
 function hostRetryPrefetchControl(control) {
+  const windowStartMs = Number.isSafeInteger(control.windowStartMs) ? control.windowStartMs : null
+  const depthDays = Number.isSafeInteger(control.depthDays) ? control.depthDays : null
   return {
     schemaVersion: 2,
     scope: 'all_history',
     cutoffMs: control.cutoffMs,
     runId: control.runId,
     chatMessageLimit: control.chatMessageLimit,
-    exportRequest: { schemaVersion: 2, scope: 'all_history', cutoffMs: control.cutoffMs, runId: control.runId, chatMessageLimit: control.chatMessageLimit },
+    ...(windowStartMs !== null ? { windowStartMs } : {}),
+    ...(depthDays !== null ? { depthDays } : {}),
+    exportRequest: {
+      schemaVersion: 2,
+      scope: 'all_history',
+      cutoffMs: control.cutoffMs,
+      runId: control.runId,
+      chatMessageLimit: control.chatMessageLimit,
+      ...(windowStartMs !== null ? { windowStartMs } : {}),
+      ...(depthDays !== null ? { depthDays } : {})
+    },
     cancelled: false,
     cancel: null
   }
@@ -2110,6 +2807,8 @@ const TG_PREFETCH_CODES = new Set([
   'TG_WEBK_NOT_READY', 'TG_ACTIVE_VIEW_BLOCKED', 'TG_SESSION_AUTH',
   // Верх загруженной ленты — штатное завершение, а не сбой канала.
   'TG_TOP_REACHED',
+  // Потолок времени одного чата: сбор закрылся сам, данные сохранены.
+  'TG_CHAT_DEADLINE',
   'SOURCE_PARTIAL', 'HISTORY_EMPTY'
 ])
 function telegramPrefetchedSafeReasons(value) {
@@ -2133,7 +2832,7 @@ function telegramPrefetchedSafeCounts(value) {
   try {
     const counts = value && value.counts
     if (!counts || typeof counts !== 'object' || Array.isArray(counts)) return result
-    for (const name of ['emitted', 'undated', 'excludedAfterCutoff', 'unidentifiedObservations']) {
+    for (const name of ['emitted', 'undated', 'excludedAfterCutoff', 'unidentifiedObservations', 'omittedOverLimit', 'omittedInWindow']) {
       const n = counts[name]
       if (Number.isSafeInteger(n) && n >= 0) result[name] = n
     }
@@ -2160,7 +2859,8 @@ async function telegramPrefetchedAllHistory(sender, chat, control) {
   const notes = []
   const pinId = chat.pinId
   const entry = (acquisition, code, extra = {}) => ({
-    messages, status: messages.length ? 'ok' : 'error', coverage: 'truncated', truncated: true,
+    // Complete read with zero messages is a proven empty history, not an error.
+    messages, status: messages.length || acquisition === 'complete' ? 'ok' : 'error', coverage: 'truncated', truncated: true,
     acquisition, code, scope: 'all_history', runId: spec && spec.runId, cutoffMs: spec && spec.cutoffMs,
     eof: { proven: false, method: 'unverified_dom', contractVersion: null },
     snapshot: { proven: false, method: 'unverified_dom' }, ...extra
@@ -2188,8 +2888,18 @@ async function telegramPrefetchedAllHistory(sender, chat, control) {
   }
   let ack = 0
   let action = 'start'
+  // Бюджет одного чата: сбор не может длиться бесконечно даже при живом wire.
+  const chatBudgetMs = Number.isSafeInteger(control && control.chatBudgetMs) && control.chatBudgetMs > 0
+    ? Math.min(control.chatBudgetMs, TG_CHAT_PREFETCH_MAX_MS) : TG_CHAT_PREFETCH_MS
+  const chatDeadline = Date.now() + chatBudgetMs
   for (;;) {
     if (control && control.cancelled) { cancelGuest(); return done('cancelled', 'TG_CANCELLED') }
+    if (Date.now() >= chatDeadline) {
+      // Чат закрывается сам: уже принятый префикс сохраняется, следующий чат
+      // прогона продолжается. Это не отмена пользователя и не сбой источника.
+      cancelGuest()
+      return done(messages.length ? 'partial' : 'error', 'TG_CHAT_DEADLINE')
+    }
     // Start may legitimately wait for a slow peer and for webk to come up in the
     // P2-03 copy; the host watchdog must cover both instead of cutting them at
     // the base timeout.
@@ -2252,9 +2962,20 @@ async function telegramPrefetchedAllHistory(sender, chat, control) {
         const requestedAcquisition = value.acquisition
         const acquisition = ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(requestedAcquisition) ? requestedAcquisition : 'unknown'
         const reasons = telegramPrefetchedSafeReasons(value)
+        const counts = telegramPrefetchedSafeCounts(value)
+        // omittedInWindow — число отсечённых лимитом сообщений внутри окна
+        // глубины. Старый renderer его не присылал: тогда остаётся общий
+        // omittedOverLimit, а при его отсутствии мост использует readCount.
+        const omitted = Number.isSafeInteger(counts.omittedInWindow) ? counts.omittedInWindow
+          : (Number.isSafeInteger(counts.omittedOverLimit) ? counts.omittedOverLimit : null)
         return done(acquisition, reasons[0], {
-          counts: telegramPrefetchedSafeCounts(value), reasons, dimensions: telegramPrefetchedSafeDimensions(value),
-          ...(acquisition === 'limited' ? { limited: true, messageLimit } : {}),
+          counts, reasons, dimensions: telegramPrefetchedSafeDimensions(value),
+          ...(acquisition === 'limited'
+            ? { limited: true, messageLimit, ...(omitted !== null ? { omitted } : {}) }
+            : {}),
+          // Движок доказал пустое окно глубины при лимите: скан шёл снизу вверх
+          // и все наблюдения старше окна. Мост пишет EMPTY_CONFIRMED, а не skip.
+          ...(value.emptyWindowConfirmed === true ? { emptyWindowConfirmed: true } : {}),
           eof: { proven: false, method: 'unverified_dom', contractVersion: null }, snapshot: { proven: false, method: 'unverified_dom' }
         })
       } else if (!payload.pending) {
@@ -2431,7 +3152,7 @@ const MCP_BRIDGE_ENV_KEYS = Object.freeze([
   'CHATHUB_MANIFEST_MAX_BYTES', 'CHATHUB_BRIDGE_STDOUT_MAX_BYTES'
 ])
 
-function mcpBridgeEnv(ydxToken, effectiveLimit) {
+function mcpBridgeEnv(ydxToken, effectiveLimit, mmToken) {
   const env = {}
   for (const key of MCP_BRIDGE_ENV_KEYS) {
     const value = process.env[key]
@@ -2439,12 +3160,15 @@ function mcpBridgeEnv(ydxToken, effectiveLimit) {
   }
   env.ELECTRON_RUN_AS_NODE = '1'
   env.CHATHUB_CHAT_MESSAGE_LIMIT = String(effectiveLimit)
-  // Токен — единственный секрет моста; в аргументы и manifest он не попадает.
+  // Токены — единственные секреты моста; в аргументы и manifest они не попадают.
   if (typeof ydxToken === 'string' && ydxToken !== '') env[YANDEX_TOKEN_ENV] = ydxToken
+  // Mattermost: токен сессии нужен только когда ChatHub его хранит. Без него
+  // коннектор работает со своим хранилищем ОС (прежнее поведение).
+  if (typeof mmToken === 'string' && mmToken !== '') env[MM_TOKEN_ENV] = mmToken
   return env
 }
 
-function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLimit) {
+function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLimit, mmToken) {
   const generation = mcpExportActive
   // Явный параметр запуска главнее manifest/конфига; мост получает и
   // --chat-limit (приоритет у CLI), и env-дубль для совместимости.
@@ -2456,8 +3180,8 @@ function runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLi
   return new Promise(resolve => {
     let child
     try {
-      // Токен Яндекса — только в env дочернего моста; в аргументах его нет.
-      const env = mcpBridgeEnv(ydxToken, effectiveLimit)
+      // Токены коннекторов — только в env дочернего моста; в аргументах их нет.
+      const env = mcpBridgeEnv(ydxToken, effectiveLimit, mmToken)
       child = spawn(process.execPath, [
         mcpBridgePath(),
         '--manifest', '-',
@@ -2644,28 +3368,39 @@ ipcMain.handle('mcp:connector-install', async (event, service) => {
   requireShellSender(event)
   if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
-  // Яндекс-коннектор живёт в разрешённой интеграции, но probe без токена не
-  // имеет смысла: коннектор не запускаем вовсе.
-  let ydxToken = null
-  if (service === 'ydx') {
-    ydxToken = await readYandexToken()
-    if (!ydxToken) return { ok: false, code: 'TOKEN_MISSING' }
-  }
+  // Токен берём из secrets.json (ввод в настройках) либо из прежнего SecretStore.
+  // Без токена установка всё равно фиксирует коннектор в реестре (warning
+  // TOKEN_REQUIRED), иначе «Подключить» некуда вставить токен.
+  const token = await resolveConnectorToken(service)
   let modules
   try { modules = mcpConnectorModules() } catch { return { ok: false, code: 'CONNECTOR_INSTALL_FAILED' } }
+  const probe = typeof token === 'string' && token
+    ? (name, entry, options) => modules.install.probeConnector(name, mcpConnectorEntryWithToken(name, entry, token), options)
+    : undefined
   try {
-    return await modules.install.installConnector(service, {
+    const result = await modules.install.installConnector(service, {
       registryPath: modules.registry.defaultRegistryPath(),
       // Коннектор MM читает config.json именно этого профиля (portable/dev/обычный).
       chatHubConfig: CONFIG_PATH,
       // P2-05: издатель фиксируется вместе с хешем, если Authenticode доступен.
       signature: readAuthenticodeSignature,
       // Токен подмешивается только в запись probe; в реестр он не попадает.
-      probe: ydxToken
-        ? (name, entry, options) => modules.install.probeConnector(name, mcpConnectorEntryForYandex(name, entry, ydxToken), options)
-        : undefined,
+      probe,
       probeOptions: { timeoutMs: MCP_CONNECTOR_TIMEOUT_MS }
     })
+    if (result && result.code === 'CONNECTOR_NOT_FOUND' && process.platform !== 'win32') {
+      // Linux: готового пакета нет — ставим из <repo>/mcp-connectors/<service>
+      // (venv + pip install -e .). Windows-раскладка .exe здесь не работает.
+      return await modules.install.installFromSource(service, {
+        packageDir: modules.seed.sourcePackageDir(service),
+        registryPath: modules.registry.defaultRegistryPath(),
+        chatHubConfig: CONFIG_PATH,
+        signature: readAuthenticodeSignature,
+        probe,
+        probeOptions: { timeoutMs: MCP_CONNECTOR_TIMEOUT_MS }
+      })
+    }
+    return result
   } catch (error) {
     return mcpFailure(error, 'CONNECTOR_INSTALL_FAILED')
   }
@@ -2675,40 +3410,47 @@ ipcMain.handle('mcp:connector-connect', async (event, service) => {
   requireShellSender(event)
   if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
   if (!MCP_SERVICES.includes(service)) return { ok: false, code: 'INVALID_SERVICE' }
-  let ydxToken = null
-  if (service === 'ydx') {
-    ydxToken = await readYandexToken()
-    if (!ydxToken) return { ok: false, code: 'TOKEN_MISSING' }
-  }
+  const token = await resolveConnectorToken(service)
+  if (service === 'ydx' && !token) return { ok: false, code: 'TOKEN_MISSING' }
   let modules
   try { modules = mcpConnectorModules() } catch { return { ok: false, code: 'CONNECT_FAILED' } }
   let picked
   try {
     const win = mcpShellWindow()
-    const options = { properties: ['openDirectory'] }
+    // Windows: выбирается каталог распакованного пакета (.venv/Scripts).
+    // Linux/macOS: выбирается сам исполняемый файл .venv/bin/<имя> — там нет
+    // привычной Windows-раскладки, и угадывать её не нужно.
+    const options = process.platform === 'win32'
+      ? { properties: ['openDirectory'] }
+      : { properties: ['openFile'] }
     picked = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
   } catch {
     return { ok: false, code: 'CANCELLED' }
   }
-  const dir = picked && !picked.canceled && Array.isArray(picked.filePaths) && typeof picked.filePaths[0] === 'string'
+  const chosen = picked && !picked.canceled && Array.isArray(picked.filePaths) && typeof picked.filePaths[0] === 'string'
     ? picked.filePaths[0].trim()
     : ''
-  if (!dir) return { ok: false, code: 'CANCELLED' }
-  // В выбранном каталоге ищем '<dir>/.venv/Scripts/<exe>' из seed.
-  const exePath = modules.seed.executableIn(service, dir)
+  if (!chosen) return { ok: false, code: 'CANCELLED' }
+  // Windows: в выбранном каталоге ищем '<dir>/.venv/Scripts/<exe>' из seed.
+  // Linux: выбранный файл и есть коннектор.
+  const exePath = process.platform === 'win32' ? modules.seed.executableIn(service, chosen) : chosen
   if (!exePath) return { ok: false, code: 'CONNECTOR_NOT_FOUND' }
+  const baseDir = process.platform === 'win32'
+    ? path.dirname(chosen)
+    // <pkg>/.venv/bin/<exe> → три уровня вверх до каталога пакета.
+    : path.dirname(path.dirname(path.dirname(chosen)))
   try {
     return await modules.install.connectExisting(service, {
       exePath,
       // Исходный max-mcp.config.json лежит в каталоге пакета, а не в ~/mcp.
-      baseDir: path.dirname(dir),
+      baseDir,
       registryPath: modules.registry.defaultRegistryPath(),
       chatHubConfig: CONFIG_PATH,
       // P2-05: издатель фиксируется вместе с хешем, если Authenticode доступен.
       signature: readAuthenticodeSignature,
       // Токен нужен только для probe и в реестр не записывается.
-      probe: ydxToken
-        ? (name, entry, options) => modules.install.probeConnector(name, mcpConnectorEntryForYandex(name, entry, ydxToken), options)
+      probe: typeof token === 'string' && token
+        ? (name, entry, options) => modules.install.probeConnector(name, mcpConnectorEntryWithToken(name, entry, token), options)
         : undefined,
       probeOptions: { timeoutMs: MCP_CONNECTOR_TIMEOUT_MS }
     })
@@ -2733,18 +3475,16 @@ ipcMain.handle('mcp:probe', async (event, service) => {
   }
   const entry = registry && registry.connectors ? registry.connectors[service] : null
   if (!entry) return { ok: false, code: 'NOT_INSTALLED' }
-  // Яндекс без токена не проверяем: коннектор не запускаем.
-  let ydxToken = null
-  if (service === 'ydx') {
-    ydxToken = await readYandexToken()
-    if (!ydxToken) return { ok: false, code: 'TOKEN_MISSING' }
-  }
+  // Яндекс без токена не проверяем: коннектор не запускаем. Mattermost без
+  // токена проверяется своим хранилищем (прежнее поведение).
+  const token = await resolveConnectorToken(service)
+  if (service === 'ydx' && !token) return { ok: false, code: 'TOKEN_MISSING' }
   try {
     // P2-05: проверку доверия к записи делает probeConnector. Её пропускает
     // только явная DEV-приёмка (CHATHUB_DEV_EXPORT_OK=1); причина видна в
     // результате (trustSkipped), чтобы отчёт не выглядел проверенным.
     const devTrustSkip = qaDevExportAllowed()
-    const probe = await modules.install.probeConnector(service, mcpConnectorEntryForYandex(service, entry, ydxToken), {
+    const probe = await modules.install.probeConnector(service, mcpConnectorEntryWithToken(service, entry, token), {
       timeoutMs: MCP_CONNECTOR_TIMEOUT_MS,
       ...(devTrustSkip ? { trustChecked: true } : {})
     })
@@ -2754,13 +3494,92 @@ ipcMain.handle('mcp:probe', async (event, service) => {
   }
 })
 
-// Process-local batch selection is available only to the verified DEV instance.
-function qaVisibleTgManifest(request, exportDir, cutoffMs, runId) {
-  if (!qaDevExportAllowed() || process.env.CHATHUB_QA_EXPLICIT_MM_TEST || config.mcpExportAll !== false) return { ok: false, code: 'QA_SCOPE_BLOCKED' }
+// --- Токены коннекторов: статус, ввод с проверкой, удаление ---
+// Секрет не покидает main: renderer присылает значение, получает только
+// результат (пользователь/предупреждение), а сам токен пишется в secrets.json.
+
+function connectorTokenService(service) {
+  return TOKEN_SERVICES.includes(service) ? service : ''
+}
+
+ipcMain.handle('mcp:connector-token-status', (event, service) => {
+  requireShellSender(event)
+  if (!connectorTokenService(service)) return { ok: false, code: 'INVALID_SERVICE' }
   try {
-    const full = mcpModules().plan.buildManifest(config.pinned || [], { exportDir, now: new Date(cutoffMs), schemaVersion: 2, scope: 'all_history', cutoffMs, runId, depthDays: mcpDepthDays(), exportAll: true })
-    return require('./qa-tg-scope.cjs').selectOneTelegram(full, config.pinned, request, { dev: true, all: false, filter: false })
-  } catch { return { ok: false, code: 'QA_SCOPE_PLAN_FAILED' } }
+    const status = connectorSecretsModule().tokenStatus(connectorSecretsPath(), service)
+    return { ok: true, ...status }
+  } catch {
+    return { ok: false, code: 'SECRETS_READ_FAILED' }
+  }
+})
+
+ipcMain.handle('mcp:connector-token-set', async (event, service, rawToken) => {
+  requireShellSender(event)
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
+  if (!connectorTokenService(service)) return { ok: false, code: 'INVALID_SERVICE' }
+  let secrets
+  try { secrets = connectorSecretsModule() } catch { return { ok: false, code: 'SECRETS_WRITE_FAILED' } }
+  const checked = secrets.normalizeToken(rawToken)
+  // Пустое/битое значение не доходит до коннектора и до файла.
+  if (!checked.ok) return { ok: false, code: checked.code }
+  let modules
+  try { modules = mcpConnectorModules() } catch { return { ok: false, code: 'PROBE_FAILED' } }
+  let registry
+  try {
+    registry = modules.registry.loadRegistry(modules.registry.defaultRegistryPath())
+  } catch (error) {
+    const code = error && typeof error.code === 'string' ? error.code : ''
+    if (code === 'REGISTRY_MISSING') return { ok: false, code: 'CONNECTOR_MISSING' }
+    return mcpFailure(error, 'REGISTRY_INVALID')
+  }
+  const entry = registry && registry.connectors ? registry.connectors[service] : null
+  // Токен некуда подставить: сначала установка коннектора.
+  if (!entry) return { ok: false, code: 'CONNECTOR_MISSING' }
+  let verdict
+  try {
+    const devTrustSkip = qaDevExportAllowed()
+    const probe = await modules.install.probeConnector(
+      service,
+      mcpConnectorEntryWithToken(service, entry, checked.token),
+      { timeoutMs: MCP_CONNECTOR_TIMEOUT_MS, ...(devTrustSkip ? { trustChecked: true } : {}) }
+    )
+    verdict = require('./mcp-export/registry/token-check').classifyTokenProbe(probe)
+  } catch (error) {
+    return mcpFailure(error, 'PROBE_FAILED')
+  }
+  // Сохранение — только после успешной проверки: иначе в файле остался бы
+  // заведомо нерабочий токен, а чип показывал бы «Подключён».
+  if (!verdict.ok) return verdict
+  const saved = secrets.saveToken(connectorSecretsPath(), service, checked.token)
+  if (!saved.ok) return saved
+  const user = typeof verdict.user === 'string' ? verdict.user : ''
+  const identity = secrets.saveIdentity(connectorSecretsPath(), service, { user })
+  // A-14: whitelist ответа preload/renderer — только user, без полного identity.
+  return {
+    ok: true,
+    protection: saved.protection,
+    warning: saved.warning,
+    user: identity && identity.ok ? identity.user : user
+  }
+})
+
+ipcMain.handle('mcp:connector-token-clear', (event, service) => {
+  requireShellSender(event)
+  if (qaDevExportBlocked()) return { ok: false, code: 'QA_DISABLED' }
+  if (!connectorTokenService(service)) return { ok: false, code: 'INVALID_SERVICE' }
+  try {
+    return connectorSecretsModule().clearToken(connectorSecretsPath(), service)
+  } catch {
+    return { ok: false, code: 'SECRETS_WRITE_FAILED' }
+  }
+})
+
+// A-16: временный DEV-модуль one-tg в поставке отсутствует, поэтому
+// успешная ветка выбора одного Telegram-чата больше не имитируется. Режим
+// остаётся распознаваемым только для безопасного отказа; обычные all/pins-
+// выгрузки не затронуты.
+function qaVisibleTgManifest() {
+  return { ok: false, code: 'QA_SCOPE_BLOCKED' }
 }
 
 ipcMain.handle('mcp:qa-tg-plan', (event, request) => {
@@ -2816,8 +3635,11 @@ ipcMain.handle('mcp:export-settings', async (event, patch) => {
       return mcpExportSettingsRefusal('EXPORT_SETTINGS_INVALID', 'Некорректный путь выгрузки.')
     }
     const dir = patch.mcpExportDir.trim()
-    if (dir && mcpExportDirIsForbidden(dir)) {
-      return mcpExportSettingsRefusal('EXPORT_DIR_FORBIDDEN', 'Эта папка внутри профиля ChatHub или путь не абсолютный.')
+    if (dir) {
+      const checkedDir = resolveExportDir(dir, { mustExist: false })
+      if (!checkedDir.ok) {
+        return mcpExportSettingsRefusal(checkedDir.code, 'Эта папка внутри профиля ChatHub, не является каталогом или путь не абсолютный.')
+      }
     }
     next.mcpExportDir = dir
   }
@@ -2890,10 +3712,10 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
   }
   let exportDir = typeof config.mcpExportDir === 'string' ? config.mcpExportDir.trim() : ''
   if (!exportDir) return { ok: false, code: 'EXPORT_DIR_MISSING' }
-  // P1-04: та же проверка каталога, что у диалога и «Избранного». Для запуска
-  // моста лист может ещё не существовать: проверяем реального родителя, а
-  // существование и запись окончательно проверит write.js перед первой записью.
-  const checkedExportDir = resolveExportDir(exportDir, { mustExist: false })
+  // P1-04: та же проверка каталога, что у диалога, плана и «Избранного».
+  // После проверок отсутствующий лист создаётся (mkdir recursive), чтобы
+  // write.js не падал EXPORT_DIR_MISSING на каталоге, который план принял.
+  const checkedExportDir = resolveExportDir(exportDir, { create: true })
   if (!checkedExportDir.ok) return { ok: false, code: checkedExportDir.code }
   exportDir = checkedExportDir.path
   // P1-02: ревизия и лимит подтверждаются main. Renderer присылает ревизию из
@@ -3009,13 +3831,17 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
       const maxRetryDeadlineMs = Date.now() + MAX_PREFETCH_TOTAL_MS
       const maxPublicEntry = entry => {
         const source = entry && typeof entry === 'object' ? entry : maxPrefetchedFailure()
-        const safeReasons = ['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS', 'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE', 'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT', 'MAX_HOST_TIMEOUT', 'MAX_HOST_FAILED', 'MAX_CANCELLED', 'MAX_CUTOFF_REQUIRED', 'MAX_JOURNAL_NOT_PERSISTED', 'MAX_AFTER_CUTOFF_EXCLUDED', 'MAX_REQUEST_INVALID', 'MAX_VIEW_MISSING', 'MAX_SESSION_LOST', 'MAX_PREVIOUS_GUEST_PENDING', 'MAX_RUN_MISMATCH', 'MAX_WIRE_INVALID', 'MAX_WIRE_SEQUENCE', 'MAX_COLLECT_FAILED', 'CHAT_NOT_FOUND', 'MULTIPLE_CHATS', 'SWITCH_TIMEOUT', 'HISTORY_ROOT_MISSING', 'HISTORY_EMPTY', 'MALFORMED_DOM']
+        const safeReasons = ['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_OVERLAP_AMBIGUOUS', 'MAX_UNSUPPORTED_FIELDS', 'MAX_TIMESTAMP_UNCERTAIN', 'MAX_IDENTITY_CHANGED', 'MAX_WINDOW_UNAVAILABLE', 'MAX_RESOURCE_LIMIT', 'MAX_METRICS_UNAVAILABLE', 'MAX_SCROLL_STALLED', 'MAX_SCROLL_CYCLE', 'MAX_CHAT_TIMEOUT', 'MAX_WINDOW_UNSTABLE', 'MAX_FEED_NOT_READY', 'MAX_LIVE_VIEW_MERGED', 'MAX_LIVE_VIEW_FALLBACK', 'MAX_HOST_TIMEOUT', 'MAX_HOST_FAILED', 'MAX_CANCELLED', 'MAX_CUTOFF_REQUIRED', 'MAX_JOURNAL_NOT_PERSISTED', 'MAX_AFTER_CUTOFF_EXCLUDED', 'MAX_REQUEST_INVALID', 'MAX_VIEW_MISSING', 'MAX_SESSION_LOST', 'MAX_PREVIOUS_GUEST_PENDING', 'MAX_RUN_MISMATCH', 'MAX_WIRE_INVALID', 'MAX_WIRE_SEQUENCE', 'MAX_COLLECT_FAILED', 'CHAT_NOT_FOUND', 'MULTIPLE_CHATS', 'SWITCH_TIMEOUT', 'HISTORY_ROOT_MISSING', 'HISTORY_EMPTY', 'MALFORMED_DOM']
         const reasons = [...new Set((Array.isArray(source.reasons) ? source.reasons : []).filter(value => safeReasons.includes(value)).concat('MAX_JOURNAL_NOT_PERSISTED'))]
         const safeCode = typeof source.code === 'string' && safeReasons.includes(source.code) ? source.code : (source.status === 'error' ? 'MAX_COLLECT_FAILED' : null)
         return { messages: Array.isArray(source.messages) ? source.messages.slice() : [], status: ['ok', 'error', 'skipped'].includes(source.status) ? source.status : 'error',
           acquisition: ['unknown', 'partial', 'error', 'cancelled', 'limited', 'complete'].includes(source.acquisition) ? source.acquisition : 'unknown',
           ...(source.acquisition === 'limited' ? { limited: true, messageLimit: chatMessageLimit } : {}),
-          coverage: 'truncated', truncated: true, scope: 'all_history', cutoffMs, runId, code: safeCode, reasons,
+          coverage: ['full', 'truncated', 'window', 'empty'].includes(source.coverage) ? source.coverage : 'truncated',
+          truncated: source.coverage === 'full' ? false
+            : (source.coverage === 'window' || source.coverage === 'empty' ? source.truncated === true : true),
+          scope: 'all_history', cutoffMs, runId, code: safeCode, reasons,
+          ...(source.emptyWindowConfirmed === true ? { emptyWindowConfirmed: true } : {}),
           ...(source.diag && typeof source.diag === 'object' && !Array.isArray(source.diag) ? { diag: source.diag } : {}),
           ...(source.detail && typeof source.detail === 'object' && !Array.isArray(source.detail) ? { detail: {
             ...(typeof source.detail.expected === 'string' ? { expected: source.detail.expected.slice(0, 200) } : {}),
@@ -3053,7 +3879,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
         const collectRetry = async () => {
           const retryRun = await mcpPrefetchRun(
             collectMaxPrefetchedOne(event.sender, [chat], retryControl),
-            HOST_RETRY_MAX_STEP_MS,
+            hostRetryStepBudget(maxRetryDeadlineMs, HOST_RETRY_MAX_STEP_MS),
             () => { retryControl.cancelled = true; if (typeof retryControl.cancel === 'function') retryControl.cancel() }
           )
           if (retryRun.status === 'cancelled' || active.cancelled) return hostRetryCancelledEntry()
@@ -3117,7 +3943,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
         const collectRetry = async () => {
           const retryRun = await mcpPrefetchRun(
             collectTelegramPrefetchedOne(event.sender, chat, retryControl),
-            TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() + TG_COPY_READY_MAX_MS + 5000,
+            hostRetryStepBudget(tgRetryDeadlineMs, TG_COLLECT_TIMEOUT_MS + mcpTgPeerReadyMs() + TG_COPY_READY_MAX_MS + 5000),
             () => { retryControl.cancelled = true; if (typeof retryControl.cancel === 'function') retryControl.cancel() }
           )
           if (retryRun.status === 'cancelled' || active.cancelled) return hostRetryCancelledEntry()
@@ -3144,7 +3970,15 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     // блокирует выгрузку: MM/MAX идут как обычно, ydx-чаты получат TOKEN_MISSING.
     let ydxToken = ''
     if (!active.cancelled && manifest.chats.some(chat => chat && chat.service === 'ydx')) {
-      ydxToken = await readYandexToken()
+      ydxToken = await resolveConnectorToken('ydx')
+    }
+    // Mattermost: токен нужен, только если пользователь ввёл его в настройках
+    // (или он лежит в secrets.json); иначе коннектор идёт со своим хранилищем.
+    // Читаем синхронно: между проверкой отмены и spawn не должно быть лишних
+    // ожиданий, иначе запуск «сдвигается» на микрозадачу.
+    let mmToken = ''
+    if (!active.cancelled && manifest.chats.some(chat => chat && chat.service === 'mm')) {
+      mmToken = storedConnectorToken('mm')
     }
     if (mcpExportActive !== active) return { ok: false, code: 'EXPORT_CANCELLED', runId }
     if (active.cancelled) {
@@ -3160,7 +3994,7 @@ ipcMain.handle('mcp:export', async (event, qaScope) => {
     let registryPath = ''
     try { registryPath = modules.registry.defaultRegistryPath() } catch { registryPath = '' }
     try {
-      const result = await runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLimit)
+      const result = await runMcpBridge(manifest, exportDir, registryPath, ydxToken, chatMessageLimit, mmToken)
       acceptBatch(selected, applyHostRetryRecords(result, mcpPrefetchRetryRecords))
     } catch {
       batchError(selected, active.cancelled ? 'EXPORT_CANCELLED' : 'EXPORT_FAILED')
@@ -3426,6 +4260,13 @@ function createWindow() {
     win.on('page-title-updated', event => { event.preventDefault(); win.setTitle(devTitle) })
   }
   shellContents.add(win.webContents)
+  // A-04: падение renderer не обязано сопровождаться closed. Сразу отменяем
+  // экспорт и освобождаем владельца, иначе новый запуск заблокирован.
+  try {
+    win.webContents.on('render-process-gone', (_event, details) => {
+      handleShellRenderProcessGone(win.webContents, details)
+    })
+  } catch (e) {}
   // Windows taskbar overlays belong to a window, not app.setBadgeCount().
   // Clear a stale overlay left from an earlier notification at each launch.
   if (process.platform === 'win32' && typeof win.setOverlayIcon === 'function') {
@@ -3476,9 +4317,17 @@ function createWindow() {
     if (!mcpOwnerMatchesSender(win.webContents)) return
     requestMcpExportCancel(mcpExportActive)
   })
-  win.loadFile('index.html')
+  ignoreRejection(win.loadFile('index.html'))
+  // Локальный API поднимаем после загрузки оболочки: к этому моменту preload
+  // уже подписан на send-запросы, а config/pinned доступны renderer'у.
+  try {
+    const contents = win.webContents
+    if (contents && typeof contents.once === 'function') {
+      contents.once('did-finish-load', () => { ensureSendApiStarted().catch(() => {}) })
+    }
+  } catch (e) {}
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) shell.openExternal(url)
+    if (/^https?:/i.test(url)) ignoreRejection(shell.openExternal(url))
     return { action: 'deny' }
   })
 }
@@ -3638,6 +4487,62 @@ function isPermittedGuestUrl(contents, raw) {
 // журнал решений по window.open — чтобы понять, откуда берутся лишние окна
 // (жалоба: «Яндекс Телемост опять открылся отдельным окном»)
 const OPEN_LOG = path.join(app.getPath('userData'), 'window-open.log')
+// A-18: локальные журналы не должны расти бесконечно. Один активный файл +
+// один предыдущий; размер по умолчанию 256 КиБ. Ротация синхронная, как и
+// прежняя запись, чтобы не терять диагностику при завершении процесса.
+const LOCAL_LOG_MAX_BYTES = 256 * 1024
+const LOCAL_LOG_BACKUPS = 1
+function appendLocalLog(file, line, options = {}) {
+  try {
+    const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : LOCAL_LOG_MAX_BYTES
+    const keep = Number.isSafeInteger(options.backups) && options.backups >= 0
+      ? Math.min(options.backups, 5)
+      : LOCAL_LOG_BACKUPS
+    const text = String(line)
+    const lineBytes = typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function'
+      ? Buffer.byteLength(text, 'utf8')
+      : text.length
+    // В некоторых тестовых/усечённых fs нет stat/rename: тогда сохраняем
+    // прежнюю безопасную запись без ротации, но не роняем основной поток.
+    if (typeof fs.statSync === 'function' && typeof fs.renameSync === 'function') {
+      let size = 0
+      try {
+        const stat = fs.statSync(file)
+        size = Number(stat && stat.size) || 0
+      } catch (error) {
+        if (!error || error.code !== 'ENOENT') throw error
+      }
+      if (size > 0 && size + lineBytes > maxBytes) {
+        if (keep === 0) {
+          try { fs.unlinkSync(file) } catch (error) {
+            if (!error || error.code !== 'ENOENT') throw error
+          }
+        } else {
+          for (let index = keep; index >= 1; index -= 1) {
+            const target = file + '.' + index
+            const source = index === 1 ? file : file + '.' + (index - 1)
+            try { if (fs.existsSync(target)) fs.unlinkSync(target) } catch (error) {
+              if (!error || error.code !== 'ENOENT') throw error
+            }
+            if (fs.existsSync(source)) fs.renameSync(source, target)
+          }
+        }
+      }
+    }
+    fs.appendFileSync(file, text, { encoding: 'utf8', mode: 0o600 })
+    return true
+  } catch {
+    return false
+  }
+}
+// Fire-and-forget вызовы Electron (навигация, openExternal, CDP) обязаны иметь
+// обработчик отказа: иначе reject становится unhandledRejection в main.
+function ignoreRejection(value) {
+  try { Promise.resolve(value).catch(() => {}) } catch {}
+}
+
 function safeOrigin(raw) {
   try { return new URL(raw).origin } catch { return '' }
 }
@@ -3647,7 +4552,7 @@ function logOpen(kind, targetUrl, sourceUrl) {
     const target = safeOrigin(targetUrl)
     const source = safeOrigin(sourceUrl)
     const line = String(kind || '') + (target ? ' ' + target : '') + (source ? ' <- ' + source : '')
-    fs.appendFileSync(OPEN_LOG, '[' + new Date().toISOString() + '] ' + line + '\n')
+    appendLocalLog(OPEN_LOG, '[' + new Date().toISOString() + '] ' + line + '\n')
   } catch (e) {}
 }
 // Ссылка на ДРУГОЙ настроенный сервис не открывается в текущем webview:
@@ -3681,7 +4586,285 @@ function routeForeignServiceNavigation(contents, event, url) {
     return true
   } catch { return false }
 }
+// --- Восстановление гостевых webview после render-process-gone ---
+// Гость может умереть без did-fail-load: остаётся пустой/зависший webview.
+// Main видит смерть процесса, пишет безопасный код причины и просит renderer
+// пересоздать ровно ту вьюху. Сервисная вкладка восстанавливается автоматически
+// с backoff и лимитом; пин — по «Повторить». Бесконечных попыток нет.
+const GUEST_CRASH_AUTO_LIMIT = 3
+const GUEST_CRASH_WINDOW_MS = 5 * 60 * 1000
+const GUEST_CRASH_BACKOFF_MS = Object.freeze([1000, 3000, 7000])
+// webContents.id -> последняя смерть renderer гостя. URL/query здесь нет.
+const guestRenderGone = new Map()
+// service:serviceId / pin:instance -> последнее уведомление о падении.
+const guestCrashNotices = new Map()
+// serviceId -> { attempts, timer, exhausted, generation } для авто-восстановления.
+const guestCrashRecoveries = new Map()
+// Гость получает обработчик render-process-gone ровно один раз.
+const guestCrashHooked = new WeakSet()
+
+function safeGuestCrashReason(details) {
+  const raw = details && typeof details.reason === 'string' ? details.reason : ''
+  return /^[a-z][a-z0-9-]{0,39}$/i.test(raw) ? raw : 'unknown'
+}
+
+function safeGuestCrashExitCode(details) {
+  const value = details && details.exitCode
+  return Number.isSafeInteger(value) ? value : 0
+}
+
+function guestCrashNoticeKey(record) {
+  return record.role === 'pin'
+    ? 'pin:' + (record.instance || record.webContentsId)
+    : 'service:' + record.serviceId
+}
+
+// Наружу уходит только безопасный снимок: reason/exitCode/роль/экземпляр.
+// URL, query и текст страницы в уведомление и журнал не попадают.
+function publicGuestCrashNotice(record) {
+  const source = record && typeof record === 'object' ? record : {}
+  return {
+    serviceId: typeof source.serviceId === 'string' ? source.serviceId : '',
+    serviceName: typeof source.serviceName === 'string' ? source.serviceName : '',
+    reason: safeGuestCrashReason(source),
+    exitCode: Number.isSafeInteger(source.exitCode) ? source.exitCode : 0,
+    role: source.role === 'service' || source.role === 'pin' ? source.role : '',
+    instance: typeof source.instance === 'string' ? source.instance : '',
+    webContentsId: Number(source.webContentsId) || 0,
+    failedAt: Number(source.failedAt) || 0,
+    autoRetry: source.autoRetry === true,
+    exhausted: source.exhausted === true,
+    attempt: Number(source.attempt) || 0,
+    maxAttempts: Number(source.maxAttempts) || GUEST_CRASH_AUTO_LIMIT,
+    retryInMs: Number(source.retryInMs) || 0
+  }
+}
+
+function logGuestRenderGone(record) {
+  if (process.env.CHATHUB_DEV_DATA) return
+  try {
+    const service = String(record.serviceId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'unknown'
+    const role = record.role === 'service' || record.role === 'pin' || record.role === 'export' ? record.role : 'unknown'
+    appendLocalLog(OPEN_LOG, '[' + new Date().toISOString() + '] guest-render-process-gone service=' + service + ' role=' + role + ' reason=' + safeGuestCrashReason(record) + ' exitCode=' + (Number.isSafeInteger(record.exitCode) ? record.exitCode : 0) + '\n')
+  } catch {}
+}
+
+function sendGuestCrashNotice(record) {
+  sendServiceNotice({ type: 'render-gone', ...publicGuestCrashNotice(record) })
+}
+
+// После снятия одного баннера renderer не должен потерять остальные активные
+// причины того же сервиса: сначала load-ok очищает запись, затем main повторяет
+// актуальные сбои/прокси.
+function sendCurrentServiceNotices(serviceId) {
+  const serviceName = serviceDisplayName(serviceId)
+  sendServiceNotice({ type: 'load-ok', serviceId, serviceName })
+  let latestFailure = null
+  for (const failure of serviceLoadFailures.values()) {
+    if (!failure || failure.serviceId !== serviceId) continue
+    if (!latestFailure || (Number(failure.failedAt) || 0) >= (Number(latestFailure.failedAt) || 0)) latestFailure = failure
+  }
+  if (latestFailure) sendServiceNotice({ type: 'load-error', ...publicLoadFailure(latestFailure) })
+  for (const record of guestCrashNotices.values()) {
+    if (!record || record.serviceId !== serviceId) continue
+    sendGuestCrashNotice(record)
+  }
+  const proxy = serviceProxyStates.get(serviceId)
+  if (proxy && proxy.proxyFallback === true) {
+    sendServiceNotice({
+      type: 'proxy-fallback',
+      serviceId,
+      serviceName,
+      proxy: proxy.proxy,
+      reason: proxy.reason || 'unreachable'
+    })
+  }
+}
+
+function clearGuestCrashNotices(serviceId, predicate) {
+  let removed = false
+  for (const [key, record] of [...guestCrashNotices]) {
+    if (!record || record.serviceId !== serviceId) continue
+    if (predicate && !predicate(record)) continue
+    guestCrashNotices.delete(key)
+    removed = true
+  }
+  return removed
+}
+
+function resetGuestCrashRecovery(serviceId) {
+  const state = guestCrashRecoveries.get(serviceId)
+  if (!state) return
+  if (state.timer) {
+    try { clearTimeout(state.timer) } catch {}
+    state.timer = null
+  }
+  state.attempts = []
+  state.exhausted = false
+  state.generation += 1
+}
+
+function sendGuestRecoveryCommand(guest, record) {
+  const host = guestHostContents.get(guest)
+  if (!host || host.isDestroyed?.() || !shellContents.has(host) || typeof host.send !== 'function') return false
+  try {
+    host.send('service:recover-view', {
+      type: 'recover-view',
+      serviceId: record.serviceId,
+      webContentsId: record.webContentsId,
+      role: record.role,
+      instance: record.instance,
+      attempt: record.attempt,
+      auto: true
+    })
+    return true
+  } catch { return false }
+}
+
+function scheduleGuestCrashRecovery(guest, record, state, delay) {
+  if (state.timer) {
+    try { clearTimeout(state.timer) } catch {}
+    state.timer = null
+  }
+  state.generation += 1
+  const generation = state.generation
+  state.timer = setTimeout(() => {
+    state.timer = null
+    if (state.exhausted || state.generation !== generation) return
+    if (guestRenderGone.get(record.webContentsId) !== record) return
+    sendGuestRecoveryCommand(guest, record)
+  }, delay)
+}
+
+function handleGuestRenderProcessGone(guest, details) {
+  try {
+    if (!guest || guest.getType?.() !== 'webview') return false
+    const serviceId = guestServiceIdOf(guest)
+    if (!serviceId) return false
+    const meta = guestInstances.get(guest) || {}
+    const role = meta.role === 'service' || meta.role === 'pin' || meta.role === 'export' ? meta.role : ''
+    const instance = typeof meta.instance === 'string' ? meta.instance : ''
+    const record = {
+      serviceId,
+      serviceName: serviceDisplayName(serviceId),
+      role,
+      instance,
+      reason: safeGuestCrashReason(details),
+      exitCode: safeGuestCrashExitCode(details),
+      webContentsId: Number(guest.id) || 0,
+      failedAt: Date.now(),
+      autoRetry: false,
+      exhausted: false,
+      attempt: 0,
+      maxAttempts: GUEST_CRASH_AUTO_LIMIT,
+      retryInMs: 0
+    }
+    guestRenderGone.set(record.webContentsId, record)
+    logGuestRenderGone(record)
+    // Копия выгрузки живёт своим жизненным циклом: её падение не должно
+    // пересоздавать сервисную вкладку или пин.
+    if (role === 'export') return true
+    if (role === 'pin') {
+      guestCrashNotices.set(guestCrashNoticeKey(record), record)
+      sendGuestCrashNotice(record)
+      return true
+    }
+    const state = guestCrashRecoveries.get(serviceId) || { attempts: [], timer: null, exhausted: false, generation: 0 }
+    guestCrashRecoveries.set(serviceId, state)
+    if (state.exhausted) return true
+    const now = Date.now()
+    state.attempts = state.attempts.filter(ts => now - ts < GUEST_CRASH_WINDOW_MS)
+    if (state.attempts.length >= GUEST_CRASH_AUTO_LIMIT) {
+      state.exhausted = true
+      state.generation += 1
+      if (state.timer) {
+        try { clearTimeout(state.timer) } catch {}
+        state.timer = null
+      }
+      record.exhausted = true
+      record.attempt = state.attempts.length
+      guestCrashNotices.set(guestCrashNoticeKey(record), record)
+      sendGuestCrashNotice(record)
+      return true
+    }
+    const attempt = state.attempts.length + 1
+    state.attempts.push(now)
+    const delay = GUEST_CRASH_BACKOFF_MS[Math.min(attempt - 1, GUEST_CRASH_BACKOFF_MS.length - 1)]
+    record.autoRetry = true
+    record.attempt = attempt
+    record.retryInMs = delay
+    guestCrashNotices.set(guestCrashNoticeKey(record), record)
+    sendGuestCrashNotice(record)
+    scheduleGuestCrashRecovery(guest, record, state, delay)
+    return true
+  } catch { return false }
+}
+
+function handleGuestDidFinishLoad(contents) {
+  try {
+    if (!contents || contents.getType?.() !== 'webview') return
+    const serviceId = guestServiceIdOf(contents)
+    if (!serviceId) return
+    const id = Number(contents.id) || 0
+    const meta = guestInstances.get(contents) || {}
+    const role = meta.role === 'service' || meta.role === 'pin' || meta.role === 'export' ? meta.role : ''
+    const instance = typeof meta.instance === 'string' ? meta.instance : ''
+    // Успешная загрузка pin-вьюхи не снимает ошибку другой вьюхи того же
+    // сервиса: чистим только запись этого webContents.
+    const hadFailure = serviceLoadFailures.delete(id)
+    let remaining = null
+    for (const failure of serviceLoadFailures.values()) {
+      if (!failure || failure.serviceId !== serviceId) continue
+      if (!remaining || (Number(failure.failedAt) || 0) >= (Number(remaining.failedAt) || 0)) remaining = failure
+    }
+    let crashRemoved = false
+    if (role === 'service') {
+      resetGuestCrashRecovery(serviceId)
+      for (const [goneId, record] of [...guestRenderGone]) {
+        if (record && record.serviceId === serviceId && record.role !== 'pin') guestRenderGone.delete(goneId)
+      }
+      crashRemoved = clearGuestCrashNotices(serviceId, record => record.role !== 'pin')
+    } else if (role === 'pin') {
+      for (const [goneId, record] of [...guestRenderGone]) {
+        if (!record || record.serviceId !== serviceId) continue
+        if (record.webContentsId === id || (instance && record.instance === instance)) guestRenderGone.delete(goneId)
+      }
+      crashRemoved = clearGuestCrashNotices(serviceId, record => record.role === 'pin' &&
+        (record.webContentsId === id || (instance && record.instance === instance)))
+    } else {
+      const record = guestRenderGone.get(id)
+      if (record && record.serviceId === serviceId) {
+        guestRenderGone.delete(id)
+        crashRemoved = clearGuestCrashNotices(serviceId, item => item.webContentsId === id)
+      }
+    }
+    const hasCrashNotice = [...guestCrashNotices.values()].some(record => record && record.serviceId === serviceId)
+    if (crashRemoved || (hadFailure && hasCrashNotice)) {
+      sendCurrentServiceNotices(serviceId)
+      return
+    }
+    if (!hadFailure) return
+    if (remaining) {
+      sendServiceNotice({ type: 'load-error', ...publicLoadFailure(remaining) })
+      return
+    }
+    // Ошибок сервиса больше нет — снимаем баннер, включая сообщение о
+    // временном fallback на прямое соединение.
+    sendServiceNotice({
+      type: 'load-ok',
+      serviceId,
+      serviceName: serviceDisplayName(serviceId),
+      webContentsId: id
+    })
+  } catch {}
+}
+
 app.on('web-contents-created', (_e, contents) => {
+  // A-09: окно-оболочка и нативные OAuth-popup живут вне service partition.
+  // Ставим им deny-политику до загрузки документа, как и гостевым сессиям.
+  try {
+    if (contents.getType?.() === 'window') installShellPermissionPolicy(contents.session)
+  } catch {}
   contents.on('will-attach-webview', (event, webPreferences, params) => {
     const partition = String(params?.partition || '')
     const service = configuredServiceForPartition(partition)
@@ -3699,15 +4882,51 @@ app.on('web-contents-created', (_e, contents) => {
     webPreferences.allowRunningInsecureContent = false
   })
   contents.on('did-attach-webview', (_event, guest) => {
-    // привязка существует только при единственном точном совпадении сессии
-    // guest с session.fromPartition(service.partition); guests без сессии,
-    // с неоднозначной или несовпадающей сессией остаются без привязки
-    const serviceId = serviceIdForGuestSession(guest)
-    if (serviceId) {
-      guestServiceIds.set(guest, serviceId)
-      guestHostContents.set(guest, contents)
-    }
-  })
+      // привязка существует только при единственном точном совпадении сессии
+      // guest с session.fromPartition(service.partition); guests без сессии,
+      // с неоднозначной или несовпадающей сессией остаются без привязки
+      const serviceId = serviceIdForGuestSession(guest)
+      if (serviceId) {
+        guestServiceIds.set(guest, serviceId)
+        guestHostContents.set(guest, contents)
+        // Смерть renderer гостя не даёт did-fail-load: без этого обработчика
+        // сервисная вьюха остаётся пустой до перезапуска приложения.
+        if (!guestCrashHooked.has(guest)) {
+          guestCrashHooked.add(guest)
+          try {
+            guest.on('render-process-gone', (_goneEvent, details) => {
+              handleGuestRenderProcessGone(guest, details)
+            })
+          } catch {}
+        }
+      }
+    })
+    // Белый экран вместо мессенджера: did-fail-load главного фрейма гостя.
+    // ERR_ABORTED (-3) — штатная отмена навигации (редирект/следующий переход),
+    // а не сбой; подфреймы и чужие webview не трогаем.
+    contents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      try {
+        if (contents.getType?.() !== 'webview') return
+        if (isMainFrame === false) return
+        if (errorCode === -3 || Number(errorCode) === -3 || errorDescription === 'ERR_ABORTED') return
+        const serviceId = guestServiceIdOf(contents)
+        if (!serviceId) return
+        const failure = {
+          serviceId,
+          serviceName: serviceDisplayName(serviceId),
+          errorCode: Number(errorCode) || 0,
+          errorDescription: String(errorDescription || ''),
+          url: String(validatedURL || ''),
+          webContentsId: Number(contents.id) || 0,
+          failedAt: Date.now()
+        }
+        serviceLoadFailures.set(Number(contents.id) || 0, failure)
+        sendServiceNotice({ type: 'load-error', ...publicLoadFailure(failure) })
+      } catch {}
+    })
+    contents.on('did-finish-load', () => {
+      handleGuestDidFinishLoad(contents)
+    })
   contents.on('will-navigate', (event, url, _inPlace, isMainFrame) => {
     if (isMainFrame === false) return
     if (shellContents.has(contents) && contents.getType?.() === 'window') {
@@ -3720,7 +4939,7 @@ app.on('web-contents-created', (_e, contents) => {
     try { event.preventDefault() } catch {}
     try {
       const target = new URL(url)
-      if (target.protocol === 'https:') shell.openExternal(target.toString())
+      if (target.protocol === 'https:') ignoreRejection(shell.openExternal(target.toString()))
     } catch {}
   })
   contents.on('did-start-navigation', (_event, url, _inPlace, isMainFrame) => {
@@ -3765,10 +4984,20 @@ app.on('web-contents-created', (_e, contents) => {
         }
         // открываем в том же webview, отдельное окно не создаём
         logOpen('in-view', url, from)
-        setImmediate(() => { try { contents.loadURL(url) } catch (e) {} })
+        setImmediate(() => { try { ignoreRejection(contents.loadURL(url)) } catch (e) {} })
         return { action: 'deny' }
       }
       if (isAuthUrl(url)) {
+        // Логин-страницы OAuth у гостевых вьюх открываем в ТОМ ЖЕ webview:
+        // отдельное всплывающее окно Electron в части окружений (Hyper-V/WHPX,
+        // программный рендеринг) отрисовывается, но не принимает ввод — войти
+        // в Яндекс/другой сервис из «Избранного» становится невозможно.
+        // Навигация в текущей вьюхе сохраняет сессию того же partition.
+        if (contents.getType?.() === 'webview') {
+          logOpen('in-view-auth', url, from)
+          setImmediate(() => { try { ignoreRejection(contents.loadURL(url)) } catch (e) {} })
+          return { action: 'deny' }
+        }
         logOpen('popup', url, from)
         return {
           action: 'allow',
@@ -3777,7 +5006,7 @@ app.on('web-contents-created', (_e, contents) => {
       }
       if (/^https?:/i.test(url)) {
         logOpen('browser', url, from)
-        shell.openExternal(url)
+        ignoreRejection(shell.openExternal(url))
       } else {
         logOpen('deny', url, from)
       }
@@ -3791,6 +5020,9 @@ app.on('web-contents-created', (_e, contents) => {
 // такие окна не должны существовать вовсе — чат остаётся в webview ChatHub.
 app.on('browser-window-created', (_e, win) => {
   const wc = win.webContents
+  // A-09: native OAuth-popup создаётся вне настроенных partition, поэтому
+  // явно применяем ту же deny-политику к его фактической сессии.
+  try { installShellPermissionPolicy(wc && wc.session) } catch {}
   // An auth window owns its callback for its entire lifetime. Subframes
   // cannot classify (or destroy) the containing native window.
   let authFlow = false
@@ -3868,7 +5100,15 @@ if (!process.env.CHATHUB_DEV_DATA && !app.requestSingleInstanceLock()) {
   })
 
   app.whenReady().then(() => {
-    if (process.env.CHATHUB_DEV_DATA) fs.writeFileSync(path.join(app.getPath('userData'), 'qa-runtime.json'), JSON.stringify({pid: process.pid, appName: app.getName(), userData: app.getPath('userData'), sessionData: app.getPath('sessionData'), appPath: app.getAppPath(), version: app.getVersion(), electron: process.versions.electron, registry: process.env.CHATHUB_MCP_REGISTRY}))
+    if (process.env.CHATHUB_DEV_DATA) {
+      // DEV-диагностика не должна ронять запуск: каталог/диск могут быть
+      // недоступны, а окно и экспорт при этом обязаны подняться.
+      try {
+        fs.writeFileSync(path.join(app.getPath('userData'), 'qa-runtime.json'), JSON.stringify({pid: process.pid, appName: app.getName(), userData: app.getPath('userData'), sessionData: app.getPath('sessionData'), appPath: app.getAppPath(), version: app.getVersion(), electron: process.versions.electron, registry: process.env.CHATHUB_MCP_REGISTRY}))
+      } catch (e) {
+        try { console.error('[startup] qa-runtime write failed') } catch {}
+      }
+    }
     // скрываем штатное меню Electron (File/Edit/View…) — окно полностью наше
     Menu.setApplicationMenu(null)
     // Temporary containment: ALL guest toasts (favorites too) are blocked.
@@ -3880,6 +5120,14 @@ if (!process.env.CHATHUB_DEV_DATA && !app.requestSingleInstanceLock()) {
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
     })
+  }).catch(error => {
+    // Любой сбой стартовой цепочки не должен оставаться unhandled rejection:
+    // фиксируем безопасную причину и показываем ошибку без URL/query.
+    try {
+      const message = error && error.message ? String(error.message).slice(0, 200) : 'unknown'
+      console.error('[startup] initialization failed:', message)
+    } catch {}
+    try { dialog.showErrorBox('ChatHub', 'Не удалось запустить ChatHub. Подробности — в журнале.') } catch {}
   })
 
   app.on('window-all-closed', () => {

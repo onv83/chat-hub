@@ -287,11 +287,12 @@ body.hide-chat-preview.fav-avatar-small .chat-row { padding-top: 4px; padding-bo
    Активная вьюха поверх остальных через z-index. */
 .chat-webview { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 1; }
 .chat-webview.active { opacity: 1; pointer-events: auto; z-index: 2; }
-/* Гейт первого кадра: вьюха скрыта, пока в её документе не применены правила
-   скрытия панели мессенджера. Стоит после .active, чтобы перебить показ равной
-   специфичностью; opacity, а не visibility/display — гость обязан получать
-   кадры, иначе виртуальный список Telegram остаётся пустым. */
-.chat-webview.active.css-pending { opacity: 0; pointer-events: none; }
+/* Гейт первого кадра пин-вьюхи: до успешного __chatHubApplyCss гость показывает
+   панель/список мессенджера, и при открытии чата из «Избранного» они успевают
+   мигнуть. Держим вьюху прозрачной, пока правила не применены (JS снимает
+   css-pending). Только opacity: виртуальный список TG/MAX обязан рендериться,
+   поэтому visibility/display здесь запрещены (см. комментарий выше). */
+.chat-webview.css-pending { opacity: 0 !important; pointer-events: none !important; }
 
 .icon-btn {
   background: none; border: none; color: var(--muted); cursor: pointer;
@@ -407,6 +408,21 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent); }
 /* ошибка записи не исчезает сама: показываем её рамкой и оставляем на экране */
 #toast.toast-error { border-color: #da373c; box-shadow: 0 0 0 1px rgba(218, 55, 60, .45); }
 
+/* Постоянное уведомление оболочки о сбое загрузки сервиса / fallback прокси.
+   Не модальное: не перекрывает работу и не требует перезапуска. */
+#service-notices {
+  flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 12px 0; background: var(--bg);
+}
+#service-notices.hidden { display: none; }
+.service-notice {
+  display: flex; align-items: center; gap: 12px;
+  background: #3a2426; color: #ffd7d7; border: 1px solid #da373c;
+  border-radius: 8px; padding: 8px 12px;
+}
+.service-notice-text { flex: 1; min-width: 0; }
+.service-notice-retry { flex: 0 0 auto; border-color: #da373c; color: #fff; }
+
 /* ---------- ВИД: панель слева (как в Ferdium) ---------- */
 .tab-icon { display: none; }
 body.tab-icons:not(.layout-sidebar) .tab-icon {
@@ -505,6 +521,23 @@ body.theme-light { color-scheme: light; }
 }
 .mcp-card-title { margin: 0; font-size: 13.5px; font-weight: 600; color: var(--text); }
 .mcp-status { font-size: 12px; color: var(--muted); }
+.mcp-status-ok { color: #2e7d32; font-weight: 600; }
+.mcp-status-warn { color: #a86200; font-weight: 600; }
+.mcp-status-err { color: #c62828; font-weight: 600; }
+.mcp-status-off { color: var(--muted); }
+.mcp-card-hint { margin: 6px 0 0; font-size: 11.5px; line-height: 1.35; color: var(--muted); }
+/* Диалог токена: те же классы, что у комментария к чату, плюс свои детали. */
+.connector-token-dialog { width: min(560px, calc(100vw - 32px)); }
+.connector-token-steps { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.connector-token-steps li { margin: 3px 0; }
+.connector-token-steps code { background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 1px 5px; font-size: 11.5px; }
+.connector-token-field { display: flex; gap: 8px; align-items: center; }
+.connector-token-field input { flex: 1; min-width: 0; }
+.connector-token-status { min-height: 16px; font-size: 12px; line-height: 1.35; }
+.connector-token-status-ok { color: #2e7d32; font-weight: 600; }
+.connector-token-status-err { color: #c62828; }
+.connector-token-note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.35; }
+.connector-token-clear { margin-right: auto; }
 .mcp-card[data-mcp-card="ydx"] .mcp-status { font-style: italic; }
 .mcp-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .mcp-actions .btn { padding: 4px 9px; font-size: 12px; }

@@ -161,6 +161,8 @@ before(async () => {
     function localSelfcheck() { return [] }
     function fmtRowTime() { return '12:34' }
     function ensurePinView(p) { return state.pinViews[p.id] ||= Object.assign(document.createElement('div'), { executeJavaScript() {} }) }
+    function pinFirstFrameGateNeeded() { return false }
+    function pinFirstFrameConfirmed() { return true }
     function destroyPinView(id) { delete state.pinViews[id] }
     ${functions}
     var __schedulerCounts = { poll:0, job:0, service:0, export:0, probe:0 };

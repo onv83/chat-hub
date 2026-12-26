@@ -318,7 +318,7 @@ const JOURNAL_FUNCS = ['serviceSessionLogStore', 'serviceSessionEntries', 'servi
 // до передачи списка и после ответа экстрактора.
 const DOCUMENT_FUNCS = ['configuredServiceOf', 'serviceOriginOf', 'isUrlOnServiceOrigin',
   'guestDocumentUrl', 'guestDocumentKind', 'guestSessionMatches', 'guestDocumentState',
-  'guestDocumentUnchanged', 'trackGuestDocumentGeneration', 'guestLoginHost',
+  'guestDocumentUnchanged', 'guestDocumentUrlKey', 'guestDocumentUrlMatchesPin', 'tgChatHash', 'trackGuestDocumentGeneration', 'guestLoginHost',
   'probeGuestLoginState']
 
 function journalState() {

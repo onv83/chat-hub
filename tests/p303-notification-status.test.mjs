@@ -98,8 +98,6 @@ test('P3-03: портативная поставка не объявляет д�
   assert.ok(!files.some(name => name.startsWith('notification-')), 'нет неподключённых модулей доставки')
   const local = new Set([...MAIN.matchAll(/require\('\.\/([^']+)'\)/g)].map(match => match[1]))
   for (const request of local) {
-    // qa-tg-scope.cjs — только DEV-ветка, вне портативной сборки.
-    if (request === 'qa-tg-scope.cjs') continue
     const entry = request.split('/')[0]
     assert.ok(files.includes(entry) || files.includes(entry + '.js'), `main.js требует ${request}, но поставка его не содержит`)
   }

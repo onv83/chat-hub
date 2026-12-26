@@ -97,6 +97,8 @@ test('active highlight: real dark/light CSS preserves selection through hover an
       function localSelfcheck() { return [] }
       function fmtRowTime() { return '12:34' }
       function ensurePinView(p) { return state.pinViews[p.id] ||= Object.assign(document.createElement('div'), { executeJavaScript() {} }) }
+      function pinFirstFrameGateNeeded() { return false }
+      function pinFirstFrameConfirmed() { return true }
       function destroyPinView(id) { delete state.pinViews[id] }
       ${functions}
       renderChatList();

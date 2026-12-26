@@ -57,7 +57,7 @@ function fixture(t, savedConfig) {
       on,
       requestSingleInstanceLock: () => true,
       setAppUserModelId() {},
-      whenReady: () => ({ then(fn) { ready = fn } })
+      whenReady: () => ({ then(fn) { ready = fn; return { catch() {} } } })
     },
     BrowserWindow: FakeWindow,
     ipcMain: { handle() {} },
@@ -72,7 +72,7 @@ function fixture(t, savedConfig) {
     dialog: { showErrorBox() {}, showMessageBox: async () => ({ response: 1 }) }
   }
   const context = vm.createContext({
-    require(name) { return name === 'electron' ? electron : name === 'child_process' ? childProcessStub : name === './guest-notification-policy' ? require('../guest-notification-policy') : require(name) },
+    require(name) { return name === 'electron' ? electron : name === 'child_process' ? childProcessStub : name === './guest-notification-policy' ? require('../guest-notification-policy') : name === './service-proxy' ? require('../service-proxy') : require(name) },
     process: { env: {}, pid: process.pid, platform: process.platform, resourcesPath: '', execPath: '' },
     __dirname: root,
     console,
@@ -81,7 +81,7 @@ function fixture(t, savedConfig) {
     clearTimeout,
     setImmediate
   })
-  vm.runInContext(source, context)
+  vm.runInContext(source, context, { filename: path.join(root, 'main.js') })
   ready()
   return { Contents, emit, shell: windows[0].webContents, sessions }
 }

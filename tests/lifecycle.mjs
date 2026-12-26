@@ -25,6 +25,10 @@ function context(names, extra = {}) {
     // Функция могла переехать в core — тогда её даёт загрузчик выше.
     assert.equal(typeof ctx[name], 'function', 'функция не найдена: ' + name)
   }
+  for (const helper of ['maxPathnameOf', 'maxRemoteTitleFor', 'maxEffectiveName']) {
+    if (typeof ctx[helper] === 'function') continue
+    try { vm.runInContext(fn(helper), ctx) } catch (e) {}
+  }
   return ctx
 }
 function clock() {
@@ -177,6 +181,7 @@ function watchdogContext(pinBackgroundActive = false) {
   const ctx = context(['ensurePinView', 'destroyPinView', 'enqueueLoad', 'pumpPreload', 'insertPreloadJob',
     'preloadStatsState', 'preloadReasonStats', 'recordPreloadWait', 'preloadQueueStats',
     'createHubWebview', 'nextHubViewInstance', 'registerHubWebviewInstance', 'destroyHubWebview', 'muteMessengerAudio',
+    'clearLatePreloadFailure', 'clearPreloadRequest', 'armLatePreloadFailure', 'navigateLoadedView',
     'cssProbeEntry', 'cssProbeDue', 'cssProbeRetryDelay', 'cssProbeFailed', 'cssProbeSweep', 'ensureCssProbe'], {
     ...time, state,
     eventFastpathAttach() {}, eventFastpathDisarm() {},
@@ -189,7 +194,12 @@ function watchdogContext(pinBackgroundActive = false) {
         return new Promise((resolve, reject) => pending.push({ resolve: value => { physical--; resolve(value) }, reject: () => { physical--; reject(new Error('synthetic guest failure')) } }))
       }
     }) },
-    applyColumnTweaks: (...args) => repairs.push(args), captureSvcIcon() {}
+    applyColumnTweaks: (...args) => repairs.push(args), captureSvcIcon() {},
+    // Гейт css-pending 0.5.7 в этом стенде не проверяется (см. panelflash);
+    // ensurePinView не должен зависеть от реальных CSS-правил.
+    pinFirstFrameGateNeeded() { return false },
+    holdPinFirstFrame() {},
+    releasePinFirstFrame() {}
   })
   for (const line of source.match(/^const CSS_PROBE_[A-Z_]+ = .*$/gm) || []) vm.runInContext(line, ctx)
   vm.runInContext(source.match(/^const cssProbeController = .*$/m)[0], ctx)
@@ -308,7 +318,8 @@ function queueContext() {
   const time = clock()
   const state = { pinViews: {}, lastUsed: {} }
   const ctx = context(['enqueueLoad', 'pumpPreload', 'insertPreloadJob', 'preloadStatsState', 'preloadReasonStats',
-    'recordPreloadWait', 'preloadQueueStats', 'destroyPinView', 'trimPinViews', 'destroyHubWebview'], { ...time, state, eventFastpathDisarm() {} })
+    'recordPreloadWait', 'preloadQueueStats', 'destroyPinView', 'trimPinViews', 'destroyHubWebview',
+    'clearLatePreloadFailure', 'clearPreloadRequest', 'armLatePreloadFailure', 'navigateLoadedView'], { ...time, state, eventFastpathDisarm() {} })
   vm.runInContext(source.match(/^function maxLiveViews\(\).*$/m)[0], ctx)
   // Состояние очереди — объявления из реального renderer.js.
   vm.runInContext(queueStateSource(), ctx)
@@ -343,16 +354,22 @@ test('lifecycle: destroying active load immediately releases queue; stale callba
   assert.equal(q.time.timers.size, 0)
   assert.equal(q.queued(), 0)
 })
-test('lifecycle: timed out load removes listener and late readiness cannot skip next', () => {
+test('lifecycle: timed out load removes ready listener, keeps late failure and allows retry', () => {
   const q = queueContext(), a = q.add('a'), b = q.add('b'), c = q.add('c')
   const late = [...a.listeners.get('dom-ready').keys()][0]
   q.time.tick()
-  assert.equal(a.listenerCount(), 0)
+  assert.equal(a.listeners.get('dom-ready')?.size || 0, 0)
+  assert.equal(a.listenerCount(), 1, 'живёт только обработчик позднего отказа')
+  assert.equal(a.dataset.loadedSrc, undefined, 'таймаут не оставляет ложный loadedSrc')
   assert.ok(b.attributes.src)
   late(); assert.equal(c.attributes.src, undefined)
   b.emit('dom-ready'); c.emit('dom-ready')
   assert.equal(q.time.timers.size, 0)
   assert.equal(q.busy(), false)
+  // Явный повтор того же URL после таймаута снова запускает загрузку.
+  q.ctx.enqueueLoad(a, 'https://synthetic.invalid/a')
+  assert.equal(a.attributes.src, 'https://synthetic.invalid/a')
+  assert.equal(a.dataset.loadedSrc, 'https://synthetic.invalid/a')
 })
 test('lifecycle: removal of queued view preserves active load and queue order', () => {
   const q = queueContext(), a = q.add('a'), b = q.add('b'), c = q.add('c')

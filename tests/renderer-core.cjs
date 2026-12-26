@@ -15,7 +15,7 @@ const vm = require('node:vm')
 
 const ROOT = path.resolve(__dirname, '..')
 const CORE_DIR = path.join(ROOT, 'renderer-core')
-const CORE_FILES = Object.freeze(['message-limit.js', 'report-verdict.js', 'favorites.js', 'scheduler.js', 'webview-lifecycle.js'])
+const CORE_FILES = Object.freeze(['message-limit.js', 'report-verdict.js', 'favorites.js', 'scheduler.js', 'webview-lifecycle.js', 'connector-token.js'])
 // P2-16: гостевые экстракторы и их статические помощники вынесены из
 // renderer.js. Стенды, которые вырезают функции по имени из текста, читают
 // реальный core-файл; index.html подключает его до renderer.js в том же
@@ -64,7 +64,10 @@ function rendererSourceWithGuests(rendererPath = path.join(ROOT, 'renderer.js'))
 }
 
 function loadRendererCore(ctx, names = CORE_FILES) {
-  for (const name of names) vm.runInContext(coreSource(name), ctx)
+  for (const name of names) {
+    const file = path.join(CORE_DIR, name)
+    vm.runInContext(coreSource(name), ctx, { filename: file })
+  }
 }
 
 // Состояние очереди предзагрузки остаётся в renderer.js: это общие лексические

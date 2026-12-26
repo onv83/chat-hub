@@ -44,7 +44,7 @@ function fixture(t, initial) {
   const electron = {
     app: { commandLine: { appendSwitch() {} }, getPath: () => dir,
       on(n, fn) { events.set(n, [...(events.get(n) || []), fn]) },
-      requestSingleInstanceLock: () => true, setAppUserModelId() {}, whenReady: () => ({ then(fn) { ready = fn } }) },
+      requestSingleInstanceLock: () => true, setAppUserModelId() {}, whenReady: () => ({ then(fn) { ready = fn; return { catch() {} } } }) },
     ipcMain: { handle: (n, fn) => handlers.set(n, fn) }, nativeTheme: {},
     dialog: { showErrorBox() {} }, BrowserWindow: FakeWindow, Menu: { setApplicationMenu() {} },
     session: { defaultSession, fromPartition }
@@ -55,12 +55,13 @@ function fixture(t, initial) {
     process: { env: {}, pid: process.pid, platform: process.platform }, __dirname: root,
     console, setTimeout, clearTimeout, setImmediate, URL
   })
-  vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), ctx)
+  vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), ctx, { filename: path.join(root, 'main.js') })
   // P3-01: isShellSender проверяет членство в коллекции shell-окон: фикстура
   // регистрирует свой webContents так же, как это делает createWindow.
   vm.runInContext('shellContents', ctx).add(shellSender)
   ready()
   return { sessions, steps, defaultSession, unrelated, fromPartition, imports,
+    emitApp: (name, ...args) => { for (const fn of events.get(name) || []) fn(...args) },
     get: () => handlers.get('config:get')({ sender: shellSender, senderFrame: shellFrame }), save: cfg => handlers.get('config:save')({ sender: shellSender, senderFrame: shellFrame }, structuredClone(cfg)) }
 }
 function assertDenied(ses, permission) {
@@ -92,12 +93,40 @@ test('startup clears the Windows taskbar overlay on the application window', t =
   assert.deepEqual(f.steps[overlay], ['overlay', null, ''])
   assert.ok(window >= 0 && overlay > window)
 })
-test('policy remains local to configured service sessions, not default/unrelated sessions', t => {
+test('A-09: defaultSession защищена, а посторонние partition по-прежнему не получают политику', t => {
   const f = fixture(t)
-  for (const ses of [f.defaultSession, f.unrelated, f.fromPartition('persist:later-unrelated')]) {
+  assertDenied(f.defaultSession, 'notifications')
+  for (const ses of [f.unrelated, f.fromPartition('persist:later-unrelated')]) {
     assert.equal(ses.request, undefined)
     assert.equal(ses.check, undefined)
   }
+})
+
+test('A-09: нативные окна и webContents OAuth-popup получают deny-permission handlers', t => {
+  const f = fixture(t)
+  const nativeSession = f.fromPartition('persist:oauth-native')
+  const nativeListeners = new Map()
+  const nativeWc = {
+    session: nativeSession,
+    getURL: () => 'about:blank',
+    on(name, fn) { nativeListeners.set(name, [...(nativeListeners.get(name) || []), fn]) },
+    once() {},
+    setWindowOpenHandler() {}
+  }
+  f.emitApp('browser-window-created', {}, { webContents: nativeWc, destroy() {} })
+  assertDenied(nativeSession, 'media')
+
+  const webContentsSession = f.fromPartition('persist:oauth-webcontents')
+  const wc = {
+    session: webContentsSession,
+    getType: () => 'window',
+    getURL: () => 'about:blank',
+    on() {},
+    once() {},
+    setWindowOpenHandler() {}
+  }
+  f.emitApp('web-contents-created', {}, wc)
+  assertDenied(webContentsSession, 'geolocation')
 })
 test('guest service sessions deny every browser permission by default', t => {
   const f = fixture(t), ses = f.sessions.get('persist:mm')

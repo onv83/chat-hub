@@ -16,6 +16,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const { isSecretEnvName } = require('./connector-schema')
+const { isWindows, p } = require('./platform-path')
 
 const TRUST_SCHEME = 'sha256-v1'
 const HASH_CHUNK_BYTES = 1024 * 1024
@@ -33,7 +34,8 @@ function makeError(code, message) {
 }
 
 function normalizeCommand(value) {
-  return path.win32.resolve(String(value === undefined || value === null ? '' : value)).toLowerCase()
+  const resolved = p.resolve(String(value === undefined || value === null ? '' : value))
+  return isWindows ? resolved.toLowerCase() : resolved
 }
 
 // Секретные ключи не входят в привязку: токен добавляется в env клиента уже
@@ -92,15 +94,17 @@ function hashFile(filePath, deps = {}) {
   }
 }
 
-// Каталог пакета для стандартной раскладки '<pkg>/.venv/Scripts/<exe>'.
-// Для произвольного exe пакет не угадываем: доверие остаётся на самом файле.
+// Каталог пакета для стандартной раскладки '<pkg>/.venv/Scripts/<exe>' (Windows)
+// либо '<pkg>/.venv/bin/<exe>' (Linux). Для произвольного exe пакет не угадываем:
+// доверие остаётся на самом файле.
 function packageRootOf(command) {
   if (typeof command !== 'string' || command.trim() === '') return null
-  const scripts = path.win32.dirname(path.win32.resolve(command))
-  if (path.win32.basename(scripts).toLowerCase() !== 'scripts') return null
-  const venv = path.win32.dirname(scripts)
-  if (path.win32.basename(venv).toLowerCase() !== '.venv') return null
-  return path.win32.dirname(venv)
+  const scripts = p.dirname(p.resolve(command))
+  if (!isWindows && p.basename(scripts).toLowerCase() !== 'bin') return null
+  if (isWindows && p.basename(scripts).toLowerCase() !== 'scripts') return null
+  const venv = p.dirname(scripts)
+  if (p.basename(venv).toLowerCase() !== '.venv') return null
+  return p.dirname(venv)
 }
 
 function walkPackage(root) {
@@ -118,7 +122,7 @@ function walkPackage(root) {
     }
     for (const entry of entries) {
       const relative = current.rel ? `${current.rel}/${entry.name}` : entry.name
-      const absolute = path.win32.join(current.dir, entry.name)
+      const absolute = p.join(current.dir, entry.name)
       if (entry.isSymbolicLink()) {
         let target = ''
         try { target = String(fsImpl.readlinkSync(absolute)) } catch {}
@@ -177,7 +181,7 @@ function cachedHashFile(filePath, deps) {
     return hashFile(filePath, deps)
   }
   if (!stat.isFile()) return hashFile(filePath, deps)
-  const key = path.win32.resolve(filePath).toLowerCase()
+  const key = normalizeCommand(filePath)
   const hit = digestCache.get(key)
   if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) {
     return { sha256: hit.sha256, bytes: hit.bytes }
@@ -286,6 +290,45 @@ function validateTrustRecord(value) {
 
 // Проверка перед запуском: отпечаток файла + привязка записи.
 // Возвращает { ok, code?, message? }; никогда не бросает.
+// Реестр v1 не содержит отпечатка trust. Это НЕ разрешение на запуск: такая
+// запись остаётся недоверенной во всех runtime-путях. Единственный способ
+// вернуть её в работу — явная одноразовая миграция: вызвать
+// migrateLegacyTrustEntry(..., { confirm: true }) и сохранить возвращённую
+// запись. После появления trust повторная миграция невозможна.
+function isLegacyTrustEntry(entry) {
+  return !!entry && typeof entry === 'object' && entry.trust === undefined
+}
+
+// Явная одноразовая миграция legacy-записи. Без confirm:true не делает ничего;
+// при уже существующем trust отказывает, поэтому второй раз «смигрировать»
+// подменённую запись нельзя. Возвращает новую запись, исходную не мутирует.
+function migrateLegacyTrustEntry(entry, service, options = {}) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return { ok: false, code: 'CONNECTOR_UNTRUSTED', message: 'запись коннектора отсутствует или имеет неверный формат' }
+  }
+  if (entry.trust !== undefined) {
+    return { ok: false, code: 'CONNECTOR_TRUST_PRESENT', message: 'запись уже содержит trust: повторная миграция запрещена' }
+  }
+  if (options.confirm !== true) {
+    return { ok: false, code: 'CONNECTOR_TRUST_MIGRATION_REQUIRED', message: 'требуется явное подтверждение одноразовой миграции доверия' }
+  }
+  try {
+    const trust = buildTrustRecord(entry, {
+      service,
+      now: options.now,
+      signature: options.signature,
+      cache: options.cache === true
+    })
+    return { ok: true, entry: { ...entry, trust }, trust }
+  } catch (error) {
+    return {
+      ok: false,
+      code: error && error.code ? error.code : 'CONNECTOR_TRUST_UNVERIFIABLE',
+      message: error && error.message ? error.message : 'не удалось зафиксировать доверие при миграции'
+    }
+  }
+}
+
 function verifyEntryTrust(entry, service, options = {}) {
   let trust
   try {
@@ -369,5 +412,8 @@ module.exports = {
   buildTrustRecord,
   hashFile,
   validateTrustRecord,
-  verifyEntryTrust
+  verifyEntryTrust,
+  isLegacyTrustEntry,
+  migrateLegacyTrustEntry,
+  migrateLegacyTrust: migrateLegacyTrustEntry
 }

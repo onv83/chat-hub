@@ -492,6 +492,7 @@ test('статический код гостя собирается один р�
   assert.equal(env.scripts.length, 3, 'гостевой вызов на каждый опрос')
   assert.equal(stats.guestScriptBuilds, 1, 'текст функций собран один раз')
   assert.equal(stats.guestScriptReuses, 2, 'дальше только параметры')
+  assert.equal(env.state.guestStaticScripts.size, 1, 'одна актуальная запись на вьюху')
 
   // Статическая часть у всех вызовов одна и та же, различаются только параметры.
   const staticOf = script => script.slice(0, script.indexOf('return (', script.indexOf('const __chatHubYdxAuthScreen')))
@@ -504,4 +505,5 @@ test('статический код гостя собирается один р�
   env.ctx.unreadViewState(env.view).epoch += 1
   await env.ctx.pollUnreadService(svc, env.job())
   assert.equal(env.ctx.listPerfStats().guestScriptBuilds, 2, 'смена документа сбрасывает кэш')
+  assert.equal(env.state.guestStaticScripts.size, 1, 'запись старого поколения заменена, а не накоплена')
 })

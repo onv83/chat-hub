@@ -233,6 +233,32 @@ test('MM: неподтверждённый интервал дробится и 
   for (const call of rangeCalls) assert.ok(call.args.after >= '2026-12-09')
 })
 
+// Детерминированные часы для бюджетных проверок: время двигается только
+// явно, таймеры срабатывают при advance. Реальный планировщик не участвует.
+function fakeClock() {
+  let now = 0
+  let sequence = 0
+  const timers = new Map()
+  function runDue() {
+    const due = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)
+    for (const [id, timer] of due) {
+      if (timer.at > now) break
+      timers.delete(id)
+      timer.fn()
+    }
+  }
+  return {
+    now: () => now,
+    setTimeout(fn, ms) {
+      const id = ++sequence
+      timers.set(id, { fn, at: now + Math.max(0, Number(ms) || 0) })
+      return id
+    },
+    clearTimeout(id) { timers.delete(id) },
+    advance(ms) { now += ms; runDue() }
+  }
+}
+
 function adapterContext(posts, options = {}) {
   const { handler, calls } = mmConnector(posts, options)
   const windowStartMs = options.windowStartMs === undefined ? WINDOW_START_MS : options.windowStartMs
@@ -240,17 +266,17 @@ function adapterContext(posts, options = {}) {
     scope: 'all_history',
     cutoffMs: CUTOFF_MS,
     runId: 'mm-history-budget',
+    // Фиксируем календарные часы: обход диапазона не должен зависеть от даты
+    // запуска теста.
+    now: new Date(CUTOFF_MS),
     chatMessageLimit: options.chatMessageLimit === undefined ? 1000 : options.chatMessageLimit,
     windowStartMs,
     timezone: 'UTC',
     tools: MM_TOOLS,
     ...(options.resourceLimits ? { resourceLimits: options.resourceLimits } : {}),
+    ...(options.clock ? { clock: options.clock } : {}),
     async request(tool, args) {
-      const payload = handler(tool, args)
-      if (options.slowRangeMs && tool === 'mmchat_history_range') {
-        await new Promise(resolve => setTimeout(resolve, options.slowRangeMs))
-      }
-      return payload
+      return handler(tool, args)
     }
   }
   return { ctx, calls }
@@ -293,10 +319,19 @@ test('MM: исчерпанный бюджет байтов — partial с RESOUR
 
 test('MM: исчерпанный бюджет времени — partial с RESOURCE_TIME_LIMIT', async t => {
   const posts = historyPosts(600, WINDOW_START_MS + 30 * 60 * 1000, CUTOFF_MS - 60 * 1000)
+  // Раньше здесь были реальные 120 мс сна и deadline 40 мс: на загруженном
+  // планировщике первый запрос мог занять весь бюджет, и calls.length становился
+  // 1 вместо 2. Теперь время двигают фейковые часы внутри запроса диапазона.
+  const clock = fakeClock()
   const { ctx, calls } = adapterContext(posts, {
-    slowRangeMs: 120,
+    clock,
     resourceLimits: { maxMessages: 1000, maxPages: 100, maxBytes: 8 * 1024 * 1024, timeoutMs: 500, deadlineMs: 40 }
   })
+  const request = ctx.request
+  ctx.request = async (tool, args) => {
+    if (tool === 'mmchat_history_range') clock.advance(1000)
+    return request(tool, args)
+  }
   const result = await mm({ service: 'mm', chatId: CHAT_ID, title: TITLE }, ctx)
 
   assert.equal(calls.length, 2, 'после истечения бюджета времени новых запросов нет')

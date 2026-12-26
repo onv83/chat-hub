@@ -10,6 +10,14 @@ function load(ctx, name) {
   if (start < 0) return
   const end = source.slice(start + 1).search(/\n(?:async )?function /)
   vm.runInContext(source.slice(start, end < 0 ? undefined : start + end + 1), ctx)
+  // MAX identity helpers are production globals used by polling/event slices.
+  for (const helper of ['maxPathnameOf', 'maxRemoteTitleFor', 'maxEffectiveName']) {
+    if (typeof ctx[helper] === 'function') continue
+    const hs = source.search(new RegExp('(?:async )?function ' + helper + '\\('))
+    if (hs < 0) continue
+    const he = source.slice(hs + 1).search(/\n(?:async )?function /)
+    vm.runInContext(source.slice(hs, he < 0 ? undefined : hs + 1 + he), ctx)
+  }
 }
 function fixture(service, { windows = 3, realTime = false, interrupt = '', hungAvatar = false } = {}) {
   let now = 100000, waits = 0, focused = false, top = 0

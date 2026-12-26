@@ -1,0 +1,112 @@
+[project]
+name = "astra-mattermost-dc-mcp"
+version = "0.1.0"
+description = "Read-first MCP server for Mattermost 10.11 (im.astralinux.ru) — channels, threads, unreads, day summary, search; write off by default"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "astra-mattermost-dc-mcp contributors" }
+]
+keywords = [
+    "mcp",
+    "mattermost",
+    "mattermost-data-center",
+    "chat",
+    "rest",
+    "ai-tools",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+# Exact pins (no ^/~/*); uv.lock committed. Baseline aligned with the companion Astra MCP servers.
+# `keyring` is the one addition over the companion servers: this server stores the Mattermost
+# session/PAT token in the OS keychain instead of an env var (SSO-only instance, no env-PAT).
+dependencies = [
+    "mcp==1.27.1",
+    "pydantic==2.13.4",
+    "httpx==0.28.1",
+    "python-json-logger==4.1.0",
+    "keyring==25.6.0",
+    "tzdata>=2026.6",
+]
+
+[project.scripts]
+# One console script. No subcommand (or `serve`) runs the MCP server over stdio — this is what the
+# MCP client launches. `login` / `logout` / `status` are the human-run credential commands.
+astra-mattermost-mcp = "astra_mattermost_dc_mcp.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest==9.0.3",
+    "pytest-mock==3.15.1",
+    "ruff==0.15.13",
+    "mypy==2.1.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/astra_mattermost_dc_mcp"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",     # pycodestyle, pyflakes
+    "I",                # isort
+    "B",                # flake8-bugbear
+    "UP",               # pyupgrade
+    "SIM",              # flake8-simplify
+    "RUF",              # ruff-specific
+]
+# This tool addresses a RUSSIAN Mattermost: channel/person names in strings and docstrings are
+# legitimately Cyrillic, so the ambiguous-unicode checks are pure false positives here.
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+# `ruff format` owns CODE width at line-length=100 (above). E501 then only needs to catch prose the
+# formatter can't reflow (docstrings, long string literals) — give it a small margin so those don't
+# nag while code stays formatted at 100. (Recommended ruff split: formatter width vs. E501 ceiling.)
+[tool.ruff.lint.pycodestyle]
+max-line-length = 120
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+# FastMCP decorators have dynamic types mypy can't always infer.
+disable_error_code = ["misc"]
+
+[[tool.mypy.overrides]]
+module = [
+    "keyring.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+addopts = "-q --strict-markers"
+
+[tool.uv]
+# Security floors for the mcp SDK's transitive HTTP/OAuth stack (starlette / python-multipart /
+# pyjwt) — code paths this stdio-only server never executes, but keep them patched. uv.lock pins the
+# exact resolved versions. Revisit when bumping mcp (a newer SDK may carry these floors itself).
+constraint-dependencies = [
+    "starlette>=1.3.1",
+    "python-multipart>=0.0.31",
+    "pyjwt>=2.13.0",
+    "cryptography>=48.0.1",
+    "pydantic-settings>=2.14.2",
+]

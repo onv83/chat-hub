@@ -79,6 +79,9 @@ function buildReport({ exportedAt, files, chats, errors, notes, requiredNotes } 
     ...(file && file.readback ? { readback: file.readback } : {}),
     ...(file && file.marker ? { marker: file.marker } : {}),
     ...(file && file.integrity && normalizeIntegrity(file.integrity) ? { integrity: normalizeIntegrity(file.integrity) } : {}),
+    // depth_days шапки фактически записанного файла: карточка чата берёт
+    // глубину отсюда, а не из текущих настроек.
+    ...(file && Number.isInteger(file.depthDays) && file.depthDays >= 1 && file.depthDays <= 30 ? { depthDays: file.depthDays } : {}),
     ...(file && file.sha256 ? { sha256: file.sha256 } : {})
   }))
 
@@ -121,6 +124,10 @@ function buildReport({ exportedAt, files, chats, errors, notes, requiredNotes } 
         }
       }
       entry.complete = chat.complete === true
+      // Покрытие запрошенного окна может быть доказано даже при
+      // acquisition=limited: лимит отрезал только сообщения вне окна.
+      if (chat.windowCovered === true) entry.windowCovered = true
+      if (chat.windowComplete === true) entry.windowComplete = true
     }
     if (chat && chat.title !== undefined) {
       entry.title = String(chat.title).replace(/[\x00-\x1F\x7F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
@@ -183,6 +190,7 @@ function buildReport({ exportedAt, files, chats, errors, notes, requiredNotes } 
     undated: chat.undated,
     ...(chat.attempts !== undefined ? { attempts: chat.attempts } : {}),
     ...(chat.note !== undefined ? { note: chat.note } : {}),
+    ...(Number.isInteger(chat.depthDays) ? { depthDays: chat.depthDays } : {}),
     ...(chat.integrity ? { integrity: chat.integrity } : {})
   }))
 

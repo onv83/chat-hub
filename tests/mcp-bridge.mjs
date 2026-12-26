@@ -619,6 +619,66 @@ test('runExport: manifest без exportDir даёт MANIFEST_INVALID', async () 
   }
 })
 
+test('A-01: MM-токен из env моста доходит до pre-created и пересозданного клиента', async t => {
+  const { main } = bridge('main')
+  const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
+  const dir = tempDir(t, 'mcp-bridge-mm-token-')
+  const out = tempDir(t, 'mcp-bridge-mm-token-out-')
+  const token = 'synthetic-mm-runtime-token'
+  const entry = {
+    mode: 'existing',
+    command: process.execPath,
+    args: [fixture],
+    env: { FAKE_PAYLOAD_FILE: mmPayloadFile(dir) },
+    tools: ['mmchat_whoami', 'mmchat_read_channel']
+  }
+  const manifestPath = writeJson(path.join(dir, 'manifest.json'), manifest(out, [chat()], {
+    schemaVersion: 2,
+    scope: 'all_history',
+    cutoffMs: FIXTURE_NOW.getTime(),
+    runId: 'mm-token-run',
+    depthDays: 1
+  }))
+  const seen = []
+  let clients = 0
+  const previous = process.env.CHATHUB_MM_TOKEN
+  process.env.CHATHUB_MM_TOKEN = token
+  try {
+    await main(['--manifest', manifestPath, '--out', out], {
+      registry: { version: 1, connectors: { mm: entry } },
+      adapters,
+      createClient: options => {
+        seen.push(options)
+        clients += 1
+        if (clients === 1) {
+          return {
+            request: async () => { throw Object.assign(new Error('synthetic transport failure'), { code: 'CONNECTOR_EXIT' }) },
+            close: async () => {},
+            redact: text => String(text)
+          }
+        }
+        return {
+          request: async (_method, params) => ({
+            structuredContent: params && params.name === 'mmchat_whoami' ? { timezone: 'UTC' } : { posts: [], count: 0 },
+            content: []
+          }),
+          close: async () => {},
+          redact: text => String(text)
+        }
+      },
+      stdout: { write() {} }
+    })
+  } finally {
+    if (previous === undefined) delete process.env.CHATHUB_MM_TOKEN
+    else process.env.CHATHUB_MM_TOKEN = previous
+  }
+  assert.equal(clients >= 2, true, 'транспортный сбой пересоздал клиента')
+  assert.equal(seen.length >= 2, true)
+  for (const options of seen) {
+    assert.equal(options.env.MMCHAT_TOKEN, token, 'каждый клиент получил runtime-токен')
+  }
+})
+
 test('CLI: без реестра печатает один JSON и выходит с кодом 1', t => {
   const dir = tempDir(t)
   const out = tempDir(t, 'mcp-bridge-out-')
@@ -970,7 +1030,11 @@ test('CLI --probe: один JSON в stdout, tools из tools/list, whoami выз
   const { loadRegistry } = bridge('registry')
   const { main } = bridge('main')
   const dir = tempDir(t)
-  const file = probeRegistry(dir, 'mm', probeConnectorEntry({ env: { FAKE_TOOLS: 'mmchat_whoami' } }))
+  const whoami = path.join(dir, 'whoami.json')
+  fs.writeFileSync(whoami, JSON.stringify({ user: 'tester', email: 'secret@example.test' }))
+  const file = probeRegistry(dir, 'mm', probeConnectorEntry({
+    env: { FAKE_TOOLS: 'mmchat_whoami', FAKE_PAYLOAD_FILE: whoami }
+  }))
   const registry = loadRegistry(file, allowedRoots(), TEST_REGISTRY_OPTIONS)
   const output = captureStream()
   const payload = await main(['--probe', 'mm'], { registry, stdout: output })
@@ -982,7 +1046,9 @@ test('CLI --probe: один JSON в stdout, tools из tools/list, whoami выз
   assert.equal(payload.ok, true)
   assert.equal(payload.service, 'mm')
   assert.deepEqual(payload.tools, ['mmchat_whoami'])
-  assert.equal(payload.identity && payload.identity.ok, true, 'whoami вернул идентичность')
+  assert.equal(payload.user, 'tester', 'whoami вернул только user')
+  assert.equal('identity' in payload, false)
+  assert.equal(text.includes('secret@example.test'), false)
   assert.equal('code' in payload, false)
 })
 
@@ -1528,6 +1594,52 @@ test('bridge separates service and project into deterministic files', async t =>
   assert.doesNotMatch(secondText, /MAX only/)
 })
 
+test('prefetched TG: окно 30 дней и лимит 500 дают файл с полным окном', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t, 'mcp-bridge-tg-full-window-')
+  const cutoffMs = FIXTURE_NOW.getTime()
+  const runId = 'tg-full-window'
+  // 40 сообщений за 25 дней: окно 30 дней их все вмещает, лимит 500 не режет.
+  const messages = []
+  for (let index = 0; index < 40; index += 1) {
+    const at = new Date(cutoffMs - (index + 1) * 15 * 60 * 60 * 1000)
+    messages.push({
+      service: 'tg', chatId: '-1001', sourceMessageId: String(1000 + index),
+      messageId: 'tg:v3:id:4:' + String(1000 + index) + ':1',
+      timestamp: at.toISOString(), timestampMs: at.getTime(),
+      text: 'сообщение ' + index, author: index % 3 === 0 ? 'Вы' : 'Опарин Николай'
+    })
+  }
+  const prefetched = {
+    messages, status: 'ok', coverage: 'truncated', acquisition: 'partial',
+    reasons: ['TG_TOP_REACHED'], counts: { emitted: messages.length, undated: 0 },
+    dimensions: { messages: 'unknown', threads: 'unknown', attachments: 'unknown', unsupportedTypes: 'unknown' },
+    scope: 'all_history', runId, cutoffMs,
+    eof: { proven: false, method: 'unverified_dom', contractVersion: null },
+    snapshot: { proven: false, method: 'unverified_dom' }
+  }
+  const report = await runExport({
+    schemaVersion: 2, scope: 'all_history', cutoffMs, runId,
+    depthDays: 30, chatMessageLimit: 500,
+    exportedAt: FIXTURE_NOW.toISOString(), exportDir: dir,
+    chats: [chat({ pinId: 'ptg', service: 'tg', chatId: '-1001', title: 'TG чат', url: 'https://web.telegram.org/k/#-1001', projects: ['14544'], prefetched })]
+  }, { now: FIXTURE_NOW })
+  assert.equal(report.files.length, 1, JSON.stringify(report.errors))
+  assert.equal(report.chats[0].count, messages.length, 'в файл должно попасть всё окно')
+  const content = fs.readFileSync(report.files[0].path, 'utf8')
+  const rows = content.split('\n').filter(line => line.startsWith('| 20'))
+  assert.equal(rows.length, messages.length, 'строк в MD столько же, сколько сообщений окна')
+  // Время — местное, со смещением; автор заполнен в каждой строке.
+  assert.match(content, /\| 2026-11-2\d \d\d:\d\d \+07:00 \| /)
+  assert.equal(content.includes('исходная зона неизвестна'), false)
+  for (const row of rows) {
+    const cells = row.split('|').map(cell => cell.trim())
+    assert.notEqual(cells[2], '', 'пустая ячейка автора: ' + row)
+  }
+  assert.equal(rows.some(row => row.includes('сообщение 39')), true, 'самое старое сообщение окна сохранено')
+  assert.equal(rows.some(row => row.includes('сообщение 0')), true, 'самое новое сообщение окна сохранено')
+})
+
 test('prefetched: чат из окна ChatHub не зовёт адаптер и не поднимает клиент', async t => {
   const { runExport } = bridge('main')
   const dir = tempDir(t)
@@ -1554,6 +1666,42 @@ test('prefetched: чат из окна ChatHub не зовёт адаптер и
   assert.equal(report.files.length, 1)
   const content = fs.readFileSync(report.files[0].path, 'utf8')
   assert.equal(content.includes('из вкладки ChatHub'), true)
+})
+
+test('prefetched MAX: частичный сбой с префиксом остаётся проблемным и попадает в повтор', async t => {
+  const { runExport } = bridge('main')
+  const dir = tempDir(t)
+  const report = await runExport({
+      ...manifest(dir, [prefetchedChat({
+        prefetched: {
+          messages: [message({ service: 'max', chatId: '777', messageId: 'max:/777:0', timestamp: '2026-11-22T10:00:00+07:00', text: 'префикс' })],
+          coverage: 'truncated',
+          status: 'ok',
+          acquisition: 'partial',
+          code: null,
+          reasons: ['MAX_SOURCE_COMPLETENESS_UNPROVEN', 'MAX_OVERLAP_UNPROVEN', 'MAX_CHAT_TIMEOUT']
+        }
+      })]),
+      schemaVersion: 2,
+      scope: 'all_history',
+      cutoffMs: FIXTURE_NOW.getTime(),
+      runId: 'run-max-partial'
+    }, { adapters: {} })
+  const chat = report.chats[0]
+  assert.equal(chat.status, 'partial', 'префикс сохранён, но чат не считается успешным')
+  assert.equal(chat.code, 'MAX_CHAT_TIMEOUT')
+  const verdict = require(path.join(root, 'renderer-core', 'report-verdict.js'))
+  const problems = verdict.mcpReportProblemChats(report)
+  assert.equal(problems.length, 1)
+  assert.equal(problems[0].pinId, 'pmax')
+  assert.equal(problems[0].code, 'MAX_CHAT_TIMEOUT')
+  assert.equal(problems[0].severity, 'warning')
+  assert.equal(verdict.mcpChatIsOk(chat), false)
+  assert.equal(verdict.mcpProblemSeverity('MAX_SOURCE_COMPLETENESS_UNPROVEN'), 'info')
+  assert.equal(verdict.mcpProblemSeverity('MAX_VIEW_MISSING'), 'error')
+  const withoutCode = verdict.mcpReportProblemChats({ chats: [{ pinId: 'p0', service: 'max', status: 'partial', code: null }] })
+  assert.equal(withoutCode.length, 1, 'partial без кода тоже попадает в проблемные')
+  assert.equal(withoutCode[0].severity, 'warning')
 })
 
 test('prefetched: ошибка сборки MAX не мешает остальным чатам', async t => {
@@ -2155,6 +2303,22 @@ function untrustedRegistry(dir, payloadFile) {
   return loadRegistry(registryFile(dir, entry), allowedRoots(), TEST_REGISTRY_OPTIONS)
 }
 
+// Подменённая/неполная запись trust (реестр v2): должна блокироваться.
+function tamperedRegistry(dir, payloadFile) {
+  // Реестр с записью, у которой trust повреждён: валидатор реестра такую
+  // запись отвергает при загрузке, поэтому мост получает объект напрямую —
+  // проверяется именно отказ verifyEntryTrust на повреждённом отпечатке.
+  const entry = {
+    mode: 'existing',
+    command: process.execPath,
+    args: [fixture],
+    env: { FAKE_PAYLOAD_FILE: payloadFile },
+    tools: ['mmchat_read_channel'],
+    trust: { scheme: 'sha256-v1' }
+  }
+  return { version: 2, connectors: { mm: entry } }
+}
+
 function mmPayloadFile(dir) {
   return writeJson(path.join(dir, 'mm-payload.json'), {
     channel: 'general',
@@ -2180,11 +2344,11 @@ test('P2-05: в DEV-профиле без флага недоверенный к
   const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
   const dir = tempDir(t, 'mcp-bridge-dev-trust-off-')
   const out = tempDir(t, 'mcp-bridge-dev-trust-off-out-')
-  const registry = untrustedRegistry(dir, mmPayloadFile(dir))
+  const registry = tamperedRegistry(dir, mmPayloadFile(dir))
   const report = await withDevEnv({ CHATHUB_DEV_DATA: dir }, () =>
     runExport(manifest(out, [chat()]), { registry, adapters, now: FIXTURE_NOW }))
   assert.equal(report.ok, false)
-  assert.equal(report.files.length, 0, 'недоверенная запись не пишет файл')
+  assert.equal(report.files.length, 0, 'запись с подменённым trust не пишет файл')
   assert.equal(JSON.stringify(report).includes('CONNECTOR_UNTRUSTED'), true, 'причина отказа — доверие')
   assert.equal(JSON.stringify(report.notes || []).includes('P2-05_DEV_TRUST_BYPASS'), false)
 })
@@ -2194,7 +2358,7 @@ test('CHATHUB_DEV_EXPORT_OK=1: обычный MM-коннектор без P2-05
   const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
   const dir = tempDir(t, 'mcp-bridge-dev-trust-on-')
   const out = tempDir(t, 'mcp-bridge-dev-trust-on-out-')
-  const registry = untrustedRegistry(dir, mmPayloadFile(dir))
+  const registry = tamperedRegistry(dir, mmPayloadFile(dir))
   const logs = []
   // Без флага этот запуск упал бы на доверии, а DEV-обёртка искала бы
   // отсутствующий mm-dev-limited.py: успешная выгрузка доказывает обычный путь.
@@ -2208,3 +2372,305 @@ test('CHATHUB_DEV_EXPORT_OK=1: обычный MM-коннектор без P2-05
   assert.equal(logs.some(entry => entry && entry.event === 'connector_trust_bypassed' && entry.service === 'mm' && entry.code === 'CONNECTOR_UNTRUSTED'), true)
   assert.equal(report.notes.some(note => String(note).includes('P2-05_DEV_TRUST_BYPASS')), true, 'причина пропуска есть в отчёте')
 })
+
+test('A-02: реестр v1 без trust не запускается; legacy — только явной миграцией', async t => {
+  const { runExport } = bridge('main')
+  const trust = bridge('trust')
+  const adapters = require(path.join(root, 'mcp-export', 'adapters', 'index.js'))
+  const dir = tempDir(t, 'mcp-bridge-legacy-trust-')
+  const out = tempDir(t, 'mcp-bridge-legacy-trust-out-')
+  const registry = untrustedRegistry(dir, mmPayloadFile(dir))
+  const logs = []
+  const report = await withDevEnv({ CHATHUB_DEV_DATA: dir }, () =>
+    runExport(manifest(out, [chat()]), { registry, adapters, now: FIXTURE_NOW, log: entry => logs.push(entry) }))
+  assert.equal(report.ok, false, 'отсутствие trust не считается разрешением на запуск')
+  assert.equal(report.files.length, 0)
+  assert.equal(JSON.stringify(report).includes('CONNECTOR_UNTRUSTED'), true)
+  assert.equal(logs.some(entry => entry && entry.event === 'connector_trust_legacy'), false, 'скрытого legacy-обхода нет')
+
+  const raw = {
+    mode: 'existing',
+    command: process.execPath,
+    args: [fixture],
+    env: { FAKE_PAYLOAD_FILE: mmPayloadFile(dir) },
+    tools: ['mmchat_read_channel']
+  }
+  const refused = trust.migrateLegacyTrustEntry(raw, 'mm')
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'CONNECTOR_TRUST_MIGRATION_REQUIRED')
+  const migrated = trust.migrateLegacyTrustEntry(raw, 'mm', { confirm: true, now: FIXTURE_NOW })
+  assert.equal(migrated.ok, true, JSON.stringify(migrated))
+  assert.equal(trust.verifyEntryTrust(migrated.entry, 'mm').ok, true, 'миграция зафиксировала текущий файл')
+  const again = trust.migrateLegacyTrustEntry(migrated.entry, 'mm', { confirm: true })
+  assert.equal(again.ok, false)
+  assert.equal(again.code, 'CONNECTOR_TRUST_PRESENT', 'миграция одноразовая')
+
+  const migratedOut = tempDir(t, 'mcp-bridge-legacy-migrated-out-')
+  const migratedReport = await runExport(manifest(migratedOut, [chat()]), {
+    registry: { version: 1, connectors: { mm: migrated.entry } },
+    adapters,
+    now: FIXTURE_NOW
+  })
+  assert.equal(migratedReport.ok, true, JSON.stringify(migratedReport.errors || []))
+    assert.equal(migratedReport.files.length, 1)
+  })
+
+  /* ---------- E-09: mcp-client — детерминированный fake child process ---------- */
+
+  function defaultMcpResponse(message) {
+    if (message.method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          serverInfo: { name: 'fake-connector', version: '1.0.0' }
+        }
+      }
+    }
+    if (message.method === 'tools/list') {
+      return { jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'mmchat_whoami' }] } }
+    }
+    return { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: '{}' }] } }
+  }
+
+  function fakeMcpChild(options = {}) {
+    const { EventEmitter } = require('node:events')
+    const child = new EventEmitter()
+    child.pid = 0
+    child.killed = false
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.stdout.setEncoding = () => {}
+    child.stderr.setEncoding = () => {}
+    child.stdin = new EventEmitter()
+    child.kill = () => { child.killed = true; return true }
+    child.stdin.end = () => {
+      if (options.exitOnEnd !== false) queueMicrotask(() => child.emit('exit', 0, null))
+    }
+    child.stdin.write = (chunk, encoding, callback) => {
+      const cb = typeof encoding === 'function' ? encoding : callback
+      let message = null
+      try { message = JSON.parse(String(chunk).trim()) } catch { message = null }
+      if (options.writeThrows) throw new Error('stdin write boom')
+      if (options.notifyThrows && message && message.id === undefined) throw new Error('notify write boom')
+      if (options.writeError) {
+            if (cb) queueMicrotask(() => cb(options.writeError))
+            return true
+          }
+          if (message && message.id !== undefined) {
+            const response = options.onMessage ? options.onMessage(message, child) : defaultMcpResponse(message)
+            if (response !== false && response !== undefined) {
+              queueMicrotask(() => child.stdout.emit('data', JSON.stringify(response) + '\n'))
+            }
+          }
+          if (cb) {
+            const callbackError = options.writeCallbackError || null
+            queueMicrotask(() => cb(callbackError))
+          }
+          return true
+    }
+    return child
+  }
+
+  function loadMcpClientWithChild(t, child) {
+    const Module = require('node:module')
+    const clientPath = path.join(root, 'mcp-export', 'bridge', 'mcp-client.js')
+    const original = Module._load
+    delete require.cache[clientPath]
+    Module._load = function (request, parent, isMain) {
+      if (request === 'node:child_process') return { spawn: () => child }
+      return original.call(this, request, parent, isMain)
+    }
+    let loaded
+    try {
+      loaded = require(clientPath)
+    } finally {
+      Module._load = original
+    }
+    t.after(() => { delete require.cache[clientPath] })
+    return loaded
+  }
+
+  test('клиент: скалярный tool result, невалидный env и границы consumeStdout', () => {
+    const { unwrapToolResult, mergeExtraEnv, consumeStdout } = bridge('mcp-client')
+    for (const text of ['42', 'null', '"строка"', 'true']) {
+      assert.throws(
+        () => unwrapToolResult({ content: [{ type: 'text', text }] }),
+        error => error.code === 'TOOL_RESULT_INVALID',
+        text
+      )
+    }
+    for (const env of ['TOKEN=1', [], 42]) {
+          assert.throws(() => mergeExtraEnv(env), error => error.code === 'MCP_ENV_INVALID')
+        }
+        for (const env of [{ 'BAD-KEY': 'x' }, { '1KEY': 'x' }, { NODE_OPTIONS: '--require evil.js' }]) {
+          assert.throws(
+            () => mergeExtraEnv(env),
+            error => error.code === 'MCP_ENV_INVALID' || error.code === 'MCP_ENV_FORBIDDEN'
+          )
+        }
+
+    let overflow = 0
+    const lines = []
+    const state = { buffer: '' }
+    assert.equal(
+      consumeStdout(state, 'abcdef', 3, line => { lines.push(line); return true }, () => { overflow += 1 }),
+      false
+    )
+    assert.equal(overflow, 1)
+    assert.deepEqual(lines, [])
+
+    const exact = []
+    assert.equal(
+      consumeStdout({ buffer: '' }, 'abc\n', 3, line => { exact.push(line); return true }, () => { overflow += 1 }),
+      true
+    )
+    assert.deepEqual(exact, ['abc'])
+    assert.equal(consumeStdout({ buffer: '' }, 'a\nb\n', 10, () => false, () => {}), false)
+  })
+
+  test('клиент: не-JSON-RPC объект в stdout даёт PROTOCOL_ERROR', async t => {
+    const child = fakeMcpChild({ onMessage: () => ({ foo: 'bar' }) })
+    const { createClient } = loadMcpClientWithChild(t, child)
+    const client = createClient({ command: 'fake', timeoutMs: 100 })
+    await assert.rejects(client.tools(), error => error.code === 'PROTOCOL_ERROR')
+    await client.close()
+  })
+
+  test('клиент: spawn error и stdin error переводят ожидающие вызовы в отказ', async t => {
+    {
+      const child = fakeMcpChild()
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'missing', timeoutMs: 100 })
+      child.emit('error', new Error('spawn ENOENT'))
+      await assert.rejects(client.tools(), error => error.code === 'CONNECTOR_SPAWN')
+      await client.close()
+    }
+    {
+      const child = fakeMcpChild()
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'fake', timeoutMs: 100 })
+      const pending = client.tools()
+      child.stdin.emit('error', new Error('EPIPE'))
+      await assert.rejects(pending, error => error.code === 'CONNECTOR_EXIT' && /EPIPE/.test(error.message))
+      await client.close()
+    }
+  })
+
+  test('клиент: exit сбрасывает незавершённый stderr, длинная stderr-строка редактируется', async t => {
+    {
+      const lines = []
+      const child = fakeMcpChild()
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'fake', timeoutMs: 100, onStderr: line => lines.push(line) })
+      const pending = client.tools()
+      child.stderr.emit('data', 'хвост без перевода')
+      child.emit('exit', 1, null)
+      await assert.rejects(pending, error => error.code === 'CONNECTOR_EXIT')
+      assert.ok(client.lastStderr.includes('хвост без перевода'))
+      assert.ok(lines.some(line => line.includes('хвост без перевода')))
+      await client.close()
+    }
+    {
+      const lines = []
+      const child = fakeMcpChild()
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'fake', timeoutMs: 100, onStderr: line => lines.push(line) })
+      await client.tools()
+      child.stderr.emit('data', 'x'.repeat(9000))
+      assert.ok(lines.some(line => line.length === 9000), 'длинная строка сброшена целиком')
+      assert.ok(client.lastStderr.length <= 8192, 'хвост stderr ограничен')
+      await client.close()
+    }
+  })
+
+  test('клиент: stdout overflow даёт маркер лимита, последующий вызов получает его же', async t => {
+    const child = fakeMcpChild()
+    const { createClient } = loadMcpClientWithChild(t, child)
+    const client = createClient({ command: 'fake', timeoutMs: 1000 })
+    await client.tools()
+    const pending = client.request('tools/call', { name: 'mmchat_whoami' })
+    child.stdout.emit('data', 'y'.repeat(8 * 1024 * 1024 + 1))
+    await assert.rejects(pending, error => error.code === 'PROTOCOL_ERROR')
+    await assert.rejects(
+      client.request('tools/call', { name: 'mmchat_whoami' }),
+      error => error.code === 'PROTOCOL_ERROR'
+        && error.limitExceeded === true
+        && error.responseLimitBytes === 8 * 1024 * 1024
+    )
+    await client.close()
+  })
+
+  test('клиент: таймаут одного запроса останавливает остальные pending', async t => {
+    const child = fakeMcpChild({
+      onMessage: message => message.method === 'tools/call' ? false : defaultMcpResponse(message)
+    })
+    const { createClient } = loadMcpClientWithChild(t, child)
+    const client = createClient({ command: 'fake', timeoutMs: 40 })
+    await client.tools()
+    const first = client.request('tools/call', { name: 'first' })
+    const second = client.request('tools/call', { name: 'second' })
+    const results = await Promise.allSettled([first, second])
+    assert.deepEqual(
+      new Set(results.map(result => result.status === 'rejected' ? result.reason.code : 'resolved')),
+      new Set(['REQUEST_TIMEOUT', 'CONNECTOR_EXIT'])
+    )
+    assert.equal(child.killed, true, 'процесс остановлен после таймаута')
+    await client.close()
+  })
+
+  test('клиент: ошибки записи stdin (callback/throw) и notify не роняют клиент', async t => {
+    {
+      const child = fakeMcpChild({ writeError: new Error('EPIPE') })
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'fake', timeoutMs: 100 })
+      await assert.rejects(
+        client.tools(),
+        error => error.code === 'CONNECTOR_EXIT' && /EPIPE/.test(error.message)
+      )
+      await client.close()
+    }
+    {
+      const child = fakeMcpChild({ writeCallbackError: new Error('late EPIPE') })
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'fake', timeoutMs: 1000 })
+      assert.deepEqual(await client.tools(), ['mmchat_whoami'], 'поздняя ошибка callback после ответа игнорируется')
+      await client.close()
+    }
+    {
+      const child = fakeMcpChild({ writeThrows: true })
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'fake', timeoutMs: 100 })
+      await assert.rejects(
+        client.tools(),
+        error => error.code === 'CONNECTOR_EXIT' && /не удалось записать в stdin/.test(error.message)
+      )
+      await client.close()
+    }
+    {
+      const child = fakeMcpChild({ notifyThrows: true })
+      const { createClient } = loadMcpClientWithChild(t, child)
+      const client = createClient({ command: 'fake', timeoutMs: 1000 })
+      assert.deepEqual(await client.tools(), ['mmchat_whoami'])
+      await client.close()
+    }
+  })
+
+  test('клиент: close по таймауту убивает процесс, который не выходит сам', async t => {
+    const child = fakeMcpChild({ exitOnEnd: false })
+    const { createClient } = loadMcpClientWithChild(t, child)
+    const client = createClient({ command: 'fake', timeoutMs: 1000 })
+    await client.tools()
+    const originalSetTimeout = global.setTimeout
+    global.setTimeout = function (fn, ms, ...args) {
+      return originalSetTimeout.call(global, fn, ms === 2000 ? 10 : ms, ...args)
+    }
+    try {
+      await client.close()
+    } finally {
+      global.setTimeout = originalSetTimeout
+    }
+    assert.equal(child.killed, true)
+  })

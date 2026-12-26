@@ -9,6 +9,13 @@ function load(ctx, name) {
   if (start < 0) return
   const end = source.slice(start + 1).search(/\n(?:async )?function /)
   vm.runInContext(source.slice(start, start + end + 1), ctx)
+  for (const helper of ['maxPathnameOf', 'maxRemoteTitleFor', 'maxEffectiveName']) {
+    if (typeof ctx[helper] === 'function') continue
+    const hs = source.search(new RegExp('(?:async )?function ' + helper + '\\('))
+    if (hs < 0) continue
+    const he = source.slice(hs + 1).search(/\n(?:async )?function /)
+    vm.runInContext(source.slice(hs, hs + 1 + he), ctx)
+  }
 }
 function harness() {
   const peers = { 1: { _: 'user', id: 1 }, 22: { _: 'user', id: 22, username: 'Work_User', photo: {} }, 33: { _: 'user', id: 33, username: 'Other_User' } }
@@ -931,7 +938,7 @@ test('TG scoped projection never accesses private fields or methods', async () =
 })
 test('TG changed identity invalidates host metadata; same binding preserves missing-row caches', () => {
   const pin = { id: 'p', serviceId: 'tg', url: 'https://web.telegram.org/k/#@work_user' }
-  const state = { cfg: { pinned: [pin] }, pinAvatars: { p: 'old-avatar' }, unreadTotals: { p: { c: 7 } }, lastMsgPreview: { p: 'old' }, tgPeerOf: { p: '33' } }
+  const state = { cfg: { pinned: [pin] }, pinAvatars: { p: 'old-avatar' }, unreadTotals: { p: { c: 7 } }, lastMsgPreview: { p: 'old' }, tgPeerOf: { p: '33' }, tgIdentityKeys: { p: '0:old:33' } }
   const ctx = vm.createContext({ state, document: { querySelector: () => null } })
   load(ctx, 'applyTgIdentityObservation')
   const identity = { source: 'webk-account-peer', accountId: '1', username: 'work_user', peerId: '22' }
@@ -951,6 +958,39 @@ test('TG changed identity invalidates host metadata; same binding preserves miss
   ctx.applyTgIdentityObservation(pin, { identityScoped: true, identity: null })
   assert.equal(state.pinAvatars.p, undefined)
 })
+
+test('TG cold start without saved binding preserves caches and only later rebinding invalidates', () => {
+  const pin = { id: 'p', serviceId: 'tg', url: 'https://web.telegram.org/k/#@work_user' }
+  const state = {
+    cfg: { pinned: [pin] },
+    pinAvatars: { p: 'cached-avatar' }, unreadTotals: { p: { c: 7, m: 1 } },
+    unreadTotalsAt: { p: 123 }, unreadDots: { p: true }, prevUnread: { p: 7 },
+    lastMsgAt: { p: 456 }, lastMsgPreview: { p: 'cached preview' }, liveAct: { p: 456 },
+    rankAct: { p: 2 }, tgPeerOf: { p: '22' }, tgIdentityKeys: {}
+  }
+  const ctx = vm.createContext({ state, document: { querySelector: () => null } })
+  load(ctx, 'applyTgIdentityObservation')
+  const identity = { source: 'webk-account-peer', accountId: '1', username: 'work_user', peerId: '22' }
+  ctx.applyTgIdentityObservation(pin, { identityScoped: true, identity })
+  assert.equal(state.tgIdentityKeys.p, '1:work_user:22')
+  assert.equal(state.pinAvatars.p, 'cached-avatar', 'холодный старт не инвалидирует кэш')
+  assert.deepEqual(state.unreadTotals.p, { c: 7, m: 1 })
+  assert.equal(state.unreadTotalsAt.p, 123)
+  assert.equal(state.unreadDots.p, true)
+  assert.equal(state.prevUnread.p, 7)
+  assert.equal(state.lastMsgAt.p, 456)
+  assert.equal(state.lastMsgPreview.p, 'cached preview')
+  assert.equal(state.liveAct.p, 456)
+  assert.equal(state.rankAct.p, 2)
+  // Повторное наблюдение с той же привязкой — тоже без очистки.
+  ctx.applyTgIdentityObservation(pin, { identityScoped: true, identity, found: false })
+  assert.deepEqual(state.unreadTotals.p, { c: 7, m: 1 })
+  // Доказанная смена аккаунта — очистка.
+  ctx.applyTgIdentityObservation(pin, { identityScoped: true, identity: { ...identity, accountId: '2' } })
+  assert.equal(state.unreadTotals.p, undefined)
+  assert.equal(state.pinAvatars.p, undefined)
+  assert.equal(state.tgIdentityKeys.p, '2:work_user:22')
+})
 test('TG actual serialized guest and scheduler publish verified aliases and replace stale account metadata', async () => {
   const h = harness()
   // Service unread now requires the verified dialog source, not row badge color.
@@ -959,6 +999,9 @@ test('TG actual serialized guest and scheduler publish verified aliases and repl
   const state = { cfg: { services: [{ id: 'tg' }], pinned: pins }, svcViews: {}, pinViews: {} }
   for (const key of ['pinAvatars','unreadTotals','unreadTotalsAt','unreadBaseC','unreadBaseM','prevUnread','rankAct','lastMsgAt','lastMsgText','lastMsgPreview','liveAct','tgPeerOf']) state[key] = {}
   state.pinAvatars.p = 'poisoned-avatar'
+  // Прежняя привязка есть: первый же ответ доказывает смену identity, и
+  // отравленные account-less кэши обязаны быть сброшены.
+  state.tgIdentityKeys = { p: '0:old:33' }
   let executions = 0
   state.svcViews.tg = { isConnected: true, executeJavaScript(script) { executions++; return new vm.Script(script).runInContext(h.ctx) } }
   const ctx = vm.createContext({ state, setTimeout, clearTimeout, console, document: { querySelector: () => null },

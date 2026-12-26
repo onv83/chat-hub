@@ -20,6 +20,27 @@ function tempDir(t) {
   return dir
 }
 
+test('A-12: limitFromEnv сужает предел, но не расширяет его', () => {
+  const { limitFromEnv } = core('byte-stream')
+  const key = 'CHATHUB_TEST_A12_LIMIT'
+  const previous = process.env[key]
+  try {
+    process.env[key] = '32'
+    assert.equal(limitFromEnv(key, 64), 32)
+    process.env[key] = '128'
+    assert.equal(limitFromEnv(key, 64), 64, 'значение выше fallback ограничено')
+    process.env[key] = '0'
+    assert.equal(limitFromEnv(key, 64), 64)
+    process.env[key] = 'мусор'
+    assert.equal(limitFromEnv(key, 64), 64)
+    delete process.env[key]
+    assert.equal(limitFromEnv(key, 64), 64)
+  } finally {
+    if (previous === undefined) delete process.env[key]
+    else process.env[key] = previous
+  }
+})
+
 // Код отказа записи ровно так, как его увидит отчёт моста: describeWriteError
 // для своих отказов и общий EXPORT_WRITE_FAILED для всего остального. Пока
 // каталожные отказы бросались обычным new Error, сюда попадал общий код.
@@ -336,6 +357,38 @@ test('Метка времени сохраняет смещение ISO и яв�
   const iso = '2026-11-23T04:05:09Z'
   assert.equal(formatTimestamp(iso), '2026-11-23 04:05 Z')
   assert.equal(formatTimestamp(Date.parse(iso)), '2026-11-23 04:05 UTC (исходная зона неизвестна)')
+})
+
+test('Telegram печатает местное время файла со смещением и заполненного автора', () => {
+  const { formatTimestamp, renderProjectFile } = core('markdown')
+  // Живая приёмка: строки TG уходили как «2026-12-16 07:43 UTC (исходная зона
+  // неизвестна)». Источник отдаёт epoch, поэтому печатается зона файла.
+  assert.equal(formatTimestamp('2026-12-16T07:43:00Z', null, 'tg'), '2026-12-16 14:43 +07:00')
+  assert.equal(formatTimestamp(Date.parse('2026-12-16T07:43:00Z'), null, 'tg'), '2026-12-16 14:43 +07:00')
+  assert.equal(formatTimestamp('2026-12-16T07:43:59.999Z', null, 'tg'), '2026-12-16 14:43 +07:00')
+  // Явное чужое смещение приводится к зоне файла, а не печатается как есть.
+  assert.equal(formatTimestamp('2026-12-16T09:43:00+05:00', null, 'tg'), '2026-12-16 11:43 +07:00')
+
+  const output = renderProjectFile({
+    project: '14542', exportedAt: '2026-12-16T20:27:33+07:00', depthDays: 7,
+    chatSections: [section({
+      service: 'tg', title: 'Рабочий чат', url: 'https://web.telegram.org/k/#-1001',
+      from: '2026-12-16T07:43:00Z', to: '2026-12-16T08:41:00Z',
+      messages: [
+        { service: 'tg', chatId: '-1001', messageId: 'tg:id:1', author: 'Опарин Николай', timestamp: '2026-12-16T07:43:00Z', text: 'добрый день', links: [] },
+        // Автор не пришёл из данных сообщения — ячейка не должна быть пустой.
+        { service: 'tg', chatId: '-1001', messageId: 'tg:id:2', author: '', timestamp: '2026-12-16T08:41:00Z', text: 'без автора', links: [] }
+      ]
+    })]
+  })
+  assert.ok(output.includes('| 2026-12-16 14:43 +07:00 | Опарин Николай | добрый день | tg:id:1 |'), output)
+  assert.ok(output.includes('| 2026-12-16 15:41 +07:00 | — | без автора | tg:id:2 |'), output)
+  assert.ok(output.includes('Диапазон: 2026-12-16 14:43 +07:00 — 2026-12-16 15:41 +07:00'))
+  assert.equal(output.includes('исходная зона неизвестна'), false)
+  for (const row of output.split('\n').filter(line => line.startsWith('| 20'))) {
+    const cells = row.split('|').map(cell => cell.trim())
+    assert.notEqual(cells[2], '', 'автор не должен быть пустым: ' + row)
+  }
 })
 
 test('Телемост печатает местное время файла с явным смещением, как MM/MAX', () => {
@@ -1138,5 +1191,325 @@ test('export-integrity: совпадение окна и файла, потер�
   assert.equal(bad.codes.includes('NEWEST_MISSING'), true)
   // Наружу в отчёт идут только коды и счётчики, без самих Message ID.
   assert.equal(JSON.stringify({ ok: bad.ok, codes: bad.codes, counts: bad.counts }).includes('m2'), false)
-  assert.deepEqual(INTEGRITY_CODES.slice(0, 3), ['MISSING_IDS', 'EXTRA_IDS', 'DUPLICATE_IDS'])
-})
+    assert.deepEqual(INTEGRITY_CODES.slice(0, 3), ['MISSING_IDS', 'EXTRA_IDS', 'DUPLICATE_IDS'])
+  })
+
+  /* ---------- E-07: атомарная запись, rollback и конфликты ---------- */
+
+  function fsError(code) {
+    const error = new Error(code)
+    error.code = code
+    return error
+  }
+
+  // Патч методов fs только на время теста: write.js берёт объект node:fs и
+  // обращается к методам в момент вызова, поэтому так детерминированно
+  // воспроизводятся отказы ОС без реальных прав и сбоев диска.
+  function patchFs(t, overrides) {
+    const originals = new Map()
+    for (const [method, wrap] of Object.entries(overrides)) {
+      const original = fs[method]
+      originals.set(method, original)
+      fs[method] = wrap(original)
+    }
+    let restored = false
+    const restore = () => {
+      if (restored) return
+      restored = true
+      for (const [method, original] of originals) fs[method] = original
+    }
+    t.after(restore)
+    return restore
+  }
+
+  function tempFiles(dir) {
+    return fs.readdirSync(dir).filter(name => name.includes('.tmp-'))
+  }
+
+  test('write: fsync ENOSYS/EINVAL допустим, прочие ошибки чистят временный файл', t => {
+    const { writeFileAtomic } = core('write')
+    const dir = tempDir(t)
+    for (const code of ['ENOSYS', 'EINVAL']) {
+      const restore = patchFs(t, { fsyncSync: () => () => { throw fsError(code) } })
+      const target = writeFileAtomic(dir, `fsync-${code}.md`, 'контент')
+      assert.equal(fs.readFileSync(target, 'utf8'), 'контент')
+      restore()
+    }
+    const restoreError = patchFs(t, { fsyncSync: () => () => { throw fsError('EIO') } })
+    assert.throws(() => writeFileAtomic(dir, 'fsync-eio.md', 'контент'), error => error.code === 'EIO')
+    assert.deepEqual(tempFiles(dir), [], 'временный файл удалён после ошибки fsync')
+    restoreError()
+  })
+
+  test('write: ошибка очистки tmp даёт EXPORT_TEMP_CLEANUP_FAILED, EACCES записи — EXPORT_DIR_NOT_WRITABLE', t => {
+    const { writeFileAtomic, describeWriteError } = core('write')
+    const dir = tempDir(t)
+    let restore = patchFs(t, {
+      renameSync: () => () => { throw fsError('EIO') },
+      rmSync: original => (target, options) => {
+        if (String(target).includes('.tmp-')) throw fsError('EACCES')
+        return original(target, options)
+      }
+    })
+    let cleanupError = null
+    try { writeFileAtomic(dir, 'cleanup.md', 'контент') } catch (error) { cleanupError = error }
+    assert.ok(cleanupError)
+        assert.equal(describeWriteError(cleanupError).code, 'EXPORT_TEMP_CLEANUP_FAILED')
+        assert.equal(cleanupError.cleanupCode, 'EACCES')
+        assert.equal(cleanupError.committed, false)
+        const leftovers = tempFiles(dir)
+        assert.equal(leftovers.length, 1, 'при сбое очистки временный файл остаётся')
+        assert.ok(leftovers[0].startsWith('cleanup.md.tmp-'))
+        restore()
+        fs.rmSync(path.join(dir, leftovers[0]), { force: true })
+
+        restore = patchFs(t, { renameSync: () => () => { throw fsError('EACCES') } })
+        assert.throws(() => writeFileAtomic(dir, 'denied.md', 'контент'), /EXPORT_DIR_NOT_WRITABLE/)
+        assert.equal(errorCode(() => writeFileAtomic(dir, 'denied.md', 'контент')), 'EXPORT_DIR_NOT_WRITABLE')
+        assert.deepEqual(tempFiles(dir), [])
+        restore()
+  })
+
+  test('write: readRegularFile различает исчезновение файла, ошибку чтения и lstat', t => {
+    const { writeFileAtomic } = core('write')
+    const dir = tempDir(t)
+    const name = 'race.md'
+    const target = path.join(dir, name)
+    fs.writeFileSync(target, 'старое', 'utf8')
+
+    // Файл виден lstat, но исчез до readFileSync: это создание, не перезапись.
+    let restore = patchFs(t, { readFileSync: () => () => { throw fsError('ENOENT') } })
+        assert.equal(writeFileAtomic(dir, name, 'новое'), path.resolve(target))
+        restore()
+        assert.equal(fs.readFileSync(target, 'utf8'), 'новое')
+
+        fs.writeFileSync(target, 'старое', 'utf8')
+        restore = patchFs(t, { readFileSync: () => () => { throw fsError('EIO') } })
+        assert.throws(() => writeFileAtomic(dir, name, 'новое'), error => error.code === 'EIO')
+        restore()
+        assert.equal(fs.readFileSync(target, 'utf8'), 'старое')
+
+        restore = patchFs(t, { lstatSync: () => () => { throw fsError('EACCES') } })
+        assert.throws(() => writeFileAtomic(dir, name, 'новое'), error => error.code === 'EACCES')
+        restore()
+  })
+
+  test('write: publishExclusive при недоступной жёсткой ссылке пишет через wx и чистит цель при сбое', t => {
+    const { writeFileAtomic } = core('write')
+    const name = 'favorites_15122026.md'
+
+    // linkSync не поддерживается/запрещён: fallback openSync(target, wx).
+    {
+      const dir = tempDir(t)
+      fs.writeFileSync(path.join(dir, name), 'чужой', 'utf8')
+      const restore = patchFs(t, { linkSync: () => () => { throw fsError('EPERM') } })
+      const result = writeFileAtomic(dir, name, favoriteContent('версия 1'), { isOwn: ownFavorite, onConflict: 'suffix' })
+      assert.equal(path.basename(result), 'favorites_15122026-2.md')
+      assert.equal(fs.readFileSync(result, 'utf8'), favoriteContent('версия 1'))
+      assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'чужой')
+      assert.deepEqual(tempFiles(dir), [])
+      restore()
+    }
+
+    // ENOSYS fsync в atomicCreate и publishExclusive — не отказ.
+    {
+      const dir = tempDir(t)
+      fs.writeFileSync(path.join(dir, name), 'чужой', 'utf8')
+      const restore = patchFs(t, {
+        linkSync: () => () => { throw fsError('EPERM') },
+        fsyncSync: () => () => { throw fsError('ENOSYS') }
+      })
+      const result = writeFileAtomic(dir, name, favoriteContent('версия 2'), { isOwn: ownFavorite, onConflict: 'suffix' })
+      assert.equal(path.basename(result), 'favorites_15122026-2.md')
+      assert.equal(fs.readFileSync(result, 'utf8'), favoriteContent('версия 2'))
+      restore()
+    }
+
+    // Сбой записи уже созданной цели: цель удаляется, чужой файл остаётся.
+    {
+      const dir = tempDir(t)
+      fs.writeFileSync(path.join(dir, name), 'чужой', 'utf8')
+      let writes = 0
+      const restore = patchFs(t, {
+        linkSync: () => () => { throw fsError('EPERM') },
+        writeFileSync: original => function (target, ...args) {
+          writes += 1
+          if (writes === 2) throw fsError('EIO')
+          return original.call(fs, target, ...args)
+        }
+      })
+      assert.throws(
+        () => writeFileAtomic(dir, name, favoriteContent('версия 3'), { isOwn: ownFavorite, onConflict: 'suffix' }),
+        error => error.code === 'EIO'
+      )
+      assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'чужой')
+      assert.equal(fs.existsSync(path.join(dir, 'favorites_15122026-2.md')), false, 'незавершённая цель удалена')
+      assert.deepEqual(tempFiles(dir), [])
+      restore()
+    }
+  })
+
+  test('write: writeBeside перебирает EEXIST до EXPORT_NAME_CONFLICT и не оставляет tmp', t => {
+    const { writeFileAtomic, describeWriteError } = core('write')
+    const dir = tempDir(t)
+    const name = 'favorites_15122026.md'
+    fs.writeFileSync(path.join(dir, name), 'чужой', 'utf8')
+    const restore = patchFs(t, {
+      linkSync: () => () => { throw fsError('EEXIST') },
+      openSync: original => function (target, flags, ...args) {
+              if (flags === 'wx' && !String(target).includes('.tmp-')) throw fsError('EEXIST')
+              return original.call(fs, target, flags, ...args)
+            }
+    })
+    let error = null
+    try {
+      writeFileAtomic(dir, name, favoriteContent('наша'), { isOwn: ownFavorite, onConflict: 'suffix' })
+    } catch (caught) { error = caught }
+    assert.ok(error)
+    assert.equal(describeWriteError(error).code, 'EXPORT_NAME_CONFLICT')
+    assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'чужой')
+    assert.deepEqual(tempFiles(dir), [])
+    restore()
+  })
+
+  test('write: отказ создания tmp в суффиксной ветке — EXPORT_DIR_NOT_WRITABLE', t => {
+    const { writeFileAtomic, describeWriteError } = core('write')
+    const dir = tempDir(t)
+    const name = 'favorites_15122026.md'
+    fs.writeFileSync(path.join(dir, name), 'чужой', 'utf8')
+    const restore = patchFs(t, {
+      openSync: original => function (target, flags, ...args) {
+        if (String(target).includes('.tmp-')) throw fsError('EACCES')
+        return original.call(fs, target, flags, ...args)
+      }
+    })
+    let error = null
+    try {
+      writeFileAtomic(dir, name, favoriteContent('наша'), { isOwn: ownFavorite, onConflict: 'suffix' })
+    } catch (caught) { error = caught }
+    assert.ok(error)
+    assert.equal(describeWriteError(error).code, 'EXPORT_DIR_NOT_WRITABLE')
+    assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'чужой')
+    assert.deepEqual(tempFiles(dir), [])
+    restore()
+  })
+
+  test('write: сбой записи recovery не трогает текущую и предыдущую версии', t => {
+    const { writeFileAtomic } = core('write')
+    const dir = tempDir(t)
+    const name = 'favorites_15122026.md'
+    const prev = 'favorites_15122026.prev.md'
+    const targetContent = favoriteContent('текущая')
+    const prevContent = favoriteContent('прошлая')
+    fs.writeFileSync(path.join(dir, name), targetContent, 'utf8')
+    fs.writeFileSync(path.join(dir, prev), prevContent, 'utf8')
+    const restore = patchFs(t, {
+      writeFileSync: original => function (...args) {
+        throw fsError('EIO')
+      }
+    })
+    assert.throws(
+      () => writeFileAtomic(dir, name, favoriteContent('новая'), { isOwn: ownFavorite }),
+      error => error.code === 'EIO'
+    )
+    assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), targetContent)
+    assert.equal(fs.readFileSync(path.join(dir, prev), 'utf8'), prevContent)
+    assert.deepEqual(fs.readdirSync(dir).filter(entry => entry.includes('.recovery-')), [])
+    restore()
+  })
+
+  test('write: сбой rollback и cleanup recovery дают точные коды и сохраняют recovery', t => {
+    const { writeFileAtomic, describeWriteError } = core('write')
+    const name = 'favorites_15122026.md'
+    const prev = 'favorites_15122026.prev.md'
+
+    // Откат при отсутствующем старом .prev: rmSync(backup) падает.
+    {
+      const dir = tempDir(t)
+      const target = path.join(dir, name)
+      const backup = path.join(dir, prev)
+      const oldContent = favoriteContent('текущая')
+      fs.writeFileSync(target, oldContent, 'utf8')
+      const restore = patchFs(t, {
+        renameSync: original => function (from, to) {
+          if (path.resolve(to) === path.resolve(target)) throw fsError('EACCES')
+          return original.call(fs, from, to)
+        },
+        rmSync: original => function (entry, options) {
+          if (path.resolve(entry) === path.resolve(backup)) throw fsError('EIO')
+          return original.call(fs, entry, options)
+        }
+      })
+      let error = null
+      try {
+        writeFileAtomic(dir, name, favoriteContent('новая'), { isOwn: ownFavorite })
+      } catch (caught) { error = caught }
+      assert.ok(error)
+      assert.equal(describeWriteError(error).code, 'EXPORT_ROLLBACK_FAILED')
+      assert.equal(error.committed, false)
+      assert.equal(path.resolve(error.path), path.resolve(target))
+      assert.equal(fs.readFileSync(target, 'utf8'), oldContent)
+      assert.deepEqual(tempFiles(dir), [])
+      restore()
+    }
+
+    // Ошибка записи .prev: cleanup recovery сам падает — recovery остаётся.
+    {
+      const dir = tempDir(t)
+      const target = path.join(dir, name)
+      const backup = path.join(dir, prev)
+      fs.writeFileSync(target, favoriteContent('текущая'), 'utf8')
+      fs.writeFileSync(backup, favoriteContent('прошлая'), 'utf8')
+      const restore = patchFs(t, {
+        renameSync: original => function (from, to) {
+          if (path.resolve(to) === path.resolve(backup)) throw fsError('EIO')
+          return original.call(fs, from, to)
+        },
+        rmSync: original => function (entry, options) {
+          if (String(entry).includes('.recovery-')) throw fsError('EACCES')
+          return original.call(fs, entry, options)
+        }
+      })
+      let error = null
+      try {
+        writeFileAtomic(dir, name, favoriteContent('новая'), { isOwn: ownFavorite })
+      } catch (caught) { error = caught }
+      assert.ok(error)
+      assert.equal(describeWriteError(error).code, 'EXPORT_RECOVERY_CLEANUP_FAILED')
+      assert.equal(error.committed, false)
+      assert.equal(typeof error.recoveryPath, 'string')
+      assert.equal(fs.existsSync(error.recoveryPath), true, 'recovery сохранён для ручного восстановления')
+      assert.deepEqual(tempFiles(dir), [])
+      restore()
+    }
+  })
+
+  test('write: после успешной записи сбой удаления recovery — предупреждение с committed=true', t => {
+    const { writeFileAtomic, describeWriteError } = core('write')
+    const dir = tempDir(t)
+    const name = 'favorites_15122026.md'
+    const prev = 'favorites_15122026.prev.md'
+    const oldContent = favoriteContent('текущая')
+    const prevContent = favoriteContent('прошлая')
+    fs.writeFileSync(path.join(dir, name), oldContent, 'utf8')
+    fs.writeFileSync(path.join(dir, prev), prevContent, 'utf8')
+    const restore = patchFs(t, {
+      rmSync: original => function (entry, options) {
+        if (String(entry).includes('.recovery-')) throw fsError('EIO')
+        return original.call(fs, entry, options)
+      }
+    })
+    let error = null
+    try {
+      writeFileAtomic(dir, name, favoriteContent('новая'), { isOwn: ownFavorite })
+    } catch (caught) { error = caught }
+    assert.ok(error)
+    assert.equal(describeWriteError(error).code, 'EXPORT_RECOVERY_CLEANUP_FAILED')
+    assert.equal(describeWriteError(error).committed, true)
+    assert.equal(error.cleanupCode, 'EIO')
+    assert.equal(path.basename(error.path), name)
+    assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), favoriteContent('новая'))
+    assert.equal(fs.readFileSync(path.join(dir, prev), 'utf8'), oldContent)
+    assert.deepEqual(tempFiles(dir), [])
+    restore()
+  })

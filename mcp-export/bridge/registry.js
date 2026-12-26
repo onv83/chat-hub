@@ -6,6 +6,7 @@ const path = require('node:path')
 
 const { SERVICE_SCHEMAS, validateServiceArgs, validateServiceEnv } = require('./connector-schema')
 const { validateTrustRecord } = require('./trust')
+const { isWindows, p, bundledConnectorsDir } = require('./platform-path')
 
 function makeError(code, message) {
   const error = new Error(`${code}: ${message}`)
@@ -14,28 +15,38 @@ function makeError(code, message) {
 }
 
 function localAppData() {
-  if (process.env.LOCALAPPDATA) return process.env.LOCALAPPDATA
-  return path.win32.join(os.homedir(), 'AppData', 'Local')
+  if (isWindows) {
+    if (process.env.LOCALAPPDATA) return process.env.LOCALAPPDATA
+    return p.join(os.homedir(), 'AppData', 'Local')
+  }
+  // Linux: каталог состояния ChatHub — по XDG, как у остальных приложений.
+  if (process.env.XDG_CONFIG_HOME) return process.env.XDG_CONFIG_HOME
+  return p.join(os.homedir(), '.config')
 }
 
 // Узкое исключение allowlist: ровно каталог интеграции Яндекс Телемоста в
 // hermes/integrations. Разрешил пользователь для пакета YANDEX-ADAPTER: не весь
 // hermes и не integrations целиком — соседние каталоги и hermes/bin остаются
 // вне корней, поэтому исключение не расширяет ничего, кроме одного коннектора.
-const YANDEX_INTEGRATION_ROOT = path.win32.resolve(
-  localAppData(), 'hermes', 'integrations', 'yandex-telemost-favorites-mcp'
-)
+// На Linux интеграция ставится из <repo>/mcp-connectors, Windows-путь там
+// смысла не имеет.
+const YANDEX_INTEGRATION_ROOT = isWindows
+  ? p.resolve(localAppData(), 'hermes', 'integrations', 'yandex-telemost-favorites-mcp')
+  : p.resolve(bundledConnectorsDir(), 'yandex-telemost-favorites-mcp')
 
-// Разрешённые корни установки коннекторов.
+// Разрешённые корни установки коннекторов. Каталог исходников репозитория
+// (<repo>/mcp-connectors) нужен Linux-установке: там создаётся venv, и запись
+// реестра указывает на .venv/bin внутри репозитория.
 const ALLOWED_ROOTS = Object.freeze([
-  path.win32.resolve(os.homedir(), 'mcp'),
-  path.win32.resolve(localAppData(), 'ChatHub', 'mcp'),
-  YANDEX_INTEGRATION_ROOT
+  p.resolve(os.homedir(), 'mcp'),
+  p.resolve(localAppData(), 'ChatHub', 'mcp'),
+  YANDEX_INTEGRATION_ROOT,
+  p.resolve(bundledConnectorsDir())
 ])
 
 function defaultRegistryPath() {
   if (process.env.CHATHUB_MCP_REGISTRY) return process.env.CHATHUB_MCP_REGISTRY
-  return path.win32.join(localAppData(), 'ChatHub', 'mcp', 'connectors.json')
+  return p.join(localAppData(), 'ChatHub', 'mcp', 'connectors.json')
 }
 
 function isPlainObject(value) {
@@ -47,17 +58,20 @@ function normalizeRoots(roots) {
   const normalized = []
   for (const root of list) {
     if (typeof root !== 'string' || root.trim() === '') continue
-    normalized.push(path.win32.resolve(root).replace(/[\\/]+$/, '').toLowerCase())
+    normalized.push(normalizeRootKey(p.resolve(root)))
   }
   return normalized
 }
 
 function insideRoot(target, root) {
-  return target === root || target.startsWith(root + path.win32.sep)
+  return target === root || target.startsWith(root + p.sep)
 }
 
+// Windows-пути регистронезависимы, POSIX — нет: сравнение не должно склеивать
+// два разных каталога на Linux.
 function normalizeRootKey(value) {
-  return String(value).replace(/[\\/]+$/, '').toLowerCase()
+  const text = String(value).replace(/[\\/]+$/, '')
+  return isWindows ? text.toLowerCase() : text
 }
 
 function realPathOrNull(target) {
@@ -75,14 +89,14 @@ function validateCommand(command, roots) {
   if (typeof command !== 'string' || command.trim() === '' || command.includes('\0')) {
     throw makeError('REGISTRY_UNSAFE_COMMAND', 'command должен быть непустым абсолютным путём')
   }
-  if (!path.win32.isAbsolute(command)) {
+  if (!p.isAbsolute(command)) {
     throw makeError('REGISTRY_UNSAFE_COMMAND', `относительный command запрещён: ${command}`)
   }
   if (command.startsWith('\\\\') || command.startsWith('//')) {
     throw makeError('REGISTRY_UNSAFE_COMMAND', `UNC-путь запрещён: ${command}`)
   }
-  const resolved = path.win32.resolve(command)
-  const candidate = resolved.toLowerCase()
+  const resolved = p.resolve(command)
+  const candidate = normalizeRootKey(resolved)
   if (!roots.some(root => insideRoot(candidate, root))) {
     throw makeError('REGISTRY_UNSAFE_COMMAND', `command вне разрешённых корней: ${resolved}`)
   }

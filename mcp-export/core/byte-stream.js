@@ -22,9 +22,16 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : fallback
 }
 
-// Предел можно сузить снаружи (диагностика/тесты), но не расширить до бесконечности.
+// Предел можно сузить снаружи (диагностика/тесты), но не расширить: верхняя
+// граница всегда равна fallback. Иначе переменная окружения могла бы снять
+// защиту от OOM, установленную вызывающим кодом.
 function limitFromEnv(name, fallback) {
-  try { return positiveInteger(process.env[name], fallback) } catch { return fallback }
+  try {
+    const ceiling = positiveInteger(fallback, Number.MAX_SAFE_INTEGER)
+    return Math.min(positiveInteger(process.env[name], ceiling), ceiling)
+  } catch {
+    return fallback
+  }
 }
 
 function toBuffer(chunk) {

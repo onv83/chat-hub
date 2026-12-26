@@ -109,7 +109,7 @@ function harness(ids = ['mm', 'max']) {
   // Проверка partition — реальный renderer-core/webview-lifecycle.js;
   // извлечённая ниже обёртка guestSessionMatches вызывает его глобально.
   loadRendererCore(ctx, ['webview-lifecycle.js'])
-  for (const name of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','recoverStaleMmGuest','priorityPins','slowBatch','recoverPriorityGuest','pollUnread','pollUnreadService','refreshUnreadPresentation','refreshSelectedUnread','queueSelectedUnread','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','mmTabCounts','mmLastPosts','fmtChatWhen','mergeLastMessageTime','restorePreviewAuthor','configuredServiceOf','serviceOriginOf','isUrlOnServiceOrigin','guestDocumentUrl','guestDocumentKind','guestSessionMatches','guestDocumentState','guestDocumentUnchanged','trackGuestDocumentGeneration','guestLoginHost','probeGuestLoginState']) {
+  for (const name of ['__chatHubScanRows','__chatHubBoundedAvatar','tabBadgeTotal','runUnreadJob','unreadViewState','unreadGuestCall','recoverStaleMmGuest','priorityPins','slowBatch','recoverPriorityGuest','pollUnread','pollUnreadService','refreshUnreadPresentation','refreshSelectedUnread','queueSelectedUnread','unreadDeltaFor','shouldBumpLiveAct','shouldMergeDomTime','mmTabCounts','mmLastPosts','fmtChatWhen','mergeLastMessageTime','restorePreviewAuthor','configuredServiceOf','serviceOriginOf','isUrlOnServiceOrigin','guestDocumentUrl','guestDocumentKind','guestSessionMatches','guestDocumentState','guestDocumentUnchanged','guestDocumentUrlKey','guestDocumentUrlMatchesPin','tgChatHash','trackGuestDocumentGeneration','guestLoginHost','probeGuestLoginState','maxPathnameOf','maxRemoteTitleFor','maxEffectiveName']) {
     if (name.startsWith('mm')) continue
     vm.runInContext(extract(name), ctx)
   }
@@ -987,9 +987,11 @@ function cadenceHarness(options = {}) {
   const names = [
     'scheduleUnreadPolling', 'pollUnread', 'runUnreadJob', 'unreadViewState',
     'eventFastpathStats', 'eventFastpathEntry', 'eventFastpathEntries', 'eventFastpathWatch',
-    'eventFastpathPinKeys', 'eventFastpathTitleKey', 'eventFastpathGuestBusy', 'eventFastpathPinsFor',
+    'eventFastpathPinKeys', 'eventFastpathTitleKey', 'tgVerifiedPeerId', 'telemostChatIdFromUrl',
+    'eventFastpathGuestBusy', 'eventFastpathPinsFor',
     'eventFastpathSweep', 'eventFastpathCoverage', 'eventFastpathReport', 'notificationDeliveryStatus',
-    'maxStallState', 'maxStallReloadSettings', 'maxStallReport'
+    'maxStallState', 'maxStallReloadSettings', 'maxStallReport',
+    'maxPinAliases', 'maxPinAliasCounts', 'maxPinSafeAliases'
   ]
   for (const name of names) vm.runInContext(extract(name), ctx)
   return {
@@ -1170,6 +1172,36 @@ test('фокус окна, возврат видимости и вкладка �
   await flush()
   assert.equal(polls.length, 1)
   assert.deepEqual(Array.from(polls[0]), ['tg', 'max', 'ydx'], 'опрос всех сервисов, без ожидания сроков')
+})
+
+test('фокус внутри гостя (webview) не запускает опрос всех сервисов', async () => {
+  const timers = []
+  let sequence = 0
+  const listeners = { window: {}, document: {} }
+  const state = { cfg: { services: [{ id: 'tg' }] }, foregroundUnreadTimer: null }
+  const doc = { addEventListener(type, fn) { listeners.document[type] = fn }, visibilityState: 'visible', hidden: false, activeElement: { tagName: 'WEBVIEW' } }
+  const ctx = vm.createContext({
+    state, Date, console,
+    setTimeout(fn, delay) { const id = ++sequence; timers.push({ id, fn, delay }); return id },
+    clearTimeout() {},
+    pollUnread: async () => {},
+    scheduleUnreadPolling() {},
+    eventFastpathEnsureArmed() {},
+    window: { addEventListener(type, fn) { listeners.window[type] = fn } },
+    document: doc
+  })
+  for (const name of ['scheduleForegroundUnreadPoll', 'initForegroundUnreadPolling']) vm.runInContext(extract(name), ctx)
+  vm.runInContext('const UNREAD_FOREGROUND_DEBOUNCE_MS = 400', ctx)
+  ctx.initForegroundUnreadPolling()
+  // Клик в гостя: фокус на <webview>, оболочка не «вернулась». Тяжёлый опрос
+  // всех сервисов здесь блокировал бы отрисовку активной пин-вьюхи.
+  listeners.window.focus()
+  listeners.document.visibilitychange()
+  assert.equal(timers.length, 0, 'фокус гостя не заказывает опрос')
+  // Возврат в оболочку (фокус на DOM-элементе) снова разрешает опрос.
+  doc.activeElement = { tagName: 'BODY' }
+  listeners.window.focus()
+  assert.equal(timers.length, 1, 'обычный фокус оболочки опрос заказывает')
 })
 
 test('переключение на вкладку «Избранное» запрашивает немедленный опрос', () => {

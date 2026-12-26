@@ -202,7 +202,7 @@ test('P2-05 launch: доверенный коннектор работает', a
   const verdict = await install.probeConnector('mm', entry, { timeoutMs: 10000 })
   assert.equal(verdict.ok, true, JSON.stringify(verdict))
   assert.deepEqual(verdict.tools, ['mmchat_whoami'])
-  assert.equal(verdict.identity.user, 'tester')
+  assert.equal(verdict.user, 'tester')
   assert.equal(fs.existsSync(marker), true, 'доверенный коннектор действительно запущен')
 })
 
@@ -321,4 +321,54 @@ test('P2-05: схема коннектора закрывает args/env и не
   assert.throws(() => schema.validateServiceEnv('mm', { MMCHAT_READ_ONLY: 'false' }), error => /MMCHAT_READ_ONLY/.test(error.message))
   assert.equal(schema.isSecretEnvName('YANDEX_TELEMOST_OAUTH_TOKEN'), true)
   assert.deepEqual(schema.allowedClientEnvKeys('ydx').sort(), ['APPDATA', 'HOME', 'USERPROFILE', 'YANDEX_TELEMOST_OAUTH_TOKEN'].sort())
+})
+
+test('P2-05 migration: legacy-запись получает trust только явной одноразовой миграцией', async t => {
+  const dir = tempDir(t)
+  const baseDir = path.join(dir, 'mcp')
+  const exe = fakePackage(baseDir)
+  const registryPath = path.join(dir, 'state', 'connectors.json')
+  fs.mkdirSync(path.dirname(registryPath), { recursive: true })
+  writeJson(registryPath, { version: 1, connectors: { mm: mmEntry(exe) } })
+
+  const refused = await install.migrateLegacyConnectorTrust('mm', { registryPath, roots: [baseDir] })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'CONNECTOR_TRUST_MIGRATION_REQUIRED')
+
+  let probed = null
+  const migrated = await install.migrateLegacyConnectorTrust('mm', {
+    registryPath,
+    roots: [baseDir],
+    confirm: true,
+    now: new Date('2026-12-26T00:00:00Z'),
+    probe: async (service, entry) => {
+      probed = entry
+      return { ok: true, tools: ['mmchat_whoami'] }
+    }
+  })
+  assert.equal(migrated.ok, true, JSON.stringify(migrated))
+  assert.ok(probed && probed.trust, 'probe видит уже зафиксированный отпечаток')
+  assert.equal(probed.trust.scheme, 'sha256-v1')
+
+  const loaded = registry.loadRegistry(registryPath, [baseDir])
+  assert.equal(trust.verifyEntryTrust(loaded.connectors.mm, 'mm').ok, true)
+  const again = await install.migrateLegacyConnectorTrust('mm', {
+    registryPath,
+    roots: [baseDir],
+    confirm: true,
+    probe: async () => ({ ok: true, tools: ['mmchat_whoami'] })
+  })
+  assert.equal(again.ok, false)
+  assert.equal(again.code, 'CONNECTOR_TRUST_PRESENT', 'вторая миграция запрещена')
+})
+
+test('P2-05: запись реестра v1 без trust недоверенна; легаси-обхода нет', () => {
+  // Отсутствие trust определяется только для явной одноразовой миграции.
+  // Runtime-пути (probe/export) обязаны отклонять такую запись.
+  assert.equal(trust.isLegacyTrustEntry({ command: 'C:/x/connector.exe' }), true)
+  assert.equal(trust.isLegacyTrustEntry({ command: 'C:/x/connector.exe', trust: {} }), false)
+  assert.equal(trust.isLegacyTrustEntry(null), false)
+  const legacy = trust.verifyEntryTrust({ command: 'C:/nope/connector.exe' }, 'mm')
+  assert.equal(legacy.ok, false)
+  assert.equal(legacy.code, 'CONNECTOR_UNTRUSTED')
 })
